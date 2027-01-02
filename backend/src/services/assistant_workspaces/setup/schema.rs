@@ -56,6 +56,8 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     // Set only from a sealed template snapshot, never by the client.
     #[serde(skip)]
     pub open: bool,
+    #[serde(skip)]
+    pub role_skills: super::templates::skills::RoleSkills,
     #[serde(rename = "ref")]
     pub reference: String,
     pub kind: Kind,
@@ -395,6 +397,9 @@ fn describe_issue(name: &str, path: &str, reason: &str, spec: Option<Value>) -> 
         }
         "duplicate_ref" => {
             "Use each ref once. A department lead is already included and must be omitted from its agents."
+        }
+        "skill_selection_requires_owner" => {
+            "Keep the previous selection or omit skill_ids. Only the owner can add a role skill on the card."
         }
         "unknown_ref" => {
             "Use the exact ref of an agent in this plan, not its name or inventory ID."
@@ -740,8 +745,12 @@ impl Plan {
         }
     }
 
+    pub(super) fn encoded_len(&self) -> Result<usize> {
+        Ok(serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len())
+    }
+
     pub(in crate::services::assistant_workspaces) fn validate(&self, human: bool) -> Result<()> {
-        if serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len() > 65536 {
+        if self.encoded_len()? > MAX_PLAN_BYTES {
             return Err(issue("plan", "too_large"));
         }
         if let Some(id) = &self.workspace_id {
@@ -1068,6 +1077,7 @@ impl Plan {
 
 // A public workspace description can carry up to 2,000 characters.
 const MAX_JOB: usize = 2_000;
+pub(super) const MAX_PLAN_BYTES: usize = 65536;
 
 pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
@@ -1158,7 +1168,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     );
     let instructions = json!({
         "type":"string","minLength":if name == "revise_workspace" {0} else {1},"maxLength":MAX_INSTRUCTIONS,
-        "description":"Private workspace guidance for new or personal specialists."
+        "description":"Private guidance for new or personal specialists. Role refs in saved_instructions_offered are applied. Shorten saved_instructions_too_long."
     });
     let mut agent = object(
         json!({
@@ -1172,7 +1182,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!(["ref", "kind", "job"]),
     );
     agent["description"] = json!(
-        "Omit id for NyxBot. Use inventory id for specialist or cma, name for new_specialist. For connected use name alone on a computer or key id alone for an app. For connected and cma omit model, mode, skills, services and machines."
+        "NyxBot omits id. Use inventory id for specialist or cma, name for new_specialist. Connected uses computer name or app key id. Connected and cma omit model, mode, skills, services and machines."
     );
     let department = object(
         json!({"name":string(100),"description":{"type":"string","maxLength":2000},"instructions":{"type":"string","maxLength":20000},"lead":{"type":"string","minLength":1,"maxLength":40,"description":"Agent ref other than the coordinator. Included automatically."},"agents":{"type":"array","items":string(40),"uniqueItems":true,"description":"Other agent refs only. Omit the lead and coordinator. Use [] for a lead alone."}}),
@@ -1180,7 +1190,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     );
     let mut coordinator = string(40);
     coordinator["description"] = json!(
-        "Ref that receives goals and assigns work. For personal workspaces use the owner's nyxbot unless asked otherwise so they can ask about all work in chat or a channel."
+        "Ref receiving goals and assigning work. Default to the owner's nyxbot for personal workspaces."
     );
     let mut goal = string(2000);
     goal["description"] = json!("Only the owner's stated goal, lightly tidied at most.");
@@ -1195,7 +1205,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let mut hire = object(
         json!({
             "workspace_id":string(30),
-            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Optional ref of one agent in this plan. Omit department_id for this agent. The person reviews replacing the current coordinator and access to all work."},
+            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Agent ref without department_id. Owner reviews coordinator replacement and access to all work."},
             "agents":{"type":"array","minItems":1,"maxItems":32,"items":object(json!({
                 "ref":plan["properties"]["agents"]["items"]["properties"]["ref"],
                 "kind":{"type":"string","enum":["new_specialist","specialist","workspace_agent"],"description":"Supply name for new_specialist. For the coordinator only, use specialist with a personal inventory id or workspace_agent with only ref, kind, job and the exact id from nyxid__guild_list_agents."},
@@ -1217,7 +1227,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let plan = json!({"oneOf":[plan,hire]});
     let mut starts = starts_spec();
     starts["description"] = json!(
-        "Starts per rolling 24 hours for the whole workspace, counting runs and questions to agents, or unlimited. Default 200. Omit to preserve an existing draft."
+        "Workspace runs and questions per rolling 24h, or unlimited. Default 200. Omit to keep draft value."
     );
     if name == "draft_workspace" {
         object(json!({"plan":plan,"daily_starts":starts}), json!(["plan"]))

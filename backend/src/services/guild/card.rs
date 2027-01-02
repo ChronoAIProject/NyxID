@@ -3,6 +3,7 @@ use crate::{
     errors::AppResult,
     models::{
         assistant_agent::{self, AssistantAgent},
+        catalog_skill_revision::SkillReference,
         guild_share::Share,
     },
     services::{
@@ -77,6 +78,27 @@ pub(super) async fn model(
     )
 }
 
+pub(crate) fn published_skills<'a>(
+    agent: &'a AssistantAgent,
+    context: Option<&'a system::Context>,
+) -> impl Iterator<Item = (String, &'a SkillReference)> {
+    let builtins = context
+        .into_iter()
+        .flat_map(|c| system::effective(agent, c))
+        .map(|s| &s.reference);
+    let mut seen = std::collections::HashSet::new();
+    agent
+        .skills
+        .iter()
+        .chain(builtins)
+        .filter(|p| !p.disabled)
+        .filter_map(move |pin| {
+            let name = label(&pin.name)?;
+            seen.insert(name.clone()).then_some((name, pin))
+        })
+        .take(50)
+}
+
 fn project(
     row: &Share,
     name: String,
@@ -88,20 +110,9 @@ fn project(
     if row.show_skills
         && let Some(agent) = agent
     {
-        let builtins = context
-            .into_iter()
-            .flat_map(|c| system::effective(agent, c))
-            .map(|s| &s.reference);
-        for pin in agent.skills.iter().chain(builtins).filter(|p| !p.disabled) {
-            if let Some(name) = label(&pin.name)
-                && !skills.contains(&name)
-            {
-                skills.push(name);
-                if skills.len() == 50 {
-                    break;
-                }
-            }
-        }
+        skills = published_skills(agent, context)
+            .map(|(name, _)| name)
+            .collect();
     }
     Card {
         name,

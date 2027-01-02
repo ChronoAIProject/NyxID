@@ -930,11 +930,17 @@ async fn resolve_agent(
     let mut pins = vec![];
     for (j, id) in a.skill_ids.iter().enumerate() {
         let field = format!("skill_ids[{j}]");
-        let pin = inv
-            .skills
+        let pin = a
+            .role_skills
+            .pins
             .get(id)
+            .or_else(|| inv.skills.get(id))
             .ok_or_else(|| bad(&field, "unknown_skill"))?;
-        if agent.skills.iter().any(|p| p.skill_id == *id) {
+        if agent
+            .skills
+            .iter()
+            .any(|p| p.skill_id == *id || p.name == pin.name)
+        {
             return Err(bad(&field, "already_granted"));
         }
         agent.skills.push(pin.clone());
@@ -1090,6 +1096,8 @@ pub(super) async fn author(
         );
     }
     normalize(&state.db, plan, &inv.services).await?;
+    Box::pin(templates::skills::prepare(state, actor, plan, previous)).await?;
+    plan.validate(true)?;
     resolve_inner(state, actor, plan, &inv, Resolution::Draft(previous)).await
 }
 
@@ -1299,6 +1307,9 @@ async fn resolve_inner(
             } else {
                 resolved["department"] = target["departments"][index].clone();
             }
+        }
+        if !agent.role_skills.review.is_empty() && resolved.is_object() {
+            resolved["role_skills"] = json!(agent.role_skills.review);
         }
         agents.push(resolved);
         revisions.push(revision);

@@ -190,7 +190,13 @@ pub(super) async fn open(
         if head.creation.is_none() {
             return Err(Error::Unavailable);
         }
+        let discarded = payload
+            .as_object_mut()
+            .ok_or(Error::Unavailable)?
+            .remove("discarded_instructions")
+            .is_some();
         if templates::role::restore(state, &row.user_id, &links, &mut payload).await?
+            && !discarded
             && digest(&row, &payload) != row.digest
         {
             return Err(Error::Unavailable);
@@ -221,41 +227,41 @@ fn origin<'a>(payload: &'a Value, reference: &'a str) -> &'a str {
 }
 
 pub(super) fn carry_roles(payload: &mut Value, previous: &Value) -> Result<()> {
-    let mut remaining: Vec<_> = previous["plan"]["agents"]
+    let old = previous["plan"]["agents"]
         .as_array()
-        .ok_or(Error::Unavailable)?
-        .iter()
-        .collect();
+        .ok_or(Error::Unavailable)?;
     let agents = payload["plan"]["agents"]
         .as_array()
         .ok_or(Error::Unavailable)?;
-    let mut matched = vec![None; agents.len()];
-    for field in ["ref", "id", "name", "job"] {
-        for (agent, prior) in agents.iter().zip(&mut matched) {
-            if prior.is_none()
-                && agent[field].is_string()
-                && let Some(i) = remaining.iter().position(|old| {
-                    old[field] == agent[field] && (field == "ref" || old["kind"] == agent["kind"])
+    let mut origins = serde_json::Map::new();
+    let matches = |a: &Value, b: &Value| {
+        a["kind"] == b["kind"]
+            && ["id", "name", "job"]
+                .iter()
+                .any(|&key| a[key].is_string() && a[key] == b[key])
+    };
+    for agent in agents {
+        let reference = agent["ref"].as_str().ok_or(Error::Unavailable)?;
+        let same_ref = old.iter().find(|other| other["ref"] == reference);
+        let prior = same_ref.or_else(|| {
+            let mut candidates = old.iter().filter(|a| matches(agent, a));
+            let candidate = candidates.next()?;
+            if candidates.next().is_some()
+                || agents.iter().any(|other| {
+                    other["ref"] == candidate["ref"]
+                        || (other["ref"] != reference && matches(candidate, other))
                 })
             {
-                *prior = Some(remaining.remove(i));
+                return None;
             }
-        }
-    }
-    let mut remaining = remaining.into_iter();
-    let mut origins = serde_json::Map::new();
-    for (agent, prior) in agents.iter().zip(matched) {
-        let reference = agent["ref"].as_str().ok_or(Error::Unavailable)?;
-        if let Some(old) = prior.or_else(|| remaining.next()) {
-            let old_ref = old["ref"].as_str().ok_or(Error::Unavailable)?;
-            let original = origin(previous, old_ref);
+            Some(candidate)
+        });
+        if let Some(prior) = prior {
+            let original = origin(previous, prior["ref"].as_str().ok_or(Error::Unavailable)?);
             if original != reference {
                 origins.insert(reference.to_owned(), json!(original));
             }
-        } else if previous["role_origins"]
-            .as_object()
-            .is_some_and(|origins| origins.values().any(|r| r == reference))
-        {
+        } else {
             origins.insert(reference.to_owned(), json!(Uuid::new_v4()));
         }
     }
@@ -267,8 +273,114 @@ pub(super) fn carry_roles(payload: &mut Value, previous: &Value) -> Result<()> {
 
 #[derive(Clone, Default)]
 pub(super) struct RoleLinks {
-    pub versions: Vec<(String, bson::Binary)>,
-    pub history: Option<Proposal>,
+    versions: Vec<(String, bson::Binary)>,
+    history: Option<Proposal>,
+}
+
+impl RoleLinks {
+    async fn bind(
+        &mut self,
+        state: &AppState,
+        mut row: Proposal,
+        mut payload: Value,
+    ) -> Result<()> {
+        payload["role_binding"] = json!(digest(&row, &json!([row.digest, payload])));
+        seal(state, &mut row, &payload).await?;
+        self.versions
+            .push((row.id, row.sealed.ok_or(Error::Unavailable)?));
+        Ok(())
+    }
+
+    pub(super) async fn persist(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        owner: &str,
+    ) -> AppResult<()> {
+        let rows = db.collection::<Proposal>(COLLECTION_NAME);
+        if let Some(history) = &self.history {
+            rows.insert_one(history).session(&mut *tx).await?;
+        }
+        for (version, sealed) in &self.versions {
+            let write = rows
+                .update_one(
+                    doc! {"_id":version, "user_id":owner, "phase":"proposal"},
+                    doc! {"$set":{"sealed":sealed}},
+                )
+                .session(&mut *tx)
+                .await?;
+            if write.matched_count != 1 {
+                return Err(AppError::Conflict("Review changed".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+const ROLE_TEXTS: [(&str, &str); 3] = [
+    ("/plan/agents", "instructions"),
+    ("/template/plan/agents", "instructions"),
+    ("/resolved/agents", "template_instructions"),
+];
+
+fn remove_text(entry: &mut Value, path: &str, field: &str) -> Result<()> {
+    if path == "/template/plan/agents" {
+        entry[field] = json!("");
+    } else {
+        entry
+            .as_object_mut()
+            .ok_or(Error::Unavailable)?
+            .remove(field);
+    }
+    Ok(())
+}
+
+async fn discard_unmatched(state: &AppState, head: &Proposal) -> Result<RoleLinks> {
+    let (_, approved) = open(state, head, head.generation).await?;
+    let live: std::collections::HashSet<_> = approved["plan"]["agents"]
+        .as_array()
+        .ok_or(Error::Unavailable)?
+        .iter()
+        .filter_map(|a| a["ref"].as_str())
+        .map(|r| origin(&approved, r))
+        .collect();
+    let mut rows = state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find(doc! {"user_id":&head.user_id, "proposal_id":&head.id, "phase":"proposal"})
+        .await?;
+    let mut links = RoleLinks::default();
+    while let Some(row) = rows.try_next().await? {
+        let mut payload = version_payload(state, &row).await?;
+        let mut changed = false;
+        let origins = payload["role_origins"].clone();
+        for (path, field) in ROLE_TEXTS {
+            let Some(entries) = payload.pointer_mut(path).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for entry in entries {
+                if entry[field].as_str().is_none_or(str::is_empty) {
+                    continue;
+                }
+                let reference = entry["ref"].as_str().ok_or(Error::Unavailable)?;
+                let original = if path == "/template/plan/agents" {
+                    reference
+                } else {
+                    origins[reference].as_str().unwrap_or(reference)
+                };
+                if !live.contains(original) {
+                    remove_text(entry, path, field)?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            payload["role_links"] = json!({});
+            payload["discarded_instructions"] = json!(true);
+            links.bind(state, row, payload).await?;
+        }
+    }
+    Ok(links)
 }
 
 pub(super) async fn link_role(
@@ -277,9 +389,13 @@ pub(super) async fn link_role(
     approved: &Value,
     agent: &schema::Agent,
     role: &crate::models::workspace_template::Template,
+    consent: &str,
 ) -> Result<RoleLinks> {
     let original = origin(approved, &agent.reference);
     let mut history = initial_for(&head.user_id, &head.conversation_id, &head.turn_id)?;
+    history.id = consent.to_owned();
+    history.expires_at = head.expires_at;
+    history.draft_expires_at = Some(head.expires_at);
     history.phase = "proposal".into();
     history.proposal_id = role.template_id.clone();
     history.generation = role.generation;
@@ -291,15 +407,11 @@ pub(super) async fn link_role(
         .await?;
     let mut links = RoleLinks::default();
     let mut current = false;
-    while let Some(mut row) = versions.try_next().await? {
+    while let Some(row) = versions.try_next().await? {
         let mut payload = version_payload(state, &row).await?;
         let mut paths = vec![];
         let mut earlier = serde_json::Map::new();
-        for (path, field) in [
-            ("/plan/agents", "instructions"),
-            ("/template/plan/agents", "instructions"),
-            ("/resolved/agents", "template_instructions"),
-        ] {
+        for (path, field) in ROLE_TEXTS {
             let Some(agents) = payload.pointer(path).and_then(Value::as_array) else {
                 continue;
             };
@@ -334,14 +446,7 @@ pub(super) async fn link_role(
                 });
                 earlier.insert(format!("{path_to_agent}/{field}"), json!(index));
             }
-            if path == "/template/plan/agents" {
-                entry[field] = json!("");
-            } else {
-                entry
-                    .as_object_mut()
-                    .ok_or(Error::Unavailable)?
-                    .remove(field);
-            }
+            remove_text(entry, path, field)?;
         }
         if paths.is_empty() && earlier.is_empty() {
             continue;
@@ -352,11 +457,7 @@ pub(super) async fn link_role(
         if !earlier.is_empty() {
             payload["role_links"][&history.id] = Value::Object(earlier);
         }
-        payload["role_binding"] = json!(digest(&row, &json!([row.digest, payload])));
-        seal(state, &mut row, &payload).await?;
-        links
-            .versions
-            .push((row.id, row.sealed.ok_or(Error::Unavailable)?));
+        links.bind(state, row, payload).await?;
     }
     if !texts.is_empty() {
         let content = json!(texts);
@@ -479,6 +580,7 @@ pub(super) async fn save(
 ) -> Result<Proposal> {
     let mut next = old.clone();
     let mut version = None;
+    let mut discarded = RoleLinks::default();
     if let Write::CreateTeam(_, size) = &write {
         next.confirmed = (0..*size as i32).collect();
     }
@@ -509,8 +611,9 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
-            let plan: Plan =
+            let mut plan: Plan =
                 serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Invalid)?;
+            templates::skills::restore(&mut plan, &payload["resolved"])?;
             templates::review_ready(state, &plan, &old.user_id).await?;
             if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.
@@ -541,6 +644,9 @@ pub(super) async fn save(
         Write::Create(run) | Write::CreateTeam(run, _) => {
             security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
             next.approved_at = Some(bson::DateTime::now().to_chrono());
+            if old.generation > 1 {
+                discarded = Box::pin(discard_unmatched(state, old)).await?;
+            }
             next.draft_expires_at = Some(next.expires_at);
             next.expires_at =
                 chrono::DateTime::from_timestamp(253402300799, 0).ok_or(Error::Unavailable)?;
@@ -560,15 +666,18 @@ pub(super) async fn save(
     actor.check(state, true).await?;
     let db = &state.db;
 
-    let inputs = (state, actor, old, &next, &version, event, &thread);
+    let inputs = (
+        state, actor, old, &next, &version, event, &thread, &discarded,
+    );
     transaction_service::run_db_only(
         db,
         &inputs,
-        |tx, &(state, actor, old, next, version, event, thread)| {
+        |tx, &(state, actor, old, next, version, event, thread, discarded)| {
             Box::pin(async move {
                 if let Some((bot, title)) = thread {
                     Box::pin(plans::chat(state, tx, old, bot, title, "NyxBot")).await?;
                 }
+                discarded.persist(&state.db, tx, &old.user_id).await?;
                 Box::pin(persist(
                     tx,
                     &state.db,

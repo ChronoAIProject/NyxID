@@ -1079,25 +1079,7 @@ impl Ticket {
                 .insert_one(revision)
                 .session(&mut *tx)
                 .await?;
-            if let Some(history) = &links.history {
-                db.collection::<Proposal>(COLLECTION_NAME)
-                    .insert_one(history)
-                    .session(&mut *tx)
-                    .await?;
-            }
-            for (version, sealed) in &links.versions {
-                let write = db
-                    .collection::<Proposal>(COLLECTION_NAME)
-                    .update_one(
-                        doc! {"_id":version, "user_id":&revision.user_id, "phase":"proposal"},
-                        doc! {"$set":{"sealed":sealed}},
-                    )
-                    .session(&mut *tx)
-                    .await?;
-                if write.matched_count != 1 {
-                    return Err(invalid());
-                }
-            }
+            links.persist(db, tx, &revision.user_id).await?;
         }
         Ok(())
     }
@@ -1485,6 +1467,23 @@ pub(super) async fn expire_version(
     {
         return Err(invalid());
     }
+    if let Some(run) = &head.creation {
+        let history: Vec<_> = run
+            .steps
+            .iter()
+            .filter(|step| step.kind == "consent")
+            .map(|step| &step.key)
+            .collect();
+        if !history.is_empty() {
+            db.collection::<Proposal>(COLLECTION_NAME)
+                .update_many(
+                    doc! {"user_id":&head.user_id,"phase":"proposal","_id":{"$in":history}},
+                    doc! {"$set":{"expires_at":expiry}},
+                )
+                .session(&mut *tx)
+                .await?;
+        }
+    }
     Ok(expiry)
 }
 
@@ -1579,6 +1578,7 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
     // An approved job checks plan support inside each step's retry window,
     // including when a new worker claims it. Template access still applies.
     templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
+    templates::skills::restore(&mut plan, &payload["resolved"])?;
     plan.validate(true)?;
     if json!(head.app_plan) != payload["receipt"]
         || payload["create_ready"] != true

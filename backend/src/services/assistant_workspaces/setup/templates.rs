@@ -7,6 +7,7 @@ mod content;
 mod library;
 pub(crate) mod role;
 mod sharing;
+pub(super) mod skills;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ pub(super) use library::vacancies;
 use tools::http_inner;
 pub(crate) use tools::{Action, extend, validation};
 pub(super) use tools::{chat, page};
+pub(crate) const SKILLS_READY: &str = "assistant:workspace-role-skills-v1";
 pub(crate) const SHARE_READY: &str = "assistant:workspace-template-sharing-v1";
 pub(crate) const READY: &str = "assistant:workspace-templates-v1";
 pub(crate) const GUIDANCE: &str = tools::GUIDANCE;
@@ -49,6 +51,7 @@ pub(crate) async fn visible_in(db: &mongodb::Database, keys: &[String]) -> bool 
 // change between a step's initial check and its final dispatch.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PlanRequirements {
+    role_skills: bool,
     instructions: bool,
     coordinator: bool,
     any_coordinator: bool,
@@ -61,6 +64,10 @@ impl PlanRequirements {
     pub(super) fn for_plan(plan: &Plan) -> Self {
         let hire_access = plan.has_hire_access();
         Self {
+            role_skills: plan
+                .agents
+                .iter()
+                .any(|a| !a.role_skills.refs.is_empty() || !a.role_skills.review.is_empty()),
             instructions: plan.has_instructions(),
             coordinator: plan.appoints() || plan.agents.iter().any(|a| a.job.chars().count() > 240),
             any_coordinator: plan.appoints()
@@ -83,6 +90,9 @@ impl PlanRequirements {
 
     fn capabilities(self) -> Vec<&'static str> {
         let mut required = Vec::new();
+        if self.role_skills {
+            required.push(SKILLS_READY);
+        }
         if self.instructions {
             required.push(plans::INSTRUCTIONS_READY);
         }
@@ -195,8 +205,9 @@ pub(super) async fn restore(
     payload: &Value,
     owner: &str,
 ) -> Result<()> {
-    plan_ready(state, plan).await?;
-    restore_template(state, plan, payload, owner).await
+    restore_template(state, plan, payload, owner).await?;
+    skills::restore(plan, &payload["resolved"])?;
+    plan_ready(state, plan).await
 }
 
 pub(super) async fn restore_template(
@@ -232,6 +243,8 @@ fn attach(plan: &mut Plan, content: &Content) -> Result<()> {
                 "computer_required",
             ));
         }
+        a.role_skills.names.clone_from(&role.skills);
+        a.role_skills.refs.clone_from(&role.skill_refs);
         // `open` is server-side state. A role remains vacant until the person
         // selects an agent, key or computer on the setup card.
         a.open = a.kind == schema::Kind::Connected && a.id.is_none() && a.name.is_none();
@@ -337,6 +350,7 @@ async fn draft(
     let next = Box::pin(store::save(state, actor, &head, write)).await?;
     let mut result = store::reference(&next);
     result["open_roles"] = open_roles(&plan, &payload["template"], None)?;
+    skills::guidance(&payload, &mut result);
     Ok(result)
 }
 

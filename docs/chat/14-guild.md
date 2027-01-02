@@ -2094,12 +2094,36 @@ vacancy. A separate hire matches the saved vacancy by reference, job and
 department, or by reference and job for a vacant coordinator. Only a newly
 selected `new_specialist` inherits omitted instructions. Check each draft
 and revision, including corrections to the job or department. The draft
-and revision tools list the matching refs in `saved_instructions_offered`
-without returning the text. Omit `instructions` to keep the offer on a
+and revision tools list matching refs in `saved_instructions_offered` and
+refs requiring shorter text in `saved_instructions_too_long`. Neither
+field returns the text. Omit `instructions` to keep the offer on a
 later revision. An owner's edit or clear takes precedence. The owner
 reviews the full text before confirming access. Leave
 text over 8,000 characters unapplied and offer it in the editor for
 shortening. Vacancies saved without text have no default.
+
+For the owner's published personal skills, keep the GUID, exact version
+and hash beside the skill name in `skill_refs`. Omit built-ins. Show the
+publisher on the save card. In edits, identities come only from saved roles.
+Scan the name as free text and validate the other fields. Sharing and copying retain
+these references. Require `assistant:workspace-role-skills-v1` on every
+serving replica before saving references or using the new choices.
+
+When a vacant role becomes a new specialist with no submitted skill IDs,
+verify saved versions and hashes before searching by name. A rename or
+another installed version does not change the identity.
+This also applies to a later chat hire that matches a saved vacancy by
+role, job and department or coordinator position. App plans keep their
+existing inventory choices.
+Show the selections before confirmation. Select up to 16 defaults across
+the plan in role order, within 65,536 bytes. Show the rest as unselected
+and let the owner choose them. Revisions keep each role's selections when
+skill IDs are omitted.
+Existing agents keep their current skills unless the owner adds and
+confirms a selection. A name alone can offer up to five exact public
+matches. NyxBot explains that the person can choose on the card or proceed
+without them. Only a signed-in edit can select a suggestion, at the
+version shown for this role in the previous review.
 
 All agent choices, services, machine access and sharing decisions belong
 to the person in ordinary setup. Changing or deleting a template never

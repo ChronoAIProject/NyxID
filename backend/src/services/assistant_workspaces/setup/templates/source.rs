@@ -1,6 +1,12 @@
 //! Only the public roster and department graph enter the import projection.
 use super::*;
-use crate::services::assistant_workspaces::operations::provision::hire;
+use crate::{
+    models::{assistant_agent, guild_share},
+    services::{
+        assistant_system_skills_service as system,
+        assistant_workspaces::operations::provision::hire, guild,
+    },
+};
 use guild_client::contract::ids::WorkspaceId;
 use std::collections::HashMap;
 
@@ -11,7 +17,61 @@ pub(super) async fn workspace(state: &AppState, actor: Actor<'_>, id: &str) -> R
         return Err(Error::Missing);
     }
     let runtime = &state.guild.as_ref().ok_or(Error::Refused)?.runtime_id;
-    project(&place, &member, runtime, &agents, &departments)
+    let mut active: Vec<_> = agents.iter().filter(|a| a["state"] == "active").collect();
+    active.sort_by_key(|a| a["id"].as_str());
+    let mut content = project(&place, &member, runtime, &active, &departments)?;
+    if !content.plan.agents.iter().any(|r| !r.skills.is_empty()) {
+        return Ok(content);
+    }
+    let owner = actor.owner();
+    let mut shares = state.db.collection::<guild_share::Share>(guild_share::COLLECTION_NAME)
+        .find(doc!{"user_id":&owner, "workspace_id":id, "member_id":&member,
+            "runtime_id":runtime, "organization":null, "desired":true, "show_skills":true, "status":"active"})
+        .await?;
+    let builtins = system::get(&state.db).await?;
+    while let Some(share) = shares.try_next().await? {
+        let Some(remote) = share.remote_id.as_deref() else {
+            continue;
+        };
+        let Some(index) = active.iter().position(|a| {
+            a["id"] == remote
+                && a["runtime_id"] == *runtime
+                && a["external_id"] == share.agent_id
+                && a["owner"] == json!({"type":"member","id":member})
+        }) else {
+            continue;
+        };
+        let role = &mut content.plan.agents[index];
+        if role.skills.is_empty() || !share.continues_registration() {
+            continue;
+        }
+        let Some(agent) = state
+            .db
+            .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
+            .find_one(doc! {"_id":&share.agent_id, "user_id":&owner, "destroyed_at":null})
+            .await?
+        else {
+            continue;
+        };
+        role.skill_refs = guild::published_skills(&agent, None)
+            .filter(|(name, _)| role.skills.contains(name))
+            .map(|(name, pin)| content::SkillRef {
+                name,
+                id: pin.skill_id.clone(),
+                version: pin.version.clone(),
+                sha256: Some(pin.sha256.clone()),
+            })
+            .collect();
+    }
+    if let Some(system) = &builtins {
+        for role in &mut content.plan.agents {
+            role.skills.retain(|name| {
+                role.skill_refs.iter().any(|r| r.name == *name)
+                    || !system.skills.iter().any(|s| s.reference.name == *name)
+            });
+        }
+    }
+    Ok(content)
 }
 
 fn label(row: &Value) -> Result<&str> {
@@ -21,25 +81,23 @@ fn label(row: &Value) -> Result<&str> {
         .ok_or(Error::Changed)
 }
 
-pub(super) fn project(
+fn project(
     place: &Value,
     member: &str,
     runtime: &str,
-    agents: &[Value],
+    active: &[&Value],
     departments: &[Value],
 ) -> Result<Content> {
-    let mut active: Vec<_> = agents.iter().filter(|a| a["state"] == "active").collect();
     if active.len() > 32 {
         return Err(schema::issue("agents", "invalid_count"));
     }
-    active.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let coordinator = place["coordinator"]
         .as_str()
         .ok_or(schema::issue("coordinator", "unknown_ref"))?;
     let mut refs = HashMap::new();
     let mut roles = vec![];
     let mut private_names = vec![];
-    for (index, a) in active.into_iter().enumerate() {
+    for (index, a) in active.iter().copied().enumerate() {
         let id = label(a)?;
         let reference = format!("role-{}", index + 1);
         if refs.insert(id, reference.clone()).is_some() {

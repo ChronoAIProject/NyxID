@@ -3,7 +3,7 @@ import { guard, planIssue, type Scope } from "@/hooks/use-workspace-setup";
 import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
-import { templateContent } from "@/schemas/workspace-setup";
+import { skillPublisher, templateContent } from "@/schemas/workspace-setup";
 import { useAuthStore } from "@/stores/auth-store";
 
 const words = z.string();
@@ -16,7 +16,7 @@ export const review = z.discriminatedUnion("decision", [
   z.object({ decision: z.literal("delete"), digest: words, name: words }),
   z.object({
     decision: z.literal("save"), digest: words, shared: z.boolean().optional(),
-    content: templateContent,
+    content: templateContent, skill_publishers: z.record(z.string(), skillPublisher).optional(),
     findings: z.array(z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("credential"), path: words }),
       z.object({ kind: z.literal("identifier"), path: words, text: words }),
