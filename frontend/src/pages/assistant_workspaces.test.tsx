@@ -8960,6 +8960,128 @@ it("hides Continue now at each planned start while the board stays open", async 
   expect(buttons()).toHaveLength(0);
 });
 
+const pausedWork = () => boardWork(1, { status: "waiting", originator: member, revision: 7, can_continue_now: true,
+  waiting_for: { type: "time", until: "2099-01-01T08:00:00Z" } });
+
+it("keeps continued work visible when To do has never loaded and the refresh fails", async () => {
+  role = "admin";
+  const paused = pausedWork();
+  boardResponses(() => [paused], (view, params) => {
+    if (view === "work" && (params.get("status") === "queued" || actions.length)) {
+      return Response.json({}, { status: 503 });
+    }
+  });
+  await showBoard(true);
+  await waitFor(() => expect(client.isFetching()).toBe(0), { timeout: 3000 });
+  const work = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace, "work", undefined];
+  expect(client.getQueryData([...work, undefined])).toMatchObject({ pages: [{ items: [] }] });
+  expect(client.getQueryData([...work, { status: "queued" }])).toBeUndefined();
+  await userEvent.click(lane("Waiting").getByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(client.isMutating()).toBe(0), { timeout: 3000 });
+  expect(lane("To do").getByText(/Waiting for capacity/)).toBeVisible();
+  expect(client.getQueryData([...work, { status: "waiting" }])).toMatchObject({ pages: [{ items: [
+    { id: paused.id, status: "queued", revision: 8 },
+  ] }] });
+});
+
+it("ignores a delayed Continue now response after a live move to In progress", async () => {
+  role = "admin";
+  let row = pausedWork();
+  boardResponses(() => [row], (view, params) => {
+    if (view === "work" && actions.length && ["queued", "completed"].includes(params.get("status") ?? "")) {
+      return Response.json({}, { status: 503 });
+    }
+  });
+  await showBoard(true);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = async args => {
+    const response = request(args);
+    if (args.init.method === "POST") await pending;
+    return response;
+  };
+  await userEvent.click(lane("Waiting").getByRole("button", { name: "Continue now" }));
+  expect(actions).toEqual([{ kind: "continue_now", item: row.id, revision: 7 }]);
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  row = boardWork(1, { status: "working", revision: 9 });
+  changed([{ ...moved, from: "waiting" }]);
+  await tickWorkspace(300);
+  expect(lane("In progress").getByText(row.title)).toBeVisible();
+  release();
+  await tickWorkspace(1100);
+  expect(client.isMutating()).toBe(0);
+  expect(lane("In progress").getByText(row.title)).toBeVisible();
+
+  seen.length = 0;
+  row = boardWork(1, { status: "completed", revision: 10 });
+  changed([{ ...moved, from: "working", status: "completed" }], "0000000000000000003");
+  await tickWorkspace(3000);
+  expect(views()).toContain("working");
+  expect(views()).not.toContain("queued");
+  expect(lane("In progress").queryByText(row.title)).toBeNull();
+  expect(lane("To do").queryByText(/Waiting for capacity/)).toBeNull();
+  const key = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace];
+  expect(client.getQueryData([...key, "work", undefined, { status: "queued" }])).toMatchObject({ pages: [{ items: [] }] });
+  expect(client.getQueryData([...key, "item", row.id, undefined])).toBeUndefined();
+});
+
+it.each(["work", "parts", "item"])("ignores Continue now when a cached %s read is newer", async view => {
+  role = "admin";
+  const paused = pausedWork();
+  boardResponses(() => [paused]);
+  await showBoard(true);
+  const key = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace];
+  const newer = { ...paused, status: "working", revision: 9 };
+  const detail = [...key, "item", paused.id, undefined];
+  client.setQueryData(detail, view === "item" ? newer : paused);
+  const list = view === "parts" ? [...key, "parts", item, undefined] : [...key, "work", undefined, { q: "notes" }];
+  const pages = [{ items: [paused] }, { items: view === "item" ? [] : [newer] }];
+  client.setQueryData(list, { pages });
+  await userEvent.click(lane("Waiting").getByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(client.getQueryData(list)).toEqual({ pages });
+  expect(client.getQueryData(detail)).toEqual(view === "item" ? newer : paused);
+});
+
+it("keeps continued work in To do when both queued reads fail and Waiting refreshes", async () => {
+  role = "admin";
+  const paused = pausedWork();
+  let failures = 0;
+  boardResponses(() => actions.length ? [] : [paused], (view, params) => {
+    if (view === "work" && params.get("status") === "queued" && actions.length && failures < 2) {
+      failures++;
+      return Response.json({}, { status: 503 });
+    }
+  });
+  await showBoard(true);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const work = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace, "work", undefined];
+  const queued = [...work, { status: "queued" }];
+  expect(client.getQueryData(queued)).toMatchObject({ pages: [{ items: [] }] });
+  const filtered = ["root", "agent", "department", "q"].map(name => [...work, { status: "queued", [name]: "other" }]);
+  for (const key of filtered) client.setQueryData(key, { pages: [{ items: [] }] });
+  const waiting = [...work, { status: "waiting", q: "notes" }];
+  const sibling = boardWork(2, { status: "waiting", revision: 9 });
+  client.setQueryData(waiting, { pages: [{ items: [paused] }, { items: [sibling] }] });
+  await userEvent.click(lane("Waiting").getByRole("button", { name: "Continue now" }));
+  await waitFor(() => expect(failures).toBe(2), { timeout: 3000 });
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(lane("To do").getByText(/Waiting for capacity/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Continue now" })).toBeNull();
+  expect(client.getQueryData(queued)).toMatchObject({ pages: [{ items: [
+    { id: paused.id, status: "queued", revision: 8, holds: ["capacity"] },
+  ] }] });
+  expect(client.getQueryData([...work, { status: "waiting" }])).toMatchObject({ pages: [{ items: [] }] });
+  expect(client.getQueryData(waiting)).toMatchObject({ pages: [{ items: [] }, { items: [sibling] }] });
+  for (const key of filtered) expect(client.getQueryData(key)).toMatchObject({ pages: [{ items: [] }] });
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(lane("To do").queryByText(/Waiting for capacity/)).toBeNull());
+  expect(client.getQueryData(queued)).toMatchObject({ pages: [{ items: [] }] });
+});
+
 it.each(["board", "item"])("shows the confirmed hold on the %s if the refresh after Continue now fails", async view => {
   role = "admin";
   planning = { originator: member, revision: 7, can_continue_now: true, not_before: "2099-01-01T08:00:00Z" };
@@ -8974,11 +9096,9 @@ it.each(["board", "item"])("shows the confirmed hold on the %s if the refresh af
   const key = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace];
   const id = view === "board" ? boardWork(1).id : item;
   const search = [...key, "work", undefined, { q: "notes" }];
-  const newer = { ...entry, id, revision: 9, status: "working" };
   const sibling = boardWork(2);
-  client.setQueryData(search, { pages: [{ items: [newer, sibling] }, { items: [{ ...entry, id, revision: 7 }] }] });
+  client.setQueryData(search, { pages: [{ items: [sibling] }, { items: [{ ...entry, id, revision: 7 }] }] });
   const detail = [...key, "item", id, undefined];
-  if (view === "board") client.setQueryData(detail, newer);
   const read = view === "board" ? "work" : "item";
   mapResponses(name => name === read ? Response.json({}, { status: 503 }) : undefined);
   await userEvent.click(button);
@@ -8988,9 +9108,9 @@ it.each(["board", "item"])("shows the confirmed hold on the %s if the refresh af
   expect(screen.queryByText(/Work can start no earlier/)).toBeNull();
   expect(screen.getByText(/Waiting for capacity/)).toBeVisible();
   expect(client.getQueryData(search)).toMatchObject({ pages: [
-    { items: [newer, sibling] }, { items: [{ id, revision: 8, holds: ["capacity"] }] },
+    { items: [sibling] }, { items: [{ id, revision: 8, holds: ["capacity"] }] },
   ] });
-  if (view === "board") expect(client.getQueryData(detail)).toEqual(newer);
+  expect(client.getQueryData(detail)).toMatchObject({ id, revision: 8, holds: ["capacity"] });
 });
 
 it.each([
