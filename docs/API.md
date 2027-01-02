@@ -1614,7 +1614,7 @@ Create a new API key. The full key is returned only in this response and cannot 
 | `name`       | string | Yes      | Human-readable name for the key              |
 | `scopes`     | string | No       | Space-separated scopes (default: `"read"`)   |
 | `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days for ordinary keys. For personal keys created with a caller access token, 30 days is the default and the maximum. Stored and returned at millisecond precision. |
-| `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. Refused for keys created with a caller access token. |
+| `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. Refused for personal keys created with a caller access token. |
 | `description` | string | No      | Optional description of key purpose          |
 | `allowed_service_ids` | string[] | No | UserService IDs this key can proxy; omitted means empty. Incompatible with `allow_all_services: true`. |
 | `allowed_node_ids` | string[] | No | Node IDs this key can route through; omitted means empty. Incompatible with `allow_all_nodes: true`. |
@@ -6314,6 +6314,42 @@ val response = client.newCall(request).execute()
 
 ### User Consents
 
+#### POST /api/v1/users/me/app-consent/prepare
+
+The [app consent page](OIDC.md#app-consent-inside-nyxid) sends `client_id` and
+`service_ids` (0–40 connection UUIDs or service slugs, mixed if needed).
+Always send the array, including `[]` for no services. The limit applies
+before deduplication. Both endpoints require a personal browser session
+and a trusted frontend Origin. The app must be enabled for caller exchange
+and support its five scopes.
+
+A successful review contains the registered `client_name`, space-separated
+`scopes`, `services`, booleans `replaces_all` and `ends_machine_access` and a signed `review`. Each service
+has a resolved connection `id`, `name`, `slug`, boolean `preselected` and, for
+shared connections, `org_name`. Only proposed connections matching the
+registered catalog defaults are preselected. Show the others unchecked in
+a separate group. Keep the review and choices in page memory.
+
+An empty request with an unrestricted grant returns only `{"unchanged":true}`.
+There is no approval to submit. Unknown and inaccessible services return the
+same 409 with `details.service_unavailable` set to true and no proposed names
+or IDs. Show a link to Services.
+
+#### POST /api/v1/users/me/app-consent/allow
+
+Send the signed `review` and `service_ids` containing all checked
+connection IDs, or `[]` for none. Preselected connections can be unchecked.
+Every ID must belong to the signed review. NyxID rechecks the entire proposal. Existing explicit permissions stay in force. A new grant with no
+connections records an explicit empty list.
+
+Only a signed `replaces_all` decision with a nonempty selection may replace
+an unrestricted grant. Show the [replacement notice](OIDC.md#app-consent-inside-nyxid)
+and label the action **Allow only these**. The grant must match the reviewed
+fingerprint. Keep the old scopes and expiry and add any missing reviewed scopes. Warn that Machine access ends only when `ends_machine_access` is true. Success returns 204
+without a redirect. Replaying the same live decision leaves the grant and
+activity unchanged. A changed or expired review returns 409. Prepare again
+with the registered defaults after a failed approval.
+
 #### GET /api/v1/users/me/consents
 
 List all OAuth consents the current user has granted to third-party applications.
@@ -7941,7 +7977,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
-| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Selecting a service requires all five client scopes (`openid profile email roles proxy`). Removing any later stops exchanges with `exchange_not_allowed`. Defaults to off. An empty string disables new exchanges. Clearing or replacing the service permanently ends existing caller bindings. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and an active confidential client with a secret. All serving replicas must support activation. NyxID audits each change. |
+| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Only one active app may name each service. Selecting a service requires all five client scopes (`openid profile email roles proxy`). Removing any later stops exchanges with `exchange_not_allowed`. Defaults to off. An empty string disables new exchanges. Clearing or replacing the service permanently ends existing caller bindings. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and a confidential client with a secret. For a disabled app the only permitted caller setting change is clearing the service. All serving replicas must support activation. NyxID audits each change. |
 | `binding_idle_days` | integer | Idle limit since the last exchange, 1–90 days inclusive. Defaults to 7. |
 | `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. Enabling requires support on all serving replicas. NyxID audits each change. Turning it off stops creation, renewal and explicit confirmation immediately. Ordinary use and ending a key still work. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
@@ -10419,11 +10455,12 @@ rejected. Every read and preview uses the acting person's live source access.
 | `POST /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner with write access. Send an empty JSON object to issue exactly the prepared key with its reviewed operation limits in one write. The successful response contains `id`, `expires_at` and one-time `full_key` with caching disabled. Unknown, foreign, expired or used requests cannot reveal a value. |
 | `GET /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Read the signed-in owner's current review for one CMA agent of a paused setup. The zero-based agent index is bound to the approved version and workspace. The `connects` flag shows whether confirmation would connect CMA. |
 | `POST /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Send the exact `review` and `expires_at` within 30 days. Omit expiry only to accept an existing active grant. Returns `linked` and `until`. The job separately checks registration. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations` | [New personal CMA agent](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns workspace name, payer, connection decision, NyxID slot, nullable CMA Sandbox quota, management URL, new Sandbox choice and a page of personal Sandboxes. A blocked choice has no review. A null quota is advisory. A held reservation blocks with `cma_sandbox_slot_held`. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/places` | Query `workspace` and `sandbox`. Returns that Sandbox's choices with parent, label, blockers and opaque review. |
-| `POST /api/v1/assistant/nyxagent/workspaces/cma-creations` | One UUID `Idempotency-Key` and closed JSON up to 64 KiB. Send `workspace`, `parent` (kind `new` or `workspace` with both `sandbox_id` and `workspace_id`), `review`, `name` (trimmed, no control characters, 1–64 characters and at most 80 UTF-8 bytes), `system_prompt` (1–8192), `preset` (`guarded` or `autonomous`), `duration_days` (1, 7, 14 or 30), `payer` (`self`) and boolean `connects`. Returns 202 progress or 200 replay. Changed input conflicts. A replay after cleanup returns 410. A new key at the per-person limit returns 409 `cma_creation_limit_reached`. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations` | [New personal CMA agent](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns workspace name, payer, connection decision, NyxID slot, nullable CMA Sandbox quota, management URL, new Sandbox choice and a page of personal Sandboxes. A blocked choice has no review. With [CMA app consent](chat/14-guild.md#personal-cma-agents) enabled, each available choice includes `consent` with the [app review fields](#post-apiv1usersmeapp-consentprepare) unless the owner already has a live all-services grant for the app. A null numeric quota is advisory. Missing service requirements block approval. A held reservation blocks with `cma_sandbox_slot_held`. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/places` | Query `workspace` and `sandbox`. Returns that Sandbox's choices with parent, label, blockers, opaque review and the same optional app consent. |
+| `POST /api/v1/assistant/nyxagent/workspaces/cma-creations` | One UUID `Idempotency-Key` and closed JSON up to 64 KiB. Send `workspace`, `parent` (kind `new` or `workspace` with both `sandbox_id` and `workspace_id`), `review`, `name` (trimmed, no control characters, 1–64 characters and at most 80 UTF-8 bytes), `system_prompt` (1–8192), `preset` (`guarded` or `autonomous`), `duration_days` (1, 7, 14 or 30), `payer` (`self`) and boolean `connects`. When a choice has `consent`, include `consent_review` from its signed `consent.review`. The personal browser press adds any displayed services and queues the job in one transaction. An existing all-services grant leaves the job unstamped and the grant unchanged. Returns 202 progress or 200 replay. Changed input conflicts. A replay after cleanup returns 410. A new key at the per-person limit returns 409 `cma_creation_limit_reached`. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/jobs` | Query `workspace` and optional `cursor`. Up to 20 jobs for this person, newest first, with `check_first` and `next_cursor`. Alternatively query only `open=true` for `limit` and all this person's unfinished, unstopped `jobs` across workspaces with `workspace`, `workspace_name` and `can_cancel`. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}` | Owner progress with status, step, elapsed time, phase, permission, expiry and observed IDs. Poll using `poll_after_seconds` until null. If a cancelled or expired job reports `cma_sandbox_slot_held`, the [form](chat/14-guild.md#personal-cma-agents) continues limited progress reads, including when recovery binds the Sandbox before reporting the agent ID. Waiting actions are `sign_in` and `review`. A credential wait before or after admission keeps polling and returns a nullable `login_url` from the confirmed deployment. A failed or cancelled job can report a display-only `agent_id` with `check_first: true`, including an ID found by later recovery. Failure reasons include `cma_parent_unavailable`, `cma_permission_absent`, `cma_agent_deleted` and `cma_link_changed`. For a changed link, use `permission` to distinguish `none` from `unknown`. When `check_first` is true show the job and inventory without offering repeat creation, except for `cma_agent_start_failed`. This reason requires a failed CMA operation at step `cma_agent`, permission `none`, no registration and a matching owner and parent on a single read of the named agent with status `failed`, `deleting` or `deleted`. An inconclusive read keeps the original failure reason and warning. Show the unlinked ID and allow a new creation only after explicit confirmation with a new key. A nullable `slot_reason` reports `cma_sandbox_slot_held` separately from failure or cancellation. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}` | Owner progress with status, step, elapsed time, phase, permission, expiry and observed IDs. Poll using `poll_after_seconds` until null. If a cancelled or expired job reports `cma_sandbox_slot_held`, the [form](chat/14-guild.md#personal-cma-agents) continues limited progress reads, including when recovery binds the Sandbox before reporting the agent ID. Waiting actions are `allow`, `sign_in` and `review`. A credential wait keeps polling. With app consent enabled, a synchronous `409 consent_required` without resource or operation IDs also starts a wait for an unstamped job. With an enabled app and a verified service list, the wait returns `allow` and `consent` alongside the verified `login_url`. With the setting off, `sign_in` uses a nullable `login_url` from the confirmed deployment. A failed or cancelled job can report a display-only `agent_id` with `check_first: true`, including an ID found by later recovery. Failure reasons include `cma_parent_unavailable`, `cma_permission_absent`, `cma_agent_deleted` and `cma_link_changed`. For a changed link, use `permission` to distinguish `none` from `unknown`. When `check_first` is true show the job and inventory without offering repeat creation, except for `cma_agent_start_failed`. This reason requires a failed CMA operation at step `cma_agent`, permission `none`, no registration and a matching owner and parent on a single read of the named agent with status `failed`, `deleting` or `deleted`. An inconclusive read keeps the original failure reason and warning. Show the unlinked ID and allow a new creation only after explicit confirmation with a new key. A nullable `slot_reason` reports `cma_sandbox_slot_held` separately from failure or cancellation. |
+| `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/consent` | Personal browser only. Send `{"review": consent.review}` for a job waiting on `allow`. Returns progress for the same job. A changed selection returns 409. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/cancel` | Send `{}` before permission dispatch. Returns progress. A spent decision conflicts. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/review` | For `session_only: false`, read current workspace name, owner, role, place, rules, duration, payer, connection, `active_until` and `can_confirm`. After permission dispatch, `session_only: true` returns only `workspace` and `review` alongside the flag. If the agent is deleting or deleted, a permission review ends the job and returns 409 `cma_agent_deleted`. Refresh progress to see the ID. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/review` | Send `review` and the displayed `duration_days`. Omit duration when acknowledging an active permission or continuing a session-only review. Returns 202 progress. Stale reviews cannot authorize a grant. A deleting or deleted agent ends a permission review with the same 409 as GET. |
@@ -10515,6 +10552,29 @@ Keyed retries must repeat the submitted text exactly, including formatting.
 During rollout an older replica can return 404 or 405. Retry the keyed route
 with the original request ID. The legacy POST creates an independent login per
 call. The ID-specific PUT atomically replaces a login.
+
+## CMA creation consent
+
+These POST routes under `/api/v1/assistant/nyxagent` require the owner's
+browser session and trusted Origin. Preparation returns the same fields as
+[app consent](#post-apiv1usersmeapp-consentprepare). All required services are fixed and preselected. Keep the review in memory.
+A changed selection or expired proof requires a fresh review.
+
+When creation waits for the owner's access, including an expired CMA sign-in,
+show the approval and **Sign in to CMA** together. Signing in keeps the
+existing grant. Until CMA accepts a creation request approved for named
+services, the owner must review the list again if the required services
+change or permission is withdrawn.
+
+If a connection required by CMA is unavailable, the chat card route
+returns HTTP 403 (`missing_access`) with `details.reason` set to
+`cma_connection_required`. The card shows the name from CMA's quota in
+`details.target`. Check the connection in Services and refresh the review.
+
+| Route | Prepare | Allow |
+| --- | --- | --- |
+| `/conversations/{id}/acknowledgements/{ack_id}/cma-consent` | Send `{}` for a pending `cma_creation` confirmation | Send `{"review": …}` to record consent and return the allowed acknowledgement atomically. Deny through the ordinary decision route. |
+| `/sandboxes/{id}/consent` | Send `{"generation": …}` for a held Sandbox with `setup_requirement.kind` equal to `cma_consent` | Add `review` to that body. Returns 204 for the same waiting operation. |
 
 ## NyxBot CMA Sandbox management scope
 

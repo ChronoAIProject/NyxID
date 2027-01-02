@@ -540,8 +540,22 @@ use a clock. Reduced-motion preferences disable the spin. Cards do not render
 inside replies.
 While a watch is submitting, waiting or cancelling, the selected
 thread refreshes history every five seconds, including after its assistant reply
-settles. A provisioning request waiting for CMA credentials shows one sign-in
-sentence and an external button in place of the phase, including while minimised.
+settles. A provisioning request waiting for CMA credentials shows the
+[reviewed connections](12-cma-sessions.md#owner-approval-for-cma-creation)
+and **Allow**. For a prior all-services grant, show the
+[replacement notice](../OIDC.md#app-consent-inside-nyxid) and **Allow only these**.
+The earlier sign-in ends. Existing app keys keep their services and can
+be revoked under Agent Keys. Mention Machine access only if it ends.
+Show the five permissions, the app grant's duration even if creation fails,
+and the **Access & Authorizations** destination at `/settings/consents`. Use the
+card language for the full explanation. Whenever creation waits for the
+owner's access, including an expired CMA sign-in, show the verified sign-in
+link below the review. Signing in preserves all-services access. Until CMA
+accepts a creation request approved for named services, the owner must
+review the list again if the required services change or permission is
+withdrawn.
+With caller bindings off, show one sign-in sentence and an
+external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.
 Server polling continues independently of the page. Cards restore from
 history after reload and remain in the thread that made the call. Submission

@@ -213,14 +213,16 @@ pub(super) async fn create(
     if let Some(r) = &row {
         // A legacy 409 releases the reservation even on a replay after a
         // lost reply. Reacquire with the same key and keep any earlier
-        // uncertainty. A settled covered key can never be reopened.
+        // uncertainty. Only a pre-admission refusal permits a covered retry.
         let signing_in = c.action.as_deref() == Some("sign_in") && c.operation.is_none();
         if r.submission_state == "confirmed_not_created"
-            && (r.covered_key.is_some() || (!c.credential_retry && !signing_in))
+            && ((r.covered_key.is_some() && !r.credential_refusal)
+                || (!c.credential_retry && !signing_in))
         {
             return Err(failed("cma_creation_failed"));
         }
         if r.covered_key.is_some()
+            && !r.credential_refusal
             && r.operation_id.is_none()
             && r.first_dispatched_at.is_some()
             && !c.credential_retry
@@ -240,6 +242,23 @@ pub(super) async fn create(
         .operation
         .as_deref()
         .or_else(|| row.as_ref()?.operation_id.as_deref());
+    // Accepted operations continue polling. Only a new submission can
+    // receive a synchronous request for consent.
+    let caller_enabled = if op.is_none() && c.agent.is_none() {
+        match consent::dispatch(state, p, &links, c).await? {
+            consent::Dispatch::Wait => {
+                set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
+                return Ok(None);
+            }
+            consent::Dispatch::Ordinary => false,
+            consent::Dispatch::CallerEnabled => true,
+        }
+    } else {
+        false
+    };
+    if c.action.as_deref() == Some("sign_in") {
+        set.extend(doc! {"cma.action":null,"creation.steps.1.reason":null});
+    }
     // Mutable details can require a new permission review, but they cannot
     // change the identity, bytes or key of an already dispatched creation.
     let (status, value) = if let Some(id) = &c.agent {
@@ -265,14 +284,19 @@ pub(super) async fn create(
         if connects || !reviewed(c, &facts, &payload["facts"]) {
             return Err(Error::Changed);
         }
-        let choice = current_choice(state, p, &ctx, &facts, form, Some(key)).await?;
+        let (choice, _) = current_choice(state, p, &ctx, &facts, form, Some(key)).await?;
         if choice["review"] != c.reviewed_choice.as_deref().unwrap_or(&form.review) {
             return Err(Error::Changed);
         }
         Box::pin(ctx.links.submit(key, wire, &ticket)).await?
     };
     let earlier_unknown = ticket.earlier_creation_uncertain;
-    let (operation, agent) = match receipt(&value, op, status) {
+    let outcome = if caller_enabled && admission::consent_required(status, &value) {
+        Err(failed(SIGN_IN))
+    } else {
+        receipt(&value, op, status)
+    };
+    let (operation, agent) = match outcome {
         Err(Error::Reason(_, SIGN_IN)) => {
             set.extend(
                 doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN,
@@ -508,7 +532,12 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
         .ok_or(Error::Changed)?;
     let row = journal(&state.db, &h, wire, deployment).await?;
     let no_unknown_send = run.steps[1].attempted_at.is_none() || c.credential_retry;
-    let confirmed = if let Some(r) = row.as_ref().filter(|r| r.first_dispatched_at.is_none()) {
+    let confirmed = if row
+        .as_ref()
+        .is_some_and(|r| r.credential_refusal && r.submission_state == "confirmed_not_created")
+    {
+        true
+    } else if let Some(r) = row.as_ref().filter(|r| r.first_dispatched_at.is_none()) {
         // Withdrawal releases this generation even if an older send is unresolved.
         admission::withdraw_pending(&state.db, r).await.is_ok() && no_unknown_send
     } else {
@@ -602,6 +631,11 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(
     let db = &transaction_service::durable_database(&state.db);
     let mut set =
         doc! {"cma.action":null,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null};
+    // Keep an unanswered wait on a transient lookup failure. Only clear it
+    // after finding an accepted operation or authorizing a real submission.
+    if slot == 1 && c.operation.is_none() && c.action.as_deref() == Some("sign_in") {
+        set.extend(doc! {"cma.action":"sign_in","creation.steps.1.reason":SIGN_IN});
+    }
     let p = Person {
         user: h.user_id.parse().map_err(|_| Error::Invalid)?,
         sid: run.session_id.parse().map_err(|_| Error::Invalid)?,

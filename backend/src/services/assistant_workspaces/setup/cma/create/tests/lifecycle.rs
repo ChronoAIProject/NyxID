@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
 
 #[derive(Default)]
 struct Remote {
+    requirements: Option<Value>,
     creations: Vec<(String, Vec<u8>)>,
     share: Option<Value>,
     grant: Option<Value>,
@@ -43,7 +44,13 @@ impl Remote {
         let method = r.method.as_str();
         let route = r.url.path().strip_prefix("/api/v1/").unwrap();
         match (method, route) {
-            ("GET", "account/quota") => ok(json!({"sandboxes":self.quota})),
+            ("GET", "account/quota") => {
+                let mut reply = json!({"sandboxes":self.quota});
+                if let Some(services) = &self.requirements {
+                    reply["sandbox_creation_services"] = services.clone();
+                }
+                ok(reply)
+            }
             ("GET", "sandboxes") if self.limit && !self.signed_in => ok(json!({"items":[]})),
             ("GET", "sandboxes") => ok(json!({"items":[sandbox]})),
             ("GET", "sandboxes/box") => ok(sandbox),

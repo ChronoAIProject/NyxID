@@ -335,6 +335,7 @@ pub(super) fn recovery_submission(creation: &AssistantCmaCreation) -> String {
 type SetupTicket = super::assistant_workspaces::setup::apply::Ticket;
 
 pub struct CmaDispatchPermit {
+    frontend_url: String,
     setup: Option<SetupTicket>,
     db: Database,
     gateway: CatalogCmaGateway,
@@ -475,7 +476,10 @@ async fn store_creation_in_session(
         return Ok(previous);
     }
     // Only publish the candidate envelope under the ID used to seal it.
-    if candidate.id != previous.id || previous.covered_key.is_some() {
+    if candidate.id != previous.id
+        || previous.covered_key != candidate.covered_key
+        || (previous.covered_key.is_some() && !previous.credential_refusal)
+    {
         return Err(drift());
     }
     let mut next = previous.clone();
@@ -503,7 +507,7 @@ async fn store_creation_in_session(
 
 pub(super) struct ReservationJournal<'a> {
     build: &'a (dyn Fn(&AssistantCmaSandbox) -> AssistantCmaCreation + Send + Sync),
-    pub(super) setup: Option<&'a SetupTicket>,
+    setup: Option<&'a SetupTicket>,
 }
 
 impl ReservationJournal<'_> {
@@ -516,13 +520,8 @@ impl ReservationJournal<'_> {
         let candidate = (self.build)(parent);
         if let Some(ticket) = self.setup {
             ticket.reserve_creation(db, tx, parent.generation).await?;
-            store_creation_in_session(db, &candidate, tx).await?;
-        } else {
-            db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
-                .insert_one(candidate)
-                .session(tx)
-                .await?;
         }
+        store_creation_in_session(db, &candidate, tx).await?;
         Ok(())
     }
 }
@@ -846,7 +845,7 @@ async fn change_with_ticket(
             }
             let parent = fence_parent(db, &current, tx).await?;
             if matches!(change, CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, .. })
-                && parent.operation_id.is_some()
+                && current.creates_sandbox && parent.operation_id.is_some()
             {
                 return Err(drift());
             }
@@ -855,9 +854,10 @@ async fn change_with_ticket(
             apply_creation_change(&mut next, &mut next_parent, change)?;
             // Stop can win before the worker saves the sign-in wait. Keep
             // this proof with the release, separate from the key's audit history.
-            if let CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, status: 422, code } = change
-                && code == "connection_required"
-                && ticket.is_some_and(|t| !t.earlier_creation_uncertain)
+            if let CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, status, code } = change
+                && ((*status == 422 && code == "connection_required" && ticket.is_some())
+                    || (*status == 409 && code == "consent_required"))
+                && ticket.is_none_or(|t| !t.earlier_creation_uncertain)
             {
                 next.credential_refusal = true;
             }
@@ -983,6 +983,7 @@ pub(crate) async fn admit<'a>(
     })();
     let db = super::transaction_service::durable_database(db);
     let mut permit = CmaDispatchPermit {
+        frontend_url: config.frontend_url.clone(),
         setup,
         db: db.clone(),
         gateway,
@@ -1075,6 +1076,7 @@ pub(crate) async fn admit<'a>(
                 return Err(completed());
             }
             if previous.covered_key.is_some()
+                && !previous.credential_refusal
                 && previous.submission_state == "confirmed_not_created"
             {
                 return Err(sandboxes::covered_creation_settled());
@@ -1161,7 +1163,10 @@ pub(crate) async fn admit<'a>(
             _ => None,
         };
         let idempotency_key = permit.key.as_deref().ok_or_else(invalid)?;
-        let new_covered_intent = pending_creation.is_none() && covered_key.is_some();
+        let reserve_covered = covered_key.is_some()
+            && pending_creation.as_ref().is_none_or(|row| {
+                row.submission_state == "confirmed_not_created" && row.credential_refusal
+            });
         let journal_for = |sandbox: &AssistantCmaSandbox| AssistantCmaCreation {
             id: id.clone(),
             user_id: owner.into(),
@@ -1198,7 +1203,7 @@ pub(crate) async fn admit<'a>(
         db.collection::<AssistantCmaCreation>(COLLECTION_NAME)
             .create_indexes(indexes())
             .await?;
-        let joint_reservation = new_covered_intent || (creates_sandbox && permit.setup.is_some());
+        let joint_reservation = reserve_covered || (creates_sandbox && permit.setup.is_some());
         let sandbox = match existing_parent {
             Some(parent) => parent,
             None if joint_reservation => {
@@ -1230,7 +1235,7 @@ pub(crate) async fn admit<'a>(
         let mut candidate = journal_for(&sandbox);
         let creation = if joint_reservation {
             if let Some(saved) = reservation_admin::creation_for_sandbox(&db, &sandbox).await? {
-                // A form retry reopened the journal in the reservation transaction.
+                // A credential retry reopened the journal in the reservation transaction.
                 if let Some(previous) = &pending_creation
                     && previous.submission_state == "confirmed_not_created"
                     && previous.sandbox_generation != sandbox.generation
@@ -1463,6 +1468,57 @@ pub(super) fn agent_limit_refusal(value: &Value) -> bool {
             .all(|field| value[field].is_null())
 }
 
+/// CMA can request access before admitting an Agent or Sandbox creation.
+/// A receipt takes precedence, even on an error response.
+pub(crate) fn consent_required(status: u16, value: &Value) -> bool {
+    status == 409
+        && (value["code"] == "consent_required" || value["error"] == "consent_required")
+        && ["id", "operation_id", "agent_id", "sandbox_id"]
+            .iter()
+            .all(|&key| value[key].is_null())
+}
+
+/// Only the admission guard can attach this guidance. HTTP headers and
+/// provider responses cannot signal that a watch has no operation to track.
+#[derive(Clone)]
+pub(super) struct ConsentAdvice {
+    pub(super) text: String,
+    pub(super) no_operation: bool,
+}
+
+impl CmaDispatchPermit {
+    async fn consent_response(&self) -> Value {
+        use super::oauth_app_consent::cma;
+        let mut response = serde_json::json!({"error":"consent_required",
+            "instructions":"Explain in the user's language. Wait for the user, then retry only the original body and Idempotency-Key. Keep the same parent."});
+        let url = match cma::registration(&self.db, &self.target.id).await {
+            Ok(Some(app)) => {
+                let quota = self.gateway.creation_quota(&self.owner).await.ok();
+                quota.and_then(|q| cma::review_url(&self.frontend_url, &app, &q))
+            }
+            Ok(None) => {
+                if let Ok(base) = url::Url::parse(&self.target.base_url) {
+                    let login = super::assistant_cma_gateway::credential_login_url(base);
+                    response["message"] =
+                        format!("Sign in to CMA at {login} to continue this creation.").into();
+                    response["login_url"] = login.into();
+                    return response;
+                }
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some(url) = url {
+            response["message"] = format!("Review the services CMA needs in NyxID at {url}, then ask me to continue this creation.").into();
+            response["consent_url"] = url.into();
+        } else {
+            response["message"] =
+                "The services CMA needs could not be loaded. Try again later.".into();
+        }
+        response
+    }
+}
+
 /// CMA caches the Sandbox body verdict and owner limit under the exact key and
 /// wire digest. Authentication, budget and buffering failures can precede that
 /// ledger. The Agent lifecycle also decodes the body before consulting its ledger.
@@ -1473,8 +1529,16 @@ fn creation_refusal(
     body: &[u8],
     form: bool,
 ) -> Option<CreationChange> {
+    let value: Value = crate::unique_json::from_slice(body).ok()?;
+    if creation.method == "POST" && consent_required(status, &value) {
+        return Some(CreationChange::Refused {
+            evidence: RefusalEvidence::ThisAttempt,
+            status,
+            code: "consent_required".into(),
+        });
+    }
     // Covered keys otherwise settle only from CMA's durable outcome lookup.
-    let value = if status == 503 {
+    if status == 503 {
         let mut markers = response_headers.get_all(CREATE_ATTEMPT_HEADER).iter();
         if markers.next()?.as_bytes() != CREATE_ATTEMPT_NOT_ADMITTED.as_bytes()
             || markers.next().is_some()
@@ -1482,13 +1546,9 @@ fn creation_refusal(
         {
             return None;
         }
-        crate::unique_json::from_slice(body).ok()?
-    } else {
-        if creation.covered_key.is_some() {
-            return None;
-        }
-        crate::unique_json::from_slice(body).ok()?
-    };
+    } else if creation.covered_key.is_some() {
+        return None;
+    }
     let path = creation.path.as_str();
     if creation_refusal_confirms_no_resource(path, status, &value) {
         if form && creation.creates_sandbox && path == "/api/v1/agents" {
@@ -1660,8 +1720,18 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         Ok(())
     }
     async fn observe_response(&self, response: reqwest::Response) -> AppResult<reqwest::Response> {
-        let observes_creation =
-            self.creation.is_some() || self.path.starts_with("/api/v1/agent-lifecycle/");
+        // Existing, untracked parents have no journal but their caller
+        // still needs a trusted review link for a synchronous refusal.
+        let access_reply = response.status() == http::StatusCode::CONFLICT
+            && matches!(
+                self.operation,
+                Operation::CreateSandbox
+                    | Operation::CreateAgent { .. }
+                    | Operation::WorkspaceAgent { .. }
+            );
+        let observes_creation = self.creation.is_some()
+            || access_reply
+            || self.path.starts_with("/api/v1/agent-lifecycle/");
         if !observes_creation {
             return Ok(response);
         }
@@ -1682,6 +1752,7 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
         })
         .await
         .map_err(|_| AppError::Conflict("cma_creation_result_unknown".into()))??;
+        let mut no_operation = self.creation.is_none();
         if let Some(creation) = &self.creation {
             if status.is_success() {
                 let value = serde_json::from_slice(&bytes)
@@ -1727,7 +1798,10 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                     self.setup.is_some(),
                 )
             {
-                change_with_ticket(&self.db, creation, change, self.setup.as_ref()).await?;
+                let settled =
+                    change_with_ticket(&self.db, creation, change, self.setup.as_ref()).await?;
+                no_operation = settled.submission_state == "confirmed_not_created"
+                    && settled.credential_refusal;
             }
         } else if status.is_success()
             && let Some(operation) = self.path.strip_prefix("/api/v1/agent-lifecycle/")
@@ -1742,6 +1816,30 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
                 &value,
             )
             .await?;
+        }
+        if access_reply
+            && self.setup.is_none()
+            && let Ok(value) = crate::unique_json::from_slice(&bytes)
+            && consent_required(status.as_u16(), &value)
+        {
+            let body = self.consent_response().await;
+            let projected = http::Response::builder()
+                .status(status)
+                .version(version)
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store")
+                .body(body.to_string())
+                .map_err(|_| invalid())?;
+            let mut response = reqwest::Response::from(projected);
+            let text = format!(
+                "{} {}",
+                body["message"].as_str().unwrap_or_default(),
+                body["instructions"].as_str().unwrap_or_default()
+            );
+            response
+                .extensions_mut()
+                .insert(ConsentAdvice { text, no_operation });
+            return Ok(response);
         }
         let mut rebuilt = http::Response::builder()
             .status(status)

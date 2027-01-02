@@ -305,10 +305,34 @@ pub async fn creation_confirm(
     let (Some(key), Ok(Json(form))) = (idempotency_key(&headers), body) else {
         return reply(Err(Error::Invalid));
     };
+    if form.consent_review.is_some()
+        && super::oauth_app_consent::browser(&state, &auth, &headers).is_err()
+    {
+        return reply(Err(Error::Refused));
+    }
     match Box::pin(creation::confirm(&state, p, key, form)).await {
         Ok((true, v)) => private((StatusCode::ACCEPTED, Json(v)).into_response()),
         other => reply(other.map(|(_, v)| v)),
     }
+}
+
+pub async fn creation_allow(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<creation::Allow>, JsonRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    if super::oauth_app_consent::browser(&state, &auth, &headers).is_err() {
+        return reply(Err(Error::Refused));
+    }
+    let Ok(Json(body)) = body else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(creation::allow(&state, p, &id, body)).await)
 }
 
 pub async fn creation_review(

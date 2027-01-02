@@ -23,6 +23,8 @@ use serde_json::Value;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod replacement;
+
 const CREATE: &str = "/oauth/bindings";
 const TOKEN: &str = "/oauth/token";
 const IDENTITY: &str = "urn:nyxid:params:oauth:token-type:identity-assertion";
@@ -238,6 +240,9 @@ impl Case {
         all
     }
     fn check(&self, v: &Value, services: &[String]) {
+        self.check_named(v, services, "demo");
+    }
+    fn check_named(&self, v: &Value, services: &[String], slug: &str) {
         assert_eq!(v["token_type"], "Bearer");
         assert_eq!(v["expires_in"], 300);
         assert_eq!(v["scope"], caller::SCOPE);
@@ -255,7 +260,7 @@ impl Case {
         assert_eq!(t.allowed_service_ids.as_deref(), Some(services));
         let mut slugs = vec![self.service.slug.as_str()];
         if !services.is_empty() {
-            slugs.push("demo");
+            slugs.push(slug);
         }
         assert_eq!(t.resources, Some(self.addresses(&slugs)));
     }

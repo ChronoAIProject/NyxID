@@ -816,6 +816,41 @@ records the setup without opening or starting a NyxBot turn. The form uses the
 personal CMA links and `assistant:workspace-cma-agent-create-v1`. A new Sandbox
 also requires the personal Sandboxes switch.
 
+With [caller bindings](../OIDC.md#caller-binding-settings) enabled for the
+CMA catalog service, **Create and link agent** first checks for a live grant
+covering all services for this owner and app. In that case, creation uses
+CMA's existing sign-in without a consent review, grant change or job stamp.
+A synchronous `409 consent_required` with no resource or operation ID pauses
+submission. The owner can press **Allow only these** to
+[replace the grant](../OIDC.md#app-consent-inside-nyxid) or sign in to CMA
+again to keep access to all services. Both paths use the same job, key and
+request body.
+
+Otherwise creation grants the registered app access to the displayed
+connections. Exactly one active client must match.
+Its registration must support all five caller scopes and key renewal.
+The browser checks the same serving requirements as the exchange.
+Read sorted `sandbox_creation_services` from the owner's CMA quota for every
+parent, including existing Sandboxes. Match exact IDs, personal and organization
+slugs, then unique catalog aliases. Unknown, disabled, inaccessible or missing
+requirements block approval. Sign the app, owner session, deployment, parent,
+mapping, sorted connection IDs and grant version. Read them again on press.
+A change requires another review. The union preserves earlier explicit grants
+and their expiry. This is separate from the timed workspace permission.
+
+Commit consent, activity, job and receipt together. Only the mapping digest
+survives on the job. An idempotent replay returns that job without granting
+again. Before submitting, recheck the mapping and live consent. For a missing
+grant or credential wait, show **Allow** in NyxID using the same requirements.
+The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
+deadline, operation and creation key. Continue polling accepted operations.
+Show the [sign-in link](12-cma-sessions.md#owner-approval-for-cma-creation)
+below the access decision on every such wait, including an expired CMA
+sign-in. Signing in preserves the grant. Until CMA accepts a creation request
+approved for named services, the owner must review the list again if the
+required services change or permission is withdrawn. With caller bindings
+or key renewal off, only the sign-in link remains.
+
 The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,
 name, exact prompt, rules, duration, owner access, payer, place, creation bytes,

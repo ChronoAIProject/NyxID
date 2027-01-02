@@ -1,3 +1,4 @@
+import { CmaConsentTerms } from "./cma-consent";
 import { useEffect, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -84,7 +85,7 @@ function Start(state: Creation) {
 }
 
 function AgentForm({ board, form, target, select, submit, limited, atLimit }: Creation) {
-  const { fields, choice, source } = usePlaces(board, target, select);
+  const { fields, choice, source, consent } = usePlaces(board, target, select);
   const { register, watch, handleSubmit } = form;
   const { name, system_prompt, preset, days } = watch();
   const nameError = textProblem(name.trim(), "name");
@@ -131,6 +132,7 @@ function AgentForm({ board, form, target, select, submit, limited, atLimit }: Cr
       {fields}
     </fieldset>
     {source && <CreationTerms days={Number(days)} connects={source.connects} />}
+    {consent && <CmaConsentTerms consent={consent} />}
     {submit.error && !atLimit && <p className="text-destructive" role="alert">{notice(submit.error)}</p>}
     <div className="flex justify-end">
       <Button type="submit" variant="primary" isLoading={submit.isPending} disabled={disabled}>

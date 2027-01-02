@@ -1311,6 +1311,59 @@ pub async fn get_client_for_creator(
         .ok_or_else(|| AppError::NotFound("OAuth client not found".to_string()))
 }
 
+// Serialize concurrent assignments on the same service, including activation
+// of a client which kept its service while disabled.
+async fn check_caller_assignment(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    client_id: &str,
+    selector: &Document,
+    replacement: Option<&str>,
+) -> AppResult<()> {
+    let clients = db.collection::<Document>(OAUTH_CLIENTS);
+    let Some(row) = clients
+        .find_one(selector.clone())
+        .projection(doc! {"caller_service_id":1, "is_active":1})
+        .session(&mut *session)
+        .await?
+    else {
+        return Ok(());
+    };
+    let previous = row.get_str("caller_service_id").ok();
+    let Some(service) = replacement.or(previous).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if previous == Some(service) && row.get_bool("is_active") == Ok(true) {
+        return Ok(());
+    }
+    let mut filter = super::retired_service_service::exclusion_filter();
+    filter.extend(doc! {"_id":service,"is_active":true});
+    if db
+        .collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(filter, doc! {"$inc":{"execution_dispatch_fence":1_i64}})
+        .session(&mut *session)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(AppError::ValidationError(
+            "Select an active catalog service".into(),
+        ));
+    }
+    if clients
+        .find_one(doc! {"_id":{"$ne":client_id},"is_active":true,"caller_service_id":service})
+        .projection(doc! {"_id":1})
+        .session(&mut *session)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::ValidationError(
+            "Another active app already uses this caller service".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Security changes increment a durable source epoch even if bounded grant
 /// invalidation needs additional batches. Re-enabling cannot restore old grants.
 async fn apply_client_update(
@@ -1338,6 +1391,15 @@ async fn apply_client_update(
         .and_run2(async move |session| {
             let db = &db;
             let result: AppResult<mongodb::results::UpdateResult> = async {
+                let set = mutation.get_document("$set").ok();
+                let cleared = mutation
+                    .get_document("$unset")
+                    .is_ok_and(|u| u.contains_key("caller_service_id"));
+                let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
+                let activating = set.is_some_and(|s| s.get_bool("is_active") == Ok(true));
+                if !cleared && (replacement.is_some() || activating) {
+                    check_caller_assignment(db, session, &client_id, &filter, replacement).await?;
+                }
                 let mut update = mutation.clone();
                 if security {
                     update.insert("$inc", doc! { "machine_external_security_revision": 1_i64 });
@@ -1352,11 +1414,6 @@ async fn apply_client_update(
                 }
                 // Revocation and the setting share one transaction. Returning
                 // to a previous service cannot restore the old proof keys.
-                let set = mutation.get_document("$set").ok();
-                let cleared = mutation
-                    .get_document("$unset")
-                    .is_ok_and(|u| u.contains_key("caller_service_id"));
-                let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
                 if cleared
                     || replacement.is_some()
                     || set.is_some_and(|s| s.get_bool("is_active").ok() == Some(false))
@@ -1687,8 +1744,10 @@ pub async fn admin_update_client(
                 oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             };
             let client = get_client(db, client_id).await?;
-            if !client.is_active
-                || update.is_active == Some(false)
+            let clearing_only = settings.caller_service_id == Some("")
+                && settings.binding_idle_days.is_none()
+                && update.is_active != Some(true);
+            if ((!client.is_active || update.is_active == Some(false)) && !clearing_only)
                 || client.client_type != "confidential"
                 || matches!(client.client_secret_hash.as_str(), "" | "NONE")
             {
@@ -1696,7 +1755,7 @@ pub async fn admin_update_client(
                     "Caller bindings require an active confidential client with a secret".into(),
                 ));
             }
-            filter.insert("is_active", true);
+            filter.insert("is_active", client.is_active);
             filter.insert("client_type", "confidential");
             filter.insert("client_secret_hash", client.client_secret_hash);
             let mut activate = false;

@@ -1081,11 +1081,11 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
     if (!canMaintainAgent && acknowledgement.kind !== "action") return null;
     return <ReviewCardTarget selected={search.card === acknowledgement.id}>
       <NyxAgentAcknowledgementCard
-        acknowledgement={acknowledgement} accessMode={accessMode}
+        acknowledgement={acknowledgement} accessMode={accessMode} conversationId={selectedId}
         deciding={Boolean(chat.decidingAcknowledgement)}
         onRequestAgain={!reviewOnly && !chat.isStreaming && !destroyed ? () => requestConfirmationAgain(acknowledgement.id, "confirmation") : undefined}
-        onDecision={async (choice, acceptReducedScope) => {
-          await chat.decideAcknowledgement({ id: acknowledgement.id, choice, acceptReducedScope });
+        onDecision={async (choice, acceptReducedScope, consentReview) => {
+          await chat.decideAcknowledgement({ id: acknowledgement.id, choice, acceptReducedScope, consentReview });
           if (!pinned && selection.current === selectedId &&
             setupIdentityRevision === getAssistantIdentityRevision()) {
             setFocusRequest((value) => value + 1);

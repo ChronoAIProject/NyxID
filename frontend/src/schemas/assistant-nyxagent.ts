@@ -334,7 +334,7 @@ export const cardLinesSchema = z.array(z.object({ template: z.string(), name: z.
 export type CardLines = z.infer<typeof cardLinesSchema>;
 export const nyxAgentActionConfirmationSchema = z.object({
   presentation: z.object({ lines: cardLinesSchema, identifiers: z.array(z.string()) }).nullish(),
-  mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
+  mandatory: z.enum(["zoho_lark_archive", "cma_creation"]).nullish().catch(undefined),
   key_request: z.object({
     name: z.string().min(1),
     services: z.array(keyServiceReviewSchema).max(8),
