@@ -1,6 +1,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::Method,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use futures::TryStreamExt;
@@ -81,13 +82,41 @@ fn is_caller_access(auth: &AuthUser) -> bool {
         .is_some()
 }
 
+async fn check_organization_management(
+    state: &AppState,
+    auth: &AuthUser,
+    method: Method,
+    route: &str,
+) -> AppResult<()> {
+    if !is_caller_access(auth) {
+        return Ok(());
+    }
+    let client_id = auth
+        .oauth_client_id
+        .as_deref()
+        .ok_or(AppError::OAuthAuthorityUnavailable)?;
+    let client = crate::services::oauth_client_service::get_client(&state.db, client_id).await?;
+    if !client.is_active {
+        return Err(AppError::Unauthorized("Inactive client".into()));
+    }
+    if !client.first_party_management {
+        crate::mw::auth::enforce_app_management(state, client_id, &method, route).await?;
+    }
+    Ok(())
+}
+
 async fn require_caller_key(
     state: &AppState,
     auth: &AuthUser,
     owner: &str,
     id: &str,
+    method: Method,
 ) -> AppResult<()> {
-    if is_caller_access(auth) && owner == auth.user_id.to_string() {
+    if owner != auth.user_id.to_string() {
+        return check_organization_management(state, auth, method, "/api/v1/api-keys/{key_id}")
+            .await;
+    }
+    if is_caller_access(auth) {
         let key = key_service::get_api_key(&state.db, owner, id).await?;
         if !key
             .client_ownership
@@ -1320,6 +1349,7 @@ pub async fn list_keys(
 ) -> AppResult<Json<ApiKeyListResponse>> {
     let actor = auth_user.user_id.to_string();
     let user_id_str = if let Some(target_org_id) = query.org_id.as_deref() {
+        check_organization_management(&state, &auth_user, Method::GET, "/api/v1/api-keys").await?;
         let access = org_service::resolve_owner_access(&state.db, &actor, target_org_id).await?;
         if !access.can_write() {
             return Err(AppError::OrgRoleInsufficient(
@@ -1364,7 +1394,7 @@ pub async fn get_key(
     let actor = auth_user.user_id.to_string();
     if is_caller_access(&auth_user) {
         let owner = resolve_api_key_read_owner(&state, &actor, &key_id).await?;
-        require_caller_key(&state, &auth_user, &owner, &key_id).await?;
+        require_caller_key(&state, &auth_user, &owner, &key_id, Method::GET).await?;
     }
     Ok(Json(
         resolve_api_key_response(&state, &actor, &key_id).await?,
@@ -1521,12 +1551,15 @@ pub async fn plan_key_scope(
     Json(body): Json<ApiKeyScopePlanRequest>,
 ) -> AppResult<Json<api_key_scope_service::EffectiveScopePlan>> {
     let actor = auth_user.user_id.to_string();
-    if body.target_org_id.is_none()
-        && auth_user
-            .token_jti
-            .as_deref()
-            .and_then(crate::services::oauth_broker_service::caller::binding_hash)
-            .is_some()
+    if body.target_org_id.is_some() {
+        check_organization_management(
+            &state,
+            &auth_user,
+            Method::POST,
+            "/api/v1/api-keys/scope-plan",
+        )
+        .await?;
+    } else if is_caller_access(&auth_user)
         && (body.allow_auto_connected_services
             || !body.selected_operations.is_empty()
             || body
@@ -1594,6 +1627,9 @@ pub async fn create_key(
     Creation(body, attempt): Creation<CreateApiKeyRequest>,
 ) -> AppResult<Json<CreateApiKeyResponse>> {
     auth_user.ensure_write_scope()?;
+    if body.target_org_id.is_some() {
+        check_organization_management(&state, &auth_user, Method::POST, "/api/v1/api-keys").await?;
+    }
 
     if body.name.is_empty() {
         return Err(AppError::ValidationError(
@@ -1863,7 +1899,7 @@ pub async fn delete_key(
     let actor = auth_user.user_id.to_string();
     let user_id_str = resolve_api_key_write_owner(&state, &actor, &key_id).await?;
 
-    require_caller_key(&state, &auth_user, &user_id_str, &key_id).await?;
+    require_caller_key(&state, &auth_user, &user_id_str, &key_id, Method::DELETE).await?;
     // Look up platform before delete so we can attribute the event. The
     // delete path only carries `key_id`, so the record must be fetched while
     // it still exists.

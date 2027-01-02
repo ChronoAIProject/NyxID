@@ -1486,9 +1486,18 @@ async fn check_app_management(state: &AppState, parts: &Parts, client_id: &str) 
     {
         return Ok(());
     }
+    enforce_app_management(state, client_id, &parts.method, route).await
+}
+
+pub(crate) async fn enforce_app_management(
+    state: &AppState,
+    client_id: &str,
+    method: &Method,
+    route: &str,
+) -> AppResult<()> {
     state
         .app_management_observations
-        .record(&state.shutdown, client_id, &parts.method, route);
+        .record(&state.shutdown, client_id, method, route);
     if crate::services::feature_flag_service::app_token_management_enforced(&state.db).await? {
         return Err(AppError::unsupported_credential(
             "A first-party human account session is required",

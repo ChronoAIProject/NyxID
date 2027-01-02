@@ -195,4 +195,6 @@ can delete the key and the owning client can end it without a person's
 session. Withdrawal applies to every key of this app for this person.
 
 An explicit `target_org_id` still requires the organization's admin and
-creates an ordinary organization key with no client ownership.
+creates an ordinary organization key with no client ownership. Planning,
+creating, reading and deleting organization keys follow the same app
+management policy as other OAuth access tokens from that client.

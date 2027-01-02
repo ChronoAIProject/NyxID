@@ -154,12 +154,15 @@ impl Case {
                 "subject_token_type":oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE})).await
     }
     async fn bearer(&self, token: &str, path: &str, body: Value) -> Response {
+        self.authorized(token, "POST", path, body).await
+    }
+    async fn authorized(&self, token: &str, method: &str, path: &str, body: Value) -> Response {
         let mut h = HeaderMap::new();
         h.insert(
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
         );
-        self.send("POST", path, h, body).await
+        self.send(method, path, h, body).await
     }
     async fn issued_activity(&self) -> Vec<Document> {
         use futures::TryStreamExt;
@@ -985,8 +988,14 @@ async fn an_explicit_organization_key_keeps_its_ordinary_owner_and_policy() {
         .await
         .unwrap();
     let first = t.create().await;
-    let response=read(t.bearer(first["access_token"].as_str().unwrap(),"/api/v1/api-keys",
-        json!({"name":"Organization","target_org_id":org,"scopes":"write","allowed_service_ids":[],"allowed_node_ids":[],"allow_all_services":false,"allow_all_nodes":false})).await,200).await;
+    let token = first["access_token"].as_str().unwrap();
+    let path = "/api/v1/api-keys";
+    let list = format!("{path}?org_id={org}");
+    let plan = "/api/v1/api-keys/scope-plan";
+    let selection = json!({"target_org_id":org,"selected_service_ids":[]});
+    let create = json!({"name":"Organization","target_org_id":org,"scopes":"write","allowed_service_ids":[],"allowed_node_ids":[],"allow_all_services":false,"allow_all_nodes":false});
+    read(t.bearer(token, plan, selection.clone()).await, 200).await;
+    let response = read(t.bearer(token, path, create.clone()).await, 200).await;
     let row =
         t.f.db
             .collection::<api_key::ApiKey>(api_key::COLLECTION_NAME)
@@ -998,6 +1007,36 @@ async fn an_explicit_organization_key_keeps_its_ordinary_owner_and_policy() {
     assert!(row.client_ownership.is_none());
     assert_eq!(row.scopes, "write");
     assert_eq!(t.counts().await, (1, 1));
+    let detail = format!("{path}/{}", row.id);
+    for url in [&list, &detail] {
+        read(t.authorized(token, "GET", url, Value::Null).await, 200).await;
+    }
+    let flags =
+        t.f.db
+            .collection::<Document>(crate::models::feature_flag_override::COLLECTION_NAME);
+    let now = bson::DateTime::now();
+    flags.insert_one(doc!{"_id":Uuid::new_v4().to_string(),"flag_key":"auth:app-token-management-v1",
+        "target_kind":"global","enabled":true,"updated_by":&t.f.user,"created_at":now,"updated_at":now}).await.unwrap();
+    for (method, url, data) in [
+        ("POST", path, create),
+        ("POST", plan, selection),
+        ("GET", &list, Value::Null),
+        ("GET", &detail, Value::Null),
+        ("DELETE", &detail, Value::Null),
+    ] {
+        let denied = read(t.authorized(token, method, url, data).await, 403).await;
+        assert_eq!(denied["details"]["credential_type"], "oauth_client");
+    }
+    read(t.authorized(token, "GET", path, Value::Null).await, 200).await;
+    flags
+        .delete_one(doc! {"flag_key":"auth:app-token-management-v1"})
+        .await
+        .unwrap();
+    read(
+        t.authorized(token, "DELETE", &detail, Value::Null).await,
+        200,
+    )
+    .await;
     t.f.db.drop().await.unwrap();
 }
 
