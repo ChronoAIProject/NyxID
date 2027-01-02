@@ -1238,6 +1238,24 @@ it.each([
   }
 });
 
+it("keeps polling an approved creation while there is no review or sign-in link", async () => {
+  choices = [{ ...place("Tools"), consent }];
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await screen.findByText("Model connection");
+  current = { ...running, status: "waiting", action: "allow" };
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes[0]?.body).toMatchObject({ consent_review: "signed" });
+  expect(screen.queryByText(/couldn’t verify the services/)).toBeNull();
+  expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  current = ready;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByText("Your agent is ready to take work.")).toBeVisible();
+});
+
 it("shows both services for the selected place and sends only its signed proof", async () => {
   choices = [{ ...place("Tools"), consent }];
   await fill();

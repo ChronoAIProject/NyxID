@@ -179,7 +179,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       {failedStart ? <FailedStart board={board} /> : row.status === "failed" && !expired && <p role="alert">{row.reason === "expired" && row.agent_id
         ? t("{{name}} exists in CMA. Setup timed out.", { name: row.name })
         : reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
-      {row.status === "waiting" && row.action === "allow" && <div className="space-y-2">
+      {row.status === "waiting" && row.action === "allow" && (row.consent || row.login_url) && <div className="space-y-2">
         {row.consent ? <>
           <CmaConsentTerms consent={row.consent} />
           <Button variant="primary" disabled={busy || !!query.error}

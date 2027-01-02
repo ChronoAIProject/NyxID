@@ -838,6 +838,7 @@ permission was withdrawn, the owner must review the list again before
 creation can continue. With caller bindings or key renewal off, only the
 sign-in link remains for these jobs.
 Once approval is recorded, hide the sign-in link even if the setting changes.
+If no review is available, show ordinary progress and keep polling the same job.
 
 The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,
