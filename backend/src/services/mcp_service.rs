@@ -10492,7 +10492,7 @@ mod tests {
                     &state.cloud_response_cache,
                     &McpExecContext {
                         principal: Box::new(
-                            crate::services::identity_service::PrincipalClaims::Person,
+                            crate::services::identity_service::PrincipalClaims::person(),
                         ),
                         strict_response_utf8: false,
                         execution_permission: None,

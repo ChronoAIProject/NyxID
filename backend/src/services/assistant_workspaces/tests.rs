@@ -2003,7 +2003,7 @@ async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
           "works_on":[{"work_item_id":ITEM,"root_id":ITEM,"run_id":"run_00000000000000000000000000","key":"T-1","title":"Plan"}]}));
     }
     let team = json!({"departments":[{"id":DEP,"name":"Studio","leader":AGENT,"revision":1,"person":false,
-        "member_count":6,"max_concurrent_runs":6}],"agents":agents,"coordinator":AGENT,"partial":true,
+        "member_count":6,"max_concurrent_runs":6,"roles":[{"name":"Editor"}]}],"agents":agents,"coordinator":AGENT,"partial":true,
         "next_cursor":"more","as_of":"0000000000000000001"});
     Mock::given(path(format!("/api/v1/workspaces/{WS}/team")))
         .and(wiremock::matchers::query_param("limit", "30"))
@@ -2023,6 +2023,7 @@ async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
     assert_eq!(result["partial"], true);
     assert_eq!(result["next_cursor"], "more");
     assert_eq!(result["agents"][0]["chat"]["kind"], "nyxbot");
+    assert_eq!(result["departments"][0]["has_roles"], true);
     assert_eq!(result["agents"][0]["offline"], true);
     assert_eq!(result["agents"][1]["offline"], false);
     assert_eq!(

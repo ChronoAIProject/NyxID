@@ -146,6 +146,10 @@ export const workItem = z.object({
   used_up_limit: heldLimit.nullish(), can_mention_agents: z.boolean().optional(),
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
+  not_before: z.string().nullish(),
+  can_continue_now: z.boolean().optional(),
+  priority: z.string().optional(),
+  created_at: z.string().nullish(),
   updated_at: z.string().nullish(),
   first_agent_started_at: z.string().nullish(),
   closed_at: z.string().nullish(),
@@ -154,7 +158,7 @@ export const workItem = z.object({
   ...approvalFields, local_wait: localWait, approval_agent: id("agt").optional(),
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
-  assignee: actor.nullish(), result, failure,
+  assignee: actor.extend({ role: z.string().optional() }).nullish(), result, failure,
   expected_values: z.array(expectedValue).optional(),
   unknown_review: z.boolean().optional(),
   reviewer: actor.optional(), leader_review: z.boolean().optional(), revisions_requested: z.number().int().nonnegative().optional(),
@@ -302,6 +306,7 @@ export type Action =
   | { kind: "assign"; item: string; assignee: string; revision?: number }
   | { kind: "route"; ask: string; assignee: string }
   | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
+  | { kind: "continue_now"; item: string; revision: number }
   | { kind: "resume"; item: string; run: string; revision?: number }
   | { kind: "cancel"; item: string; reason: string; revision?: number }
   | { kind: "answer"; ask: string; text: string }

@@ -5543,12 +5543,18 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
         principal: Box::new(
-            crate::services::identity_service::PrincipalClaims::authenticated(
+            crate::services::identity_service::PrincipalClaims::for_request(
                 &auth.auth_method,
                 &auth.user_id,
                 auth.api_key_id.as_deref(),
                 auth.chat.as_ref(),
                 auth.org_agent_access.as_deref(),
+                match auth.program_identity.as_ref() {
+                    Some(programs::Identity::Access(claims)) => Some(claims.jti.as_str()),
+                    _ => None,
+                },
+                auth.parent_session_id.as_deref(),
+                auth.oauth_client_id.is_some() || auth.acting_client_id.is_some(),
             ),
         ),
         strict_response_utf8: false,
@@ -12685,6 +12691,48 @@ mod tests {
         assert!(ctx.api_key_id.is_none());
         assert!(ctx.allow_all_nodes);
         assert_eq!(ctx.attribution.unwrap().auth_kind, "session");
+    }
+
+    #[test]
+    fn mcp_exec_context_preserves_the_source_of_the_sign_in() {
+        use crate::services::identity_service::PrincipalClaims;
+        use crate::test_utils::{
+            cached_test_jwt_keys, init_test_audit_chain_hmac_key, test_app_config,
+        };
+        init_test_audit_chain_hmac_key();
+        let user = uuid::Uuid::new_v4();
+        let mut auth = McpAuthContext::user(user.to_string(), AuthMethod::Session);
+        auth.parent_session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(matches!(
+            *mcp_exec_context(&auth).principal,
+            PrincipalClaims::Person {
+                owner_session: Some(_)
+            }
+        ));
+        auth.auth_method = AuthMethod::AccessToken;
+        auth.oauth_client_id = Some("registered-client".into());
+        assert!(matches!(
+            *mcp_exec_context(&auth).principal,
+            PrincipalClaims::Person {
+                owner_session: None
+            }
+        ));
+        let keys = cached_test_jwt_keys();
+        let config = test_app_config();
+        let token = jwt::generate_access_token(
+            &keys, &config, &user, "proxy", None, None, None, None, None,
+        )
+        .unwrap();
+        let mut claims = jwt::verify_token(&keys, &config, &token).unwrap();
+        claims.jti = format!("caller.{}.{}", "a".repeat(64), uuid::Uuid::new_v4());
+        auth.program_identity = Some(programs::Identity::Access(std::sync::Arc::new(claims)));
+        assert!(matches!(
+            *mcp_exec_context(&auth).principal,
+            PrincipalClaims::Agent {
+                owner_turn: None,
+                ..
+            }
+        ));
     }
 
     #[test]

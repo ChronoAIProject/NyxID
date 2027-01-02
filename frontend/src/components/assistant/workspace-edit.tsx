@@ -7,9 +7,20 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
-import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import type { Action, Item } from "@/schemas/assistant_workspaces";
+import { isClosed } from "./workspace-board/model";
+
+export function deliveryText(result: string | undefined, t = translateUi, item?: Item) {
+  if (item && (isClosed(item) || item.waiting_for?.type === "decision")) return;
+  switch (result) {
+    case "effect:woken": return t("The agent can continue now with the new text.");
+    case "effect:told": return t("The agent was sent the new text.");
+    case "effect:restarted": return t("The agent started again with the new text.");
+    case "effect:next_start": return t("The new text was saved.");
+  }
+}
 
 type Edit = Extract<Action, { kind: "edit_work" }>;
 
@@ -99,6 +110,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     setRecovery(undefined);
     setStart(item);
   }
+  const delivered = deliveryText(submit.data, t, item);
   return <Dialog open={open} onOpenChange={next => {
     if (submit.isPending) return;
     if (!next && cannotHear) return close();
@@ -112,6 +124,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     }
     setOpen(next);
   }}>
+    {!open && delivered && <p role="status" className="type-secondary">{delivered}</p>}
     {allowed && <DialogTrigger asChild><Button size="sm" variant="ghost">{t("Edit")}</Button></DialogTrigger>}
     <DialogContent className={retry ? undefined : "md:max-w-3xl"}>
       <DialogHeader>
@@ -119,7 +132,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
         <DialogDescription role={cannotHear ? "alert" : undefined}>{cannotHear
           ? t("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")
           : titleOnly ? t("Title") : restart ? t("The agent stops and starts again with the new text.")
-          : opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
+          : opened?.edit_work === "paused" ? t("A restart may wake the agent. Otherwise, it gets the new text on its next run.")
           : opened?.edit_work !== "active" || opened.accepts_guidance === false ? t("The next run uses the new text.")
           : opened.guidance ? t("The agent will get the new text and continue working.")
           : t("If the agent can’t take messages now, it gets the new text on its next run.")}</DialogDescription>

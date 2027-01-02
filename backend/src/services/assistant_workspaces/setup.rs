@@ -127,7 +127,7 @@ pub(super) enum Actor<'a> {
     Human(Person),
 }
 
-fn source_filter(chat: &ChatAuthority) -> Document {
+pub(in crate::services) fn source_filter(chat: &ChatAuthority) -> Document {
     doc! {
         "_id":&chat.conversation_id,"user_id":&chat.user_id,"agent_id":&chat.agent_id,
         "credential_api_key_id":&chat.api_key_id,"role":"orchestrator","guest_turn":{"$ne":true},
@@ -150,7 +150,7 @@ fn source_filter(chat: &ChatAuthority) -> Document {
     }
 }
 
-fn owner_agent(chat: &ChatAuthority) -> Document {
+pub(in crate::services) fn owner_agent(chat: &ChatAuthority) -> Document {
     doc! {"_id":&chat.agent_id, "user_id":&chat.user_id, "kind":"nyxbot", "destroyed_at":null}
 }
 

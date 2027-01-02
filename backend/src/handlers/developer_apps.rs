@@ -339,6 +339,16 @@ pub(crate) async fn create_my_oauth_client_with_id(
     Json(body): Json<CreateDeveloperOAuthClientRequest>,
     reserved_id: Option<&str>,
 ) -> AppResult<Json<DeveloperOAuthClientResponse>> {
+    if auth_user
+        .token_jti
+        .as_deref()
+        .and_then(crate::services::oauth_broker_service::caller::binding_hash)
+        .is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Caller access cannot register an app".into(),
+        ));
+    }
     if body.name.trim().is_empty() {
         return Err(AppError::ValidationError(
             "Client name is required".to_string(),
@@ -1785,6 +1795,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -1833,6 +1845,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,

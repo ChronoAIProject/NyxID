@@ -159,7 +159,9 @@ use crate::{
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub(crate) const MCP_PROGRAMS: &str = "mcp:programs-v1";
 pub(crate) const CLIENT_KEY_RENEWAL: &str = "oauth:client-key-renewal-v1";
+pub(crate) const CALLER_BINDINGS: &str = "oauth:caller-bindings-v1";
 pub const CAPABILITIES: &[&str] = &[
+    CALLER_BINDINGS,
     CLIENT_KEY_RENEWAL,
     MCP_PROGRAMS,
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
@@ -192,6 +194,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::plans::READY,
     super::assistant_workspaces::setup::requests::READY,
+    super::assistant_workspaces::setup::requests::EXPANDED_READY,
     super::assistant_workspaces::setup::requests::sharing::SHARE_READY,
     super::assistant_workspaces::setup::requests::sharing::TOOLS_READY,
     super::assistant_workspaces::setup::plans::AGENT_NAMES_READY,

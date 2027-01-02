@@ -41,6 +41,15 @@ pub(crate) async fn revoke_user_client_in_session(
     reason: &str,
 ) -> AppResult<(u64, Vec<SecurityEffectIntent>)> {
     let filter = doc! {"client_id": client_id, "user_id": user_id, "revoked": false};
+    revoke_matching_in_session(db, session, filter, reason).await
+}
+
+pub(super) async fn revoke_matching_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    filter: bson::Document,
+    reason: &str,
+) -> AppResult<(u64, Vec<SecurityEffectIntent>)> {
     let mut cursor = db
         .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
         .find(filter.clone())
@@ -59,13 +68,23 @@ pub(crate) async fn revoke_user_client_in_session(
         )
         .session(&mut *session)
         .await?;
-    let jtis: Vec<_> = bindings
-        .iter()
-        .map(|b| b.refresh_token_jti.as_str())
-        .collect();
-    db.collection::<RefreshToken>(REFRESH_TOKENS).update_many(
-        doc! {"jti": {"$in": jtis}, "client_id": client_id, "user_id": user_id, "revoked": false},
-        doc! {"$set": {"revoked": true, "revoked_at": now}}).session(session).await?;
+    for batch in bindings.chunks(256) {
+        let references: Vec<_> = batch
+            .iter()
+            .map(|b| {
+                doc! {
+                    "jti":&b.refresh_token_jti, "client_id":&b.client_id,"user_id":&b.user_id
+                }
+            })
+            .collect();
+        db.collection::<RefreshToken>(REFRESH_TOKENS)
+            .update_many(
+                doc! {"$or":references, "revoked": false},
+                doc! {"$set": {"revoked": true, "revoked_at": now}},
+            )
+            .session(&mut *session)
+            .await?;
+    }
     Ok((
         result.modified_count,
         bindings
