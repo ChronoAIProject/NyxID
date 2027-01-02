@@ -16745,7 +16745,7 @@ pub(crate) mod proxy_resolution_integration_tests {
         db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
             .update_one(
                 doc! {"_id": &catalog.id},
-                doc! {"$set": {"identity_jwt_audience": "urn:example:service", "identity_include_principal":true}},
+                doc! {"$set": {"identity_jwt_audience": "urn:example:service", "identity_include_principal":true, "identity_include_client":true}},
             )
             .await
             .unwrap();

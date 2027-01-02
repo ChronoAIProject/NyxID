@@ -850,6 +850,15 @@ fn held_execution_fingerprint_binds_credentials_within_the_process_and_preserves
     assert!(pool == execution_projection_digest(&target, false));
     target.base_url.push_str("/different");
     assert!(pool != execution_projection_digest(&target, false));
+
+    target.service.identity_include_principal = true;
+    let principal = execution_digest(&target);
+    let mut row = bson::to_document(&target.service).unwrap();
+    for enabled in [false, true] {
+        row.insert("identity_include_client", enabled);
+        target.service = bson::from_document(row.clone()).unwrap();
+        assert_eq!(execution_digest(&target) != principal, enabled);
+    }
 }
 
 #[tokio::test]

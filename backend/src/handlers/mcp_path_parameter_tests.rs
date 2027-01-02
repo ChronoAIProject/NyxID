@@ -529,9 +529,66 @@ async fn mcp_proxy_approvals_multisegment_redeem_keeps_authority_fences() {
 }
 
 #[tokio::test]
+async fn pending_app_approval_keeps_legacy_identity_when_client_disclosure_is_off() {
+    let f = Box::pin(github_fixture()).await;
+    f.signed_identity(true, false).await;
+    f.state
+        .db
+        .collection::<DownstreamService>("downstream_services")
+        .update_one(
+            doc! {"_id": &f.catalog},
+            doc! {"$unset": {"identity_include_client": ""}},
+        )
+        .await
+        .unwrap();
+    let (_, app) = f.app_headers().await;
+    let (created, row) = Box::pin(approve_request(&f, &app)).await;
+    f.signed_identity(true, false).await;
+    let result = Box::pin(exact_request(
+        &f,
+        &app,
+        &format!("/exact/{}/redeem", row.id),
+        "POST",
+        created,
+        StatusCode::OK,
+    ))
+    .await;
+    assert_eq!(result["state"], "redeemed", "{result}");
+    let sent = f.headers.lock().unwrap().pop().unwrap();
+    let claims = crate::services::identity_service::verified_assertion(
+        &f.state,
+        &sent,
+        proxy_parity::AUDIENCE,
+    );
+    f.assert_legacy_identity(&sent, &claims, true);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_app_approval_detects_new_client_disclosure() {
+    let f = Box::pin(github_fixture()).await;
+    f.signed_identity(true, false).await;
+    let (_, app) = f.app_headers().await;
+    let (_, row) = Box::pin(approve_request(&f, &app)).await;
+    f.signed_identity(true, true).await;
+    let result = Box::pin(exact_request(
+        &f,
+        &app,
+        &format!("/exact/{}", row.id),
+        "GET",
+        Value::Null,
+        StatusCode::OK,
+    ))
+    .await;
+    assert_eq!(result["failure_code"], "execution_authority_drift");
+    assert!(f.headers.lock().unwrap().is_empty());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn approved_call_names_only_the_app_bound_to_the_request() {
     let f = Box::pin(github_fixture()).await;
-    f.signed_identity(true).await;
+    f.signed_identity(true, true).await;
     let (client, app) = f.app_headers().await;
     let (_, other) = f.app_headers().await;
     let session = crate::services::token_service::create_session(&f.state.db, &f.owner, None, None)

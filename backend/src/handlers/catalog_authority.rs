@@ -925,19 +925,19 @@ mod authorization_nonce_tests {
 
     #[test]
     fn principal_disclosure_requires_admin_even_to_disable() {
-        for value in [false, true] {
-            let update: UpdateServiceRequest = serde_json::from_value(serde_json::json!({
-                "identity_include_principal": value
-            }))
-            .unwrap();
-            assert!(matches!(
-                check_service_update(&update),
-                Err(AppError::Forbidden(_))
-            ));
-            assert!(matches!(
-                check_tool_update(&update),
-                Err(AppError::Forbidden(_))
-            ));
+        for field in ["identity_include_principal", "identity_include_client"] {
+            for value in [false, true] {
+                let update: UpdateServiceRequest =
+                    serde_json::from_value(serde_json::json!({field: value})).unwrap();
+                assert!(matches!(
+                    check_service_update(&update),
+                    Err(AppError::Forbidden(_))
+                ));
+                assert!(matches!(
+                    check_tool_update(&update),
+                    Err(AppError::Forbidden(_))
+                ));
+            }
         }
     }
 

@@ -481,6 +481,10 @@ mod tests {
         assert!(identity.get("identity_include_principal").is_none());
         p.identity_injection.identity_include_principal = true;
         assert_ne!(digest(&p), before);
+        assert_eq!(
+            serde_json::to_string(&p.identity_injection).unwrap(),
+            r#"{"identity_propagation_mode":"none","identity_include_user_id":false,"identity_include_email":false,"identity_include_name":false,"identity_include_principal":true,"identity_jwt_audience":null,"forward_access_token":false,"inject_delegation_token":false,"delegation_token_scope":"llm:proxy","custom_user_agent":null}"#
+        );
     }
 
     #[test]

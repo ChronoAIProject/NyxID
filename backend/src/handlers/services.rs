@@ -6640,6 +6640,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_disclosure_defaults_off_and_only_an_admin_can_change_it() {
+        let db = crate::test_utils::connect_transaction_test_database("client_disclosure").await;
+        let admin = seed_user(&db, true).await;
+        let creator = seed_user(&db, false).await;
+        let mut service = dummy_service();
+        service.created_by = creator.clone();
+        let rows = db.collection::<bson::Document>(DOWNSTREAM_SERVICES);
+        let mut legacy = bson::to_document(&service).unwrap();
+        legacy.remove("identity_include_client");
+        rows.insert_one(legacy).await.unwrap();
+        let state = test_app_state(db.clone());
+        let update = |actor: &str, body| {
+            update_service(
+                State(state.clone()),
+                test_auth_user(actor),
+                Default::default(),
+                Path(service.id.clone()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let renamed = update(&admin, serde_json::json!({"name":"Renamed"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(renamed.0).unwrap()["identity_include_client"],
+            false
+        );
+        for enabled in [true, false] {
+            let body = serde_json::json!({"identity_include_client":enabled});
+            assert!(matches!(
+                update(&creator, body.clone()).await,
+                Err(AppError::Forbidden(_))
+            ));
+            let updated = update(&admin, body).await.unwrap().0;
+            assert!(!updated.identity_include_principal);
+            assert_eq!(
+                serde_json::to_value(updated).unwrap()["identity_include_client"],
+                enabled
+            );
+            let row = rows
+                .find_one(doc! {"_id": &service.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.get_bool("identity_include_client").ok(),
+                enabled.then_some(true)
+            );
+            assert!(!row.contains_key(RECONCILIATION_FIELD));
+        }
+        assert_eq!(
+            db.collection::<bson::Document>(AUDIT_LOGS)
+                .count_documents(doc! {"event_type":"service_updated", "event_data.changed_fields":"identity_include_client"})
+                .await
+                .unwrap(),
+            2
+        );
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn destination_policy_clear_requires_clearing_targets_in_the_same_update() {
         use crate::services::{destination_routing, google_workspace::GoogleProduct};
 
@@ -6681,11 +6742,18 @@ mod tests {
             service.proxy_operation_policy
         );
 
+        let _ = update(serde_json::json!({"identity_include_client": true}))
+            .await
+            .unwrap();
         let Json(renamed_response) = update(serde_json::json!({ "name": "Renamed workspace" }))
             .await
             .unwrap();
         assert_eq!(renamed_response.name, "Renamed workspace");
         assert!(renamed_response.identity_include_principal);
+        assert_eq!(
+            serde_json::to_value(renamed_response).unwrap()["identity_include_client"],
+            true
+        );
         let renamed = services
             .find_one(doc! { "_id": &service.id })
             .await
@@ -6707,6 +6775,10 @@ mod tests {
         assert!(cleared_response.destination_targets.is_empty());
         assert!(!cleared_response.identity_include_principal);
         assert!(cleared_response.proxy_operation_policy.is_none());
+        assert_eq!(
+            serde_json::to_value(cleared_response).unwrap()["identity_include_client"],
+            false
+        );
         let cleared = services
             .find_one(doc! { "_id": &service.id })
             .await
