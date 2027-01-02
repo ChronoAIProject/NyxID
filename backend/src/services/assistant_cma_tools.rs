@@ -742,9 +742,14 @@ fn tool_sandbox_summary(sandbox: &sandboxes::SandboxDto) -> Value {
         } else if let Some(sandboxes::SandboxSetupRequirement::CmaConsent { login_url, .. }) =
             &sandbox.setup_requirement
         {
-            summary["message"] = json!(format!(
-                "Review access on the Sandbox card or sign in to CMA at {login_url}. Your Sandbox will continue automatically."
-            ));
+            summary["message"] = match login_url {
+                Some(url) => json!(format!(
+                    "Review access on the Sandbox card or sign in to CMA at {url}. Your Sandbox will continue automatically."
+                )),
+                None => json!(
+                    "Review access on the Sandbox card. Your Sandbox will continue automatically."
+                ),
+            };
         }
         summary
     }
@@ -1244,11 +1249,20 @@ mod tests {
         sandbox.setup_requirement = Some(sandboxes::SandboxSetupRequirement::CmaConsent {
             sandbox_id: sandbox.id.clone(),
             generation: sandbox.generation,
-            login_url: "https://cma.example/base/auth/login".into(),
+            login_url: Some("https://cma.example/base/auth/login".into()),
         });
         assert_eq!(
             tool_sandbox_summary(&sandbox)["message"],
             "Review access on the Sandbox card or sign in to CMA at https://cma.example/base/auth/login. Your Sandbox will continue automatically."
+        );
+        sandbox.setup_requirement = Some(sandboxes::SandboxSetupRequirement::CmaConsent {
+            sandbox_id: sandbox.id.clone(),
+            generation: sandbox.generation,
+            login_url: None,
+        });
+        assert_eq!(
+            tool_sandbox_summary(&sandbox)["message"],
+            "Review access on the Sandbox card. Your Sandbox will continue automatically."
         );
     }
 

@@ -639,7 +639,8 @@ including a failed creation, until withdrawal or expiry.
 Whenever a [CMA creation](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
 waits for the person's access, even if only the CMA sign-in expired, the
 owner can approve the displayed connections in NyxID or sign in to CMA
-again. The form, card and Sandboxes page show both choices together.
+again. The form, card and Sandboxes page show both choices together
+until the workspace job records approval. The sign-in link then stays hidden.
 Signing in preserves the existing grant. If the required services changed
 or the owner withdrew permission, the owner must review the list again
 before creation can continue.

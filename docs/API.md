@@ -10583,7 +10583,9 @@ browser session and trusted Origin. Preparation returns the same fields as
 A changed selection or expired proof requires a fresh review.
 
 When creation waits for the owner's access, including an expired CMA sign-in,
-show the approval and **Sign in to CMA** together. Signing in keeps the
+show the approval and **Sign in to CMA** together until the workspace job
+records approval. From then on the [Sandbox setup requirement](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
+omits `login_url` and disappears if the caller service is cleared. Signing in keeps the
 existing grant. If the required services change or the owner withdraws
 permission, the owner must review the list again to continue.
 

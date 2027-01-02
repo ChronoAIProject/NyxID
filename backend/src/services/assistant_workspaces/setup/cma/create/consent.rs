@@ -149,12 +149,39 @@ async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Pl
     )))
 }
 
+fn offers_sign_in(job: &CmaSetup) -> bool {
+    job.consent_stamp.is_none()
+}
+
+/// The reservation and its journal share the workspace step key. Check
+/// that generation even if the worker hasn't saved the operation ID yet.
+pub(crate) async fn sandbox_sign_in_allowed(
+    db: &Database,
+    owner: &str,
+    key: &str,
+    generation: i64,
+) -> AppResult<bool> {
+    #[derive(Deserialize)]
+    struct Job {
+        cma: CmaSetup,
+    }
+    let job = transaction_service::durable_database(db)
+        .collection::<Job>(COLLECTION_NAME)
+        .find_one(doc! {
+            "user_id":owner, "phase":PHASE, "creation.steps.1.key":key,
+            "cma.sandbox_generation":generation,
+        })
+        .projection(doc! {"_id":0, "cma.workspace":1, "cma.consent_stamp":1})
+        .await?;
+    Ok(job.is_none_or(|job| offers_sign_in(&job.cma)))
+}
+
 pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result<Value> {
     let mut view = progress(state, h).await?;
     if view["status"] == "waiting" && view["action"] == "sign_in" {
         // Once approved, keep polling the same job even if registration
         // changes or the review is temporarily unavailable.
-        if parts(h)?.1.consent_stamp.is_some() {
+        if !offers_sign_in(parts(h)?.1) {
             view["login_url"] = Value::Null;
             view["action"] = json!("allow");
         }

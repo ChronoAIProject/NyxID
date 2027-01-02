@@ -448,6 +448,78 @@ async fn an_accepted_creation_waits_for_access_without_another_submission_or_ext
 }
 
 #[tokio::test]
+async fn sandbox_and_workspace_offer_sign_in_only_until_the_job_records_approval() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.new_box()).await;
+    t.remote.lock().unwrap().waiting = true;
+    t.tick(&id).await;
+    t.require(json!(["model"]));
+    let (client, _) = t.enable_consent().await;
+    let db = &t.state.db;
+    let journal = t.creation_row(&id).await;
+    assert!(journal.waiting_for_cma_credentials);
+    let parent = sandboxes::get_owned(db, &journal.user_id, &journal.sandbox_ref_id)
+        .await
+        .unwrap();
+    let login = format!("{}/auth/login", t.server.uri());
+    let projections = async || {
+        let list = sandboxes::list(db, &journal.user_id, None).await.unwrap();
+        let listed = list
+            .sandboxes
+            .into_iter()
+            .find(|row| row.id == parent.id)
+            .unwrap();
+        [
+            listed,
+            sandboxes::owner_dto(db, &parent).await.unwrap(),
+            sandboxes::dto_with_creation(db, &parent, &journal).await,
+        ]
+    };
+    let view = get(&t.state, t.p, &id, false).await.unwrap();
+    assert_eq!(view["login_url"], login);
+    for dto in projections().await {
+        let setup = json!(dto.setup_requirement);
+        assert_eq!(setup["kind"], "cma_consent");
+        assert_eq!(setup["login_url"], login);
+    }
+    let decision = serde_json::from_value(json!({"review":view["consent"]["review"]})).unwrap();
+    Box::pin(allow(&t.state, t.p, &id, decision)).await.unwrap();
+    t.wait(&id, |h| {
+        parts(h).unwrap().1.action.as_deref() == Some("sign_in")
+    })
+    .await;
+    for disabled in [false, true] {
+        if disabled {
+            db.collection::<Document>(oauth_client::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&client},
+                    doc! {"$unset":{"caller_service_id":1}},
+                )
+                .await
+                .unwrap();
+        }
+        let waiting = get(&t.state, t.p, &id, false).await.unwrap();
+        assert_eq!(waiting["status"], "waiting");
+        assert!(waiting["poll_after_seconds"].is_number());
+        assert!(waiting["login_url"].is_null());
+        for dto in projections().await {
+            if disabled {
+                assert!(dto.setup_requirement.is_none());
+            } else {
+                assert_eq!(
+                    json!(dto.setup_requirement),
+                    json!({
+                        "kind":"cma_consent", "sandbox_id":parent.id, "generation":parent.generation
+                    })
+                );
+            }
+        }
+    }
+    assert_eq!(t.agent_posts().await.len(), 1);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn replacing_all_on_an_accepted_operation_only_resumes_polling() {
     let t = Box::pin(Case::new()).await;
     t.unrestricted().await;

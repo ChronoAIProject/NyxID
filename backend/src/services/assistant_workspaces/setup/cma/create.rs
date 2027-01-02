@@ -10,7 +10,7 @@ use reqwest::StatusCode;
 use serde::Serialize;
 
 mod consent;
-pub(crate) use consent::{Allow, allow};
+pub(crate) use consent::{Allow, allow, sandbox_sign_in_allowed};
 mod permission;
 mod worker;
 pub(crate) use permission::{Accept, Permit, review};
