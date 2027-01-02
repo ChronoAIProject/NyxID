@@ -22,6 +22,17 @@ use super::{
     validation::{OwnerResolution, account_subject, resolve_owner},
 };
 
+const RETRY_MS: i64 = 5_000;
+const MAX_RETRY_MS: i64 = 300_000;
+
+/// A statement waits for events that may arrive much later. The longer it has
+/// waited, the less often it is checked.
+fn retry_at(accepted: DateTime, now: DateTime) -> DateTime {
+    let now = now.timestamp_millis();
+    let waited = now.saturating_sub(accepted.timestamp_millis());
+    DateTime::from_millis(now + (waited / 10).clamp(RETRY_MS, MAX_RETRY_MS))
+}
+
 pub(super) async fn advance(db: &Database, issuer: &str) -> Result<bool, Error> {
     let mut session = durable_transaction(db).await?;
     let result = advance_in_session(db, &mut session, issuer).await;
@@ -73,7 +84,7 @@ async fn advance_in_session(
         _ => check_evidence(db, session, issuer, &row, &statement).await?,
     };
     row.status = status;
-    row.next_attempt_at = DateTime::from_millis(now.timestamp_millis() + 5_000);
+    row.next_attempt_at = retry_at(row.accepted_at, now);
     if status == StatementStatus::Validated {
         row.owner_id = Some(account_subject(&statement.owner).into_owned());
         if let Some(prior) = predecessor {
@@ -392,5 +403,22 @@ mod tests {
             }),
             Coverage::Missing
         );
+    }
+
+    #[test]
+    fn a_waiting_statement_is_checked_less_often_over_time() {
+        let accepted = 1_000_000;
+        for (waited, delay) in [
+            (-1_000, 5_000),
+            (0, 5_000),
+            (50_000, 5_000),
+            (600_000, 60_000),
+            (3_000_000, 300_000),
+            (172_800_000, 300_000),
+        ] {
+            let now = accepted + waited;
+            let next = retry_at(DateTime::from_millis(accepted), DateTime::from_millis(now));
+            assert_eq!(next.timestamp_millis(), now + delay, "after {waited} ms");
+        }
     }
 }
