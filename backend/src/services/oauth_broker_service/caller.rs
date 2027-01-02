@@ -114,8 +114,9 @@ pub(crate) async fn end_matching(
     mut filter: Document,
 ) -> AppResult<()> {
     filter.extend(doc! {"binding_kind":KIND,"revoked":false});
-    db.collection::<Document>(OAUTH_BROKER_BINDINGS).update_many(filter,doc!{"$set":{"revoked":true,"revoked_at":bson::DateTime::now(),"revoke_reason":"authority_changed"}}).session(tx).await?;
-    Ok(())
+    let (_, intents) =
+        super::revocation::revoke_matching_in_session(db, tx, filter, "authority_changed").await?;
+    security_effect_service::enqueue_in_session(db, tx, &intents).await
 }
 
 pub(crate) async fn find(db: &Database, raw: &str) -> AppResult<Option<OauthBrokerBinding>> {

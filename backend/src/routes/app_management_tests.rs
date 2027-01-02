@@ -545,7 +545,8 @@ async fn caller_bindings_require_an_active_confidential_app_a_human_admin_and_re
         let hash = uuid::Uuid::new_v4().to_string();
         rows.insert_one(
             doc! {"_id":&hash,"client_id":&app.id,"user_id":f.actor.to_string(),
-            "caller_service_id":&catalog.id,"binding_kind":"caller","revoked":false},
+            "caller_service_id":&catalog.id,"binding_kind":"caller","revoked":false,
+            "created_at":bson::DateTime::now(),"refresh_token_jti":Uuid::new_v4().to_string()},
         )
         .await
         .unwrap();

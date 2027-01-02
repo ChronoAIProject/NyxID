@@ -1323,3 +1323,71 @@ async fn a_shorter_window_applies_now_and_a_longer_window_starts_at_exchange() {
     );
     db.drop().await.unwrap();
 }
+
+impl Case {
+    async fn save_service(
+        &self,
+        id: &str,
+        scopes: Option<&str>,
+    ) -> crate::errors::AppResult<OauthClient> {
+        use crate::services::{
+            audit_service::required,
+            oauth_client_service::{self, AdminSettings, AdminUpdateClient},
+        };
+        let settings = AdminSettings {
+            caller_service_id: Some(id),
+            binding_idle_days: None,
+            first_party_management: None,
+            organization_directory_enabled: None,
+            client_key_renewal_enabled: None,
+            receiver: None,
+            intent: required::intent(None, "admin_oauth_client_updated", None)?,
+        };
+        oauth_client_service::admin_update_client(
+            &self.f.db,
+            &self.f.client.id,
+            AdminUpdateClient {
+                settings: Some(settings),
+                allowed_scopes: scopes,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn service_changes_end_each_exchanged_binding_and_queue_one_notice() {
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let mut replacement = test_auto_connected_catalog_service();
+    replacement.slug = "replacement".into();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&replacement)
+        .await
+        .unwrap();
+    for id in ["", replacement.id.as_str()] {
+        let first = t.create().await;
+        let raw = first["binding_id"].as_str().unwrap();
+        read(t.rotate(raw, Some(&t.key)).await, 200).await;
+        let row = caller::find(db, raw).await.unwrap().unwrap();
+        t.save_service(id, None).await.unwrap();
+        t.save_service(&t.service.id, None).await.unwrap();
+        assert!(caller::find(db, raw).await.unwrap().unwrap().revoked);
+        let backing = db
+            .collection::<refresh_token::RefreshToken>(refresh_token::COLLECTION_NAME)
+            .find_one(doc! {"jti":&row.refresh_token_jti})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(backing.revoked && backing.revoked_at.is_some());
+        let notices = db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+            .count_documents(doc!{"kind":"cae","binding_id":&row.id,"client_id":&t.f.client.id,"revoke_source":"admin"}).await.unwrap();
+        assert_eq!(notices, 1);
+        assert_eq!(
+            read(t.rotate(raw, Some(&t.key)).await, 400).await["error"],
+            "invalid_grant"
+        );
+    }
+    db.drop().await.unwrap();
+}

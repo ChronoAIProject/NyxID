@@ -498,7 +498,9 @@ lists, key issuance and exchange use the same deadlines.
 is required for activation. Enable client key renewal as well. Both
 capabilities must be available across the serving fleet. Clearing or
 changing the service ends outstanding caller bindings permanently, even
-if the original setting is later restored. Existing consents remain
+if the original setting is later restored. The change revokes each binding
+and its backing record and queues its receiver notification in the same
+transaction. Existing consents remain
 visible and revocable under Authorized Applications.
 
 ### Acting for a caller
