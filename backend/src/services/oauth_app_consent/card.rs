@@ -28,6 +28,14 @@ fn creation(op: &Value) -> bool {
         || matches!(path.split('/').collect::<Vec<_>>().as_slice(),["","api","v1","workspaces",id,"agents"] if gateway::validate_remote_id(id).is_ok())
 }
 
+fn missing_connection(service: &str) -> AppError {
+    AppError::AssistantMissingAccess(Box::new(json!({
+        "error":"missing_access", "scope":"service", "reason":"cma_connection_required",
+        "target":service, "request_created":false,
+        "instructions":format!("Tell the owner in their language that CMA needs the {service} connection. Ask them to check it in Services before continuing.")
+    })))
+}
+
 pub(crate) type GatewayConfig<'a> = (
     &'a crate::crypto::jwt::JwtKeys,
     &'a crate::config::AppConfig,
@@ -86,8 +94,16 @@ pub(crate) async fn marker(
         let (keys, config) = config.ok_or(AppError::OAuthAuthorityUnavailable)?;
         let gateway = CatalogCmaGateway::from_parts(db, keys, config, &live.id);
         let quota = gateway.creation_quota(owner).await?;
-        let plan =
-            cma::Plan::resolve(db, owner, live.id.clone(), client, &deployment, &quota).await?;
+        let plan = cma::Plan::resolve_with(
+            db,
+            owner,
+            live.id.clone(),
+            client,
+            &deployment,
+            &quota,
+            missing_connection,
+        )
+        .await?;
         if plan.covered(db, owner).await? {
             // A just-approved card still has to consume its exact action.
             // Keep its digest intact without asking for consent on a new call.
@@ -194,7 +210,16 @@ async fn context(
     ]));
     let quota = gateway.creation_quota(&owner).await?;
     Ok((
-        cma::Plan::resolve(db, &owner, catalog.into(), client, &deployment, &quota).await?,
+        cma::Plan::resolve_with(
+            db,
+            &owner,
+            catalog.into(),
+            client,
+            &deployment,
+            &quota,
+            missing_connection,
+        )
+        .await?,
         parent,
     ))
 }

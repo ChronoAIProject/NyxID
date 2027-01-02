@@ -950,7 +950,15 @@ async fn check_inner(
             .is_some_and(|a| a.execution().guest)
         && super::assistant_guest_model_setup::is_setup(db, &chat.conversation_id).await?;
     box_confirmation(move || async move {
-        let creation=super::oauth_app_consent::card::marker(db,chat,target,effective_owner,service.catalog_service_id.as_deref(),operation,gateway_config,acknowledgement).await?;
+        let creation = match super::oauth_app_consent::card::marker(
+            db, chat, target, effective_owner, service.catalog_service_id.as_deref(),
+            operation, gateway_config, acknowledgement,
+        ).await {
+            Err(AppError::AssistantMissingAccess(details)) => {
+                return Ok(Decision { refusal: Some(*details), admission: None, automatic: None });
+            }
+            other => other?,
+        };
         if let Some(marker)=&creation {
             args["cma_creation"]=json!(marker);
         }

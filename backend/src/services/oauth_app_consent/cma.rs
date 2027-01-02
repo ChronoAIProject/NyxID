@@ -54,15 +54,20 @@ pub(crate) async fn unrestricted(db: &Database, owner: &str, client: &str) -> Ap
         .is_some_and(|grant| grant.allow_all_services))
 }
 
-/// Preserve input order for the creation stamp. Never disclose which
-/// connection was absent, inactive, ambiguous or outside the owner's scope.
+pub(super) enum Connections {
+    Ready(Vec<String>),
+    Unavailable(String),
+}
+
+/// Preserve input order for the creation stamp. Report only the requested
+/// name, never the reason or a connection found outside the owner's scope.
 pub(super) async fn resolve_connections(
     db: &Database,
     owner: &str,
     slugs: &[String],
-) -> AppResult<Option<Vec<String>>> {
+) -> AppResult<Connections> {
     if slugs.is_empty() {
-        return Ok(Some(vec![]));
+        return Ok(Connections::Ready(vec![]));
     }
     let memberships =
         crate::services::org_service::list_memberships_for_member(db, owner, false).await?;
@@ -83,7 +88,7 @@ pub(super) async fn resolve_connections(
         // direct match to pick a different connection.
         let exact = rows.iter().find(|r| r.service.id == *slug);
         if exact.is_none() && slug.len() == 36 && Uuid::parse_str(slug).is_ok() {
-            return Ok(None);
+            return Ok(Connections::Unavailable(slug.clone()));
         }
         let direct = exact
             .or_else(|| {
@@ -94,31 +99,32 @@ pub(super) async fn resolve_connections(
         let row = if let Some(row) = direct {
             row
         } else {
-            let service =
-                match catalog_service::get_downstream_service_by_slug(db, slug, owner).await {
-                    Ok(service) => service,
-                    Err(AppError::NotFound(_)) => return Ok(None),
-                    Err(e) => return Err(e),
-                };
+            let service = match catalog_service::get_downstream_service_by_slug(db, slug, owner)
+                .await
+            {
+                Ok(service) => service,
+                Err(AppError::NotFound(_)) => return Ok(Connections::Unavailable(slug.clone())),
+                Err(e) => return Err(e),
+            };
             let mut matches = rows
                 .iter()
                 .filter(|r| r.service.catalog_service_id.as_ref() == Some(&service.id));
             let Some(row) = matches.next() else {
-                return Ok(None);
+                return Ok(Connections::Unavailable(slug.clone()));
             };
             if matches.next().is_some() {
-                return Ok(None);
+                return Ok(Connections::Unavailable(slug.clone()));
             }
             row
         };
         if !row.service.is_active
             || matches!(&row.source, CredentialSource::Org { allowed: false, .. })
         {
-            return Ok(None);
+            return Ok(Connections::Unavailable(slug.clone()));
         }
         ids.push(row.service.id.clone());
     }
-    Ok(Some(ids))
+    Ok(Connections::Ready(ids))
 }
 
 /// Only use the configured frontend and the owner's current quota. The
@@ -156,14 +162,30 @@ impl Plan {
         deployment: &str,
         quota: &Value,
     ) -> AppResult<Self> {
+        Self::resolve_with(db, owner, catalog, client, deployment, quota, |_| {
+            grant_changed()
+        })
+        .await
+    }
+
+    pub(super) async fn resolve_with(
+        db: &Database,
+        owner: &str,
+        catalog: String,
+        client: String,
+        deployment: &str,
+        quota: &Value,
+        missing: fn(&str) -> AppError,
+    ) -> AppResult<Self> {
         let slugs: Vec<String> = serde_json::from_value(quota["sandbox_creation_services"].clone())
             .map_err(|_| grant_changed())?;
         if !valid_access_services(&slugs) || !slugs.is_sorted() {
             return Err(grant_changed());
         }
-        let ids = resolve_connections(db, owner, &slugs)
-            .await?
-            .ok_or_else(grant_changed)?;
+        let ids = match resolve_connections(db, owner, &slugs).await? {
+            Connections::Ready(ids) => ids,
+            Connections::Unavailable(slug) => return Err(missing(&slug)),
+        };
         // Include the mapping as well as the sorted set: two slugs may
         // exchange connections without changing the set of IDs.
         let stamp = canonical_digest(&json!([

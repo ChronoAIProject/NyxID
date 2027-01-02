@@ -10565,6 +10565,11 @@ show the approval and **Sign in to CMA** together. Signing in keeps the
 existing grant. If the required services change or the owner withdraws
 permission, the owner must review the list again to continue.
 
+If a connection required by CMA is unavailable, the chat card route
+returns HTTP 403 (`missing_access`) with `details.reason` set to
+`cma_connection_required`. The card shows the name from CMA's quota in
+`details.target`. Check the connection in Services and refresh the review.
+
 | Route | Prepare | Allow |
 | --- | --- | --- |
 | `/conversations/{id}/acknowledgements/{ack_id}/cma-consent` | Send `{}` for a pending `cma_creation` confirmation | Send `{"review": …}` to record consent and return the allowed acknowledgement atomically. Deny through the ordinary decision route. |

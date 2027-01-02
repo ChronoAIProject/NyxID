@@ -530,6 +530,9 @@ owner, conversation and credential before issuing the card. A background task, s
 thread cannot offer this grant. Bind the card to the deployment, connection,
 method, path and body digest, including the requested parent. Use the same
 [quota and connection checks](14-guild.md#personal-cma-agents) as the form.
+If a required connection is unavailable, NyxBot or the card names it
+using the current quota and directs the owner to Services. The owner can
+refresh the review after connecting the service.
 The owner can [approve in the browser](../API.md#cma-creation-consent) after
 the originating turn ends. The single-use action and explicit consent commit
 together. An ordinary reply, voice decision or automatic approval cannot
