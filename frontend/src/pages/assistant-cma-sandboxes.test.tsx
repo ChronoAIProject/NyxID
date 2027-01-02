@@ -6,6 +6,8 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import * as assistantClient from "@/lib/assistant/assistant-http";
+import { useAuthStore } from "@/stores/auth-store";
 import {
   cmaSandboxSchema,
   type CmaSandbox,
@@ -636,4 +638,36 @@ it("renders linked CMA Sandboxes with 0 of 1 NyxID allocation used when no NyxID
   expect(screen.getByText("0", { exact: true })).toBeInTheDocument();
   expect(screen.getByText("/ 1 used")).toBeInTheDocument();
   expect(screen.queryByText("Room for your next task")).not.toBeInTheDocument();
+});
+
+it.each([true, false])("approves the exact waiting creation from Sandboxes (replacement = %s)", async replaces_all => {
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const login = "https://cma.example/auth/login";
+  const waiting = cmaSandboxSchema.parse({ ...row, cma_sandbox_id: null, admission_state: "creating",
+    observation_state: "unknown", setup_requirement: { kind: "cma_consent", sandbox_id: row.id, generation: row.generation, login_url: login } });
+  const send = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({
+    client_name: "CMA", scopes: "email openid profile proxy roles", review: "proof", replaces_all,
+    services: [{ id: "one", name: "Model", slug: "model", preselected: true, org_name: "Shared team" }],
+  }).mockResolvedValueOnce(undefined);
+  try {
+    const view = render(<CmaSandboxCard sandbox={row} />);
+    expect(screen.queryByRole("link", { name: "Sign in to CMA" })).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    view.rerender(<CmaSandboxCard sandbox={waiting} />);
+    const allow = await screen.findByRole("button", { name: replaces_all ? "Allow only these" : "Allow" });
+    expect(screen.getByText("Shared team")).toBeVisible();
+    const link = screen.getByRole("link", { name: "Sign in to CMA" });
+    expect(link).toHaveAttribute("href", login);
+    expect(Boolean(screen.queryByText("Or sign in to CMA again and keep access to all services."))).toBe(replaces_all);
+    expect(allow.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(allow);
+    await screen.findByText(/Access granted/);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith("/assistant/nyxagent/sandboxes/local/consent",
+      expect.objectContaining({ method: "POST", body: { generation: 2, review: "proof" } }));
+  } finally {
+    send.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
 });

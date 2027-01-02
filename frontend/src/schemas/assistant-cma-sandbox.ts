@@ -17,6 +17,7 @@ export const cmaSandboxSchema = z.object({
     }),
     z.strictObject({
       kind: z.literal("cma_consent"),
+      login_url: z.string().refine((url) => safeCmaUrl(url)?.endsWith("/auth/login")).optional(),
       sandbox_id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
       generation: z.number().int().positive(),
     }),

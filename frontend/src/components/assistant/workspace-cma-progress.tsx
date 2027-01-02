@@ -1,4 +1,4 @@
-import { CmaConsentTerms } from "./cma-consent";
+import { CmaConsentTerms, CmaSignInOption } from "./cma-consent";
 import { useEffect, useRef, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -179,7 +179,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       {failedStart ? <FailedStart board={board} /> : row.status === "failed" && !expired && <p role="alert">{row.reason === "expired" && row.agent_id
         ? t("{{name}} exists in CMA. Setup timed out.", { name: row.name })
         : reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
-      {row.action === "allow" && <div className="space-y-2">
+      {row.status === "waiting" && row.action === "allow" && <div className="space-y-2">
         {row.consent ? <>
           <CmaConsentTerms consent={row.consent} />
           <Button variant="primary" disabled={busy || !!query.error}
@@ -190,8 +190,9 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
           <p>{t("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
           <Button disabled={busy} onClick={() => void query.refetch()}>{t("Refresh")}</Button>
         </div>}
+        <CmaSignInOption login={row.login_url} consent={row.consent} />
       </div>}
-      {row.action === "sign_in" && <div className="space-y-2">
+      {row.status === "waiting" && row.action === "sign_in" && <div className="space-y-2">
         <p>{t("CMA continues automatically after you sign in.")}</p>
         {row.login_url ? <Button asChild variant="primary">
           <a href={row.login_url} target="_blank" rel="noreferrer">{t("Sign in to CMA")}</a>

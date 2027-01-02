@@ -477,7 +477,7 @@ function SandboxActionDialog({
             : action === "retire"
               ? await retire.mutateAsync(identity)
               : await command.mutateAsync({ ...identity, command: action });
-        if (result.pending && result.sandbox.setup_requirement?.kind === "cma_credentials") {
+        if (result.pending && result.sandbox.setup_requirement?.login_url) {
           toast.info(translateUi("Sign in required"));
         } else {
           toast.success(
