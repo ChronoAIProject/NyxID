@@ -652,11 +652,24 @@ NyxID calls once in the approval request after the transaction commits,
 including when the approval widens an explicit grant or leaves it unchanged.
 The call uses the live personal browser session, the normal catalog
 destination checks and per-person limits, and a five-second timeout.
-The `oauth_app_access_requested` activity identifies the app, service,
-repeat flag and outcome. NyxID records `not_configured` if it rejects the
-base URL, service type, authentication method or identity setting before
-connecting. If a host name resolves to a forbidden address, the connection
+
+Each `oauth_app_access_requested` activity names the app and caller service
+and indicates whether the request is a retry. After all checks, NyxID records
+`sent` immediately before starting the request. If this write fails, NyxID
+sends nothing, tries to record `skipped` and lets the page retry within
+the usual limits. The `sent` record alone does not
+confirm receipt. It remains if the browser disconnects before the outcome
+can be recorded.
+
+When the request finishes, NyxID records a second activity with `ready`
+for HTTP 204 or `pending` for any other response, timeout or connection
+failure. If a host name resolves to a forbidden address, the connection
 fails and NyxID records `pending`.
+
+If a check prevents the request, NyxID records just one activity. It uses
+`not_configured` for an unsuitable base URL, service type, authentication
+method or identity setting, and `skipped` for other checks such as the
+per-person limit.
 
 Failure leaves the approval intact. The open page can
 [retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
