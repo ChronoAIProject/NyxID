@@ -1,4 +1,6 @@
 import { afterPress } from "@/lib/app-access-after-press";
+import { watchAssistantOwner, watchAssistantSession } from "@/lib/assistant/account-session";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useRouter } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
@@ -221,6 +223,16 @@ type AppReview = {
   }[];
 };
 
+function PickupNotice({ owner, app, dismiss }: { owner: string; app: string; dismiss: () => void }) {
+  const [visible, setVisible] = useState(true);
+  useLayoutEffect(() => watchAssistantOwner(owner, () => {
+    // Remove the name immediately, including during the toast's exit animation.
+    setVisible(false);
+    dismiss();
+  }), [owner, dismiss]);
+  return visible ? translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", { app }) : null;
+}
+
 function AppConsent({ owner, search }: {
   readonly owner?: string;
   readonly search: URLSearchParams;
@@ -239,6 +251,7 @@ function AppConsent({ owner, search }: {
   const access = useRef<AbortController | null>(null);
   const returnBy = useRef(0);
   const router = useRouter({ warn: false });
+  useLayoutEffect(() => owner ? watchAssistantSession() : undefined, [owner]);
   useEffect(() => () => access.current?.abort(), []);
   const [delivered, setDelivered] = useState<boolean>();
   const [back] = useState(() => appConsentReturn(document.referrer));
@@ -250,11 +263,13 @@ function AppConsent({ owner, search }: {
       if (status === "done" && !delivered && review && router) {
         // Keep the explanation visible after the local return without
         // putting the app name or delivery outcome in the URL or storage.
+        const revision = getAssistantIdentityRevision();
         void router.navigate({ href: back, replace: true }).then(() => {
-          if (owner && owner === useAuthStore.getState().user?.id) {
-            toast.info(translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", {
-              app: review.client_name,
-            }), { duration: 10_000 });
+          if (owner && owner === useAuthStore.getState().user?.id && revision === getAssistantIdentityRevision()) {
+            const id = toast.info(
+              <PickupNotice owner={owner} app={review.client_name} dismiss={() => toast.dismiss(id)} />,
+              { duration: 10_000 },
+            );
           }
         });
       } else {
@@ -344,7 +359,7 @@ function AppConsent({ owner, search }: {
       ) : status === "done" ? (
         <div role="status" className="space-y-3">
           <p>{translateUi("Access granted. You can go back to what you were doing.")}</p>
-          {delivered === false && review && (
+          {delivered === false && review && !(back && router) && (
             <p>{translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", { app: review.client_name })}</p>
           )}
         </div>

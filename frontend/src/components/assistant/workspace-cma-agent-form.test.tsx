@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
+import { cmaQueryKeys } from "@/hooks/use-assistant-cma-sandboxes";
 import { accountKey, useWorkspaceChange, useWorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { changes, workspaceRefresh } from "@/hooks/workspace-refresh";
 import { appI18n } from "@/i18n";
@@ -1210,6 +1211,9 @@ const consent = {
 it.each([
   ["create", false], ["create", true], ["allow", false], ["allow", true],
 ] as const)("retries only the workspace access call after %s (left = %s)", async (action, left) => {
+  const cached = { sandboxes: [{ setup_requirement: { login_url: "https://cma.example/auth/login" } }] };
+  client.setQueryData(cmaQueryKeys.sandboxes("owner"), cached);
+  client.setQueryData(cmaQueryKeys.sandboxes("other"), cached);
   if (action === "create") choices = [{ ...place("Tools"), consent }];
   else current = { ...running, status: "waiting", action: "allow", consent, poll_after_seconds: null };
   await fill();
@@ -1227,12 +1231,15 @@ it.each([
   try {
     await act(async () => { fireEvent.click(press); });
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(client.getQueryData(cmaQueryKeys.sandboxes("owner"))).toEqual(cached);
     if (left) window.dispatchEvent(new PopStateEvent("popstate"));
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
     expect(writes.map(w => w.path)).toEqual(action === "create" ? [base] : [base, base + "/job/consent"]);
     if (left) expect(send).not.toHaveBeenCalled();
     else expect(send).toHaveBeenCalledExactlyOnceWith("/api/v1/users/me/app-consent/retry",
       expect.objectContaining({ body: JSON.stringify({ retry_id: id }) }));
+    expect(client.getQueryData(cmaQueryKeys.sandboxes("owner"))).toBeUndefined();
+    expect(client.getQueryData(cmaQueryKeys.sandboxes("other"))).toEqual(cached);
   } finally {
     send.mockRestore();
   }

@@ -66,7 +66,7 @@ const missingConnection = z.object({
 function useApproval(endpoint?: string, generation?: number) {
   const owner = useAuthStore(state => state.user?.id);
   const [attempt, retry] = useState(0);
-  const [result, setResult] = useState<{ key: string; consent?: Consent; missing?: string }>();
+  const [result, setResult] = useState<{ key: string; consent?: Consent; missing?: string; noReview?: boolean }>();
   const key = JSON.stringify([owner, endpoint, generation, attempt]);
   useEffect(() => {
     if (!owner || !endpoint) return;
@@ -79,13 +79,14 @@ function useApproval(endpoint?: string, generation?: number) {
         const details = error instanceof ApiError && error.status === 403
           && error.errorResponse.error === "missing_access"
           ? missingConnection.safeParse(error.errorResponse.details) : undefined;
-        setResult({ key, missing: details?.data?.target });
+        setResult({ key, missing: details?.data?.target, noReview: error instanceof ApiError && error.status === 409 });
       });
     return () => abort.abort();
   }, [key, owner, endpoint, generation]);
   return {
     consent: key === result?.key ? result.consent : undefined,
     missing: key === result?.key ? result.missing : undefined,
+    noReview: key === result?.key && result.noReview,
     failed: !endpoint || !owner || (key === result?.key && !result.consent),
     refresh: () => retry(n => n + 1),
   };
@@ -126,7 +127,7 @@ function WaitingApproval({ endpoint, generation, login, t }: {
     )}
   </div>;
   // A recorded workspace approval can outlive the optional review offer.
-  if (access.failed && !login) return <p role="status">
+  if (access.noReview && !login) return <p role="status">
     {t("Preparing your environment. This allocation stays in use while the request is being confirmed.")}
   </p>;
   if (state === "error" || access.failed) return <div role="alert">
