@@ -1,5 +1,6 @@
 //! Original-message references are data from this installation's stored ingress.
 use super::*;
+use crate::test_utils::TEST_WAIT_TIMEOUT;
 
 pub(super) async fn store(
     state: &AppState,
@@ -107,7 +108,7 @@ async fn source_reference_2346_lark_feishu_direct_and_gateway_use_stored_ids() {
                     .status(),
                     StatusCode::ACCEPTED
                 );
-                tokio::time::timeout(Duration::from_secs(30), done)
+                tokio::time::timeout(TEST_WAIT_TIMEOUT, done)
                     .await
                     .unwrap()
                     .unwrap();
@@ -137,59 +138,105 @@ async fn source_reference_2346_lark_feishu_direct_and_gateway_use_stored_ids() {
     }
 }
 
-#[tokio::test]
-async fn source_reference_2346_telegram_private_group_and_topic_gateway_input() {
+mod source_reference_2346_telegram {
+    use super::*;
     use crate::services::channel_platform::PlatformAdapter;
-    for transport in ["direct", "gateway"] {
-        for (chat, kind, thread, forum, topic, link) in [
-            ("7", "private", None, false, false, None),
-            ("-12345", "group", None, false, false, None),
-            ("-100123456", "group", None, false, false, None),
-            ("-1001234567", "group", None, false, false, None),
-            ("-1009", "group", None, false, false, None),
-            ("-1000000000000", "group", None, false, false, None),
-            ("-2000000000000", "group", None, false, false, None),
-            (
-                "-1000000000001",
-                "group",
-                None,
-                false,
-                false,
-                Some("https://t.me/c/1/42"),
-            ),
-            (
-                "-1997852516352",
-                "channel",
-                None,
-                false,
-                false,
-                Some("https://t.me/c/997852516352/42"),
-            ),
-            (
-                "-1001234567890",
-                "group",
-                Some(9),
-                false,
-                false,
-                Some("https://t.me/c/1234567890/42"),
-            ),
-            (
-                "-1001234567890",
-                "group",
-                Some(9),
-                true,
-                false,
-                Some("https://t.me/c/1234567890/42"),
-            ),
-            (
-                "-1001234567890",
-                "group",
-                Some(9),
-                true,
-                true,
-                Some("https://t.me/c/1234567890/42"),
-            ),
-        ] {
+
+    macro_rules! case {
+        ($name:ident, $($arg:expr),+ $(,)?) => {
+            #[tokio::test]
+            async fn $name() {
+                Box::pin(check($($arg),+)).await;
+            }
+        };
+    }
+
+    case!(private, "7", "private", None, false, false, None);
+    case!(basic_group, "-12345", "group", None, false, false, None);
+    case!(short_group, "-100123456", "group", None, false, false, None);
+    case!(
+        ten_digit_group,
+        "-1001234567",
+        "group",
+        None,
+        false,
+        false,
+        None
+    );
+    case!(short_prefix, "-1009", "group", None, false, false, None);
+    case!(
+        zero_channel_id,
+        "-1000000000000",
+        "group",
+        None,
+        false,
+        false,
+        None
+    );
+    case!(
+        oversized_channel_id,
+        "-2000000000000",
+        "group",
+        None,
+        false,
+        false,
+        None
+    );
+    case!(
+        minimum_channel_id,
+        "-1000000000001",
+        "group",
+        None,
+        false,
+        false,
+        Some("https://t.me/c/1/42")
+    );
+    case!(
+        maximum_channel_id,
+        "-1997852516352",
+        "channel",
+        None,
+        false,
+        false,
+        Some("https://t.me/c/997852516352/42")
+    );
+    case!(
+        reply,
+        "-1001234567890",
+        "group",
+        Some(9),
+        false,
+        false,
+        Some("https://t.me/c/1234567890/42")
+    );
+    case!(
+        forum_reply,
+        "-1001234567890",
+        "group",
+        Some(9),
+        true,
+        false,
+        Some("https://t.me/c/1234567890/42")
+    );
+    case!(
+        forum_topic,
+        "-1001234567890",
+        "group",
+        Some(9),
+        true,
+        true,
+        Some("https://t.me/c/1234567890/42")
+    );
+
+    async fn check(
+        chat: &str,
+        kind: &str,
+        thread: Option<i32>,
+        forum: bool,
+        topic: bool,
+        link: Option<&str>,
+    ) {
+        for transport in ["direct", "gateway"] {
             let (state, calls, server) = setup("reference_telegram").await;
             let (mut row, key) = channel(&state, transport).await;
             row.platform = "telegram".into();
@@ -309,7 +356,7 @@ async fn source_reference_2346_telegram_private_group_and_topic_gateway_input() 
                     .status(),
                     StatusCode::ACCEPTED
                 );
-                tokio::time::timeout(Duration::from_secs(30), done)
+                tokio::time::timeout(TEST_WAIT_TIMEOUT, done)
                     .await
                     .unwrap()
                     .unwrap();

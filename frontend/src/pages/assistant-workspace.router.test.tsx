@@ -19,7 +19,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import type { WorkspaceRequest } from "@/schemas/workspace-request";
+import { workspaceRequest, type WorkspaceRequest } from "@/schemas/workspace-request";
 import type { AssistantHttpMockRequest } from "@/lib/assistant/assistant-http";
 import enRequests from "@/i18n/locales/app/assistant-account/en.json";
 import cnRequests from "@/i18n/locales/app/assistant-account/zh-CN.json";
@@ -932,6 +932,131 @@ describe("workspace setup requests", () => {
     });
   });
 
+  it("discloses access to each response on the full review page", async () => {
+    await open(path);
+    expect(await screen.findByText(/requester can read the outcome and each response/i)).toBeVisible();
+  });
+
+  it("names inactive targets and explains why they block approval", async () => {
+    delete review.digest;
+    review.requests = [{ operation: "createTrigger", status: "not_sent", body: {},
+      inactive: [{ name: "Desk", reason: "archived" }, { name: "Editor", reason: "left" }],
+    }];
+    await open(path);
+    const card = await screen.findByRole("article");
+    expect(card).toHaveTextContent(/Desk is archived/);
+    expect(card).toHaveTextContent(/Editor left the workspace/);
+    expect(approve()).toBeNull();
+  });
+
+  it("distinguishes an archived workspace from a department this list archives", async () => {
+    delete review.digest;
+    review = workspaceRequest.parse({ ...review, requests: [
+      { ...update, workspace_name: "Office", inactive: [{ name: "Office", reason: "workspace_archived" }] },
+      { operation: "createTrigger", status: "not_sent", body: {},
+        inactive: [{ name: "Desk", reason: "will_archive" }] },
+    ] });
+    await open(path);
+    expect(await screen.findByText(/workspace is archived/i)).toBeVisible();
+    expect(screen.getByText(/this list archives Desk/i)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+  });
+
+  it("names missing template settings and asks for a new list before approval", async () => {
+    delete review.digest;
+    const template = { title: "Report", goal: "Check" };
+    review = workspaceRequest.parse({ ...review, requests: [computer, {
+      operation: "updateTrigger", status: "not_sent", body: { template },
+      current: { enabled: true, source: { type: "schedule", cron: "0 9 * * *", time_zone: "UTC" },
+        template: { ...template, limits: { max_depth: 2 }, review: { type: "leader" } } },
+      missing_template_fields: ["limits.max_depth", "review"],
+    }] });
+    await open(path);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent(/missing.*levels below the goal/i);
+    expect(warning).toHaveTextContent(/required review/i);
+    expect(screen.getByText(/send a new list/i)).toBeVisible();
+    const next = screen.getByText("New work").closest("dt")?.nextElementSibling;
+    expect(next).not.toHaveTextContent(/review · none|limits · \{\}/);
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+  });
+
+  it("names raised schedule limits and a change to the required review", async () => {
+    delete review.digest;
+    const template = { title: "Report", goal: "Check", department_id: "desk" };
+    review = workspaceRequest.parse({ ...review, requests: [computer, {
+      operation: "updateTrigger", status: "not_sent",
+      current: { enabled: true, source: { type: "schedule", cron: "0 9 * * *", time_zone: "UTC" },
+        template: { ...template, limits: { max_depth: 0, max_children: 3 }, review: { type: "leader" } } },
+      body: { template: { ...template, limits: { max_depth: 2, max_children: 5 },
+        review: { type: "leader", role: "Editor" } } },
+      raised_template_limits: [{ key: "max_depth", before: 0, after: 2 }, { key: "max_children", before: 3, after: 5 }],
+      template_review_changed: true,
+    }] });
+    await open(path);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent(/levels below the goal.*from 0 to 2/i);
+    expect(warning).toHaveTextContent(/direct subtasks per work item.*from 3 to 5/i);
+    expect(warning).toHaveTextContent(/required review would change/i);
+    expect(warning).not.toHaveTextContent(/missing/i);
+    expect(screen.getByText(/send a new list/i)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+    expect(writes).toEqual([]);
+  });
+
+  it("explains when a scheduled agent takes no work", async () => {
+    delete review.digest;
+    review = workspaceRequest.parse({ ...review, requests: [{
+      operation: "createTrigger", status: "not_sent", body: {},
+      inactive: [{ name: "Reporter", reason: "takes_no_work" }],
+    }] });
+    await open(path);
+    expect(await screen.findByText("Reporter doesn’t accept work.")).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+    expect(writes).toEqual([]);
+  });
+
+  it.each([true, false])("directs only schedule changes that need a person to the workspace page (%s)", async required => {
+    delete review.digest;
+    review = workspaceRequest.parse({ ...review, status: "failed", reason_code: "request_refused", requests: [
+      { ...computer, status: "sent" },
+      { operation: "updateTrigger", status: "refused", body: { enabled: true }, ...(required && { schedule_refused: true }) },
+      update,
+    ] });
+    await open(path);
+    const notice = await screen.findByText(/earlier requests took effect/i);
+    expect(notice).toHaveTextContent(/later requests were not sent/i);
+    if (required) {
+      expect(notice).toHaveTextContent(/this page can’t approve.*edit the schedule on the workspace page/i);
+      expect(notice).not.toHaveTextContent(/workspace refused a request/i);
+    } else {
+      expect(notice).toHaveTextContent(/workspace refused a request/i);
+      expect(notice).not.toHaveTextContent(/workspace page/i);
+    }
+  });
+
+  it.each([true, false])("explains a refusal after partial delivery (limit %s)", async limit => {
+    delete review.digest;
+    review.status = "failed";
+    review.reason_code = "request_refused";
+    review.requests = [{ ...computer, status: "sent" }, {
+      operation: "updateWorkspace", status: "refused", body: { limits: { max_depth: 5 } },
+      ...(limit && { limit_refused: true }),
+    }, { operation: "createTrigger", status: "not_sent", body: {} }];
+    await open(path);
+    const notice = await screen.findByText(/earlier requests took effect/i);
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent(/later requests were not sent/i);
+    expect(notice).toHaveTextContent(/app can send a new list/i);
+    if (limit) expect(notice).toHaveTextContent(/can’t raise or remove a limit.*workspace settings/i);
+    else expect(notice).not.toHaveTextContent(/workspace settings/i);
+    expect(screen.queryByText("On")).toBeNull();
+  });
+
   it("preserves the request through sign-in without fetching it", async () => {
     useAuthStore.getState().setUser(null);
     const router = await open(path);
@@ -970,7 +1095,7 @@ describe("workspace setup requests", () => {
     expect(approve()).toBeNull();
   });
 
-  it("shows all five operations in order with full instructions, push address and permissions", async () => {
+  it("shows the original five operations in order with full instructions, push address and permissions", async () => {
     const url = "https://push.example/" + "a".repeat(600) + "?queue=one&group=two";
     const instructions = "Read the whole text.\n" + "x".repeat(10_000) + " End.";
     review.requests = [
@@ -1106,6 +1231,13 @@ describe("workspace setup requests", () => {
 
   it.each<[string, (typeof review.requests)[number], RegExp]>([
     ["missing computer", { ...connection, runtime: { source: "missing" }, unreadable: ["runtime"] }, /desk isn’t registered yet.*can’t approve/i],
+    ["missing agent", { operation: "updateWorkspace", status: "not_sent", workspace_id: "team", revision: 2,
+      body: { coordinator: "editor", coordinator_reads_all: true }, unreadable: ["agent"] }, /Could not read an agent for request 2/],
+    ["missing schedule", { operation: "updateTrigger", status: "not_sent", workspace_id: "team", trigger_id: "daily",
+      revision: 2, body: { enabled: true }, unreadable: ["trigger"] }, /Could not review schedule daily/],
+    ["missing agent key", { operation: "createAgent", status: "not_sent", workspace_id: "team",
+      body: { key_id: "key", agent: { name: "Reporter", owner: { type: "person", id: "me" } } },
+      unreadable: ["key"] }, /Could not verify your agent key for request 2/],
     ["missing digest", computer, /can’t approve/i],
   ])("blocks approval for a %s but still allows decline", async (reason, entry, message) => {
     review.requests = [computer, entry];
@@ -1341,7 +1473,7 @@ describe("workspace setup requests", () => {
     };
     await open(path);
     expect(await screen.findByText(/Receive work only/)).toBeVisible();
-    expect(screen.getAllByText(/People with an agent in the same department/)).toHaveLength(2);
+    expect(screen.getAllByText(/The owner, department members and people who own an agent in the same department/)).toHaveLength(2);
     fireEvent.click(approve()!);
     expect(await screen.findByText(/Read work and agents/)).toBeVisible();
     expect(writes).toHaveLength(1);
