@@ -480,6 +480,7 @@ pub async fn service_to_response_with_viewer(
         identity_include_email: s.identity_include_email,
         identity_include_name: s.identity_include_name,
         identity_include_principal: s.identity_include_principal,
+        identity_include_client: s.identity_include_client,
         identity_jwt_audience: s.identity_jwt_audience,
         identity_token_issuer: s.identity_token_issuer,
         available_issuers: Vec::new(),

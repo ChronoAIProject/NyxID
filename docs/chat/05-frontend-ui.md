@@ -540,8 +540,28 @@ use a clock. Reduced-motion preferences disable the spin. Cards do not render
 inside replies.
 While a watch is submitting, waiting or cancelling, the selected
 thread refreshes history every five seconds, including after its assistant reply
-settles. A provisioning request waiting for CMA credentials shows one sign-in
-sentence and an external button in place of the phase, including while minimised.
+settles. A provisioning request waiting for CMA credentials shows the
+[reviewed connections](12-cma-sessions.md#owner-approval-for-cma-creation)
+and **Allow**. For a prior all-services grant, show the
+[replacement notice](../OIDC.md#app-consent-inside-nyxid) and **Allow only these**.
+The earlier sign-in ends. Existing app keys keep their services and can
+be revoked under Agent Keys. Mention Machine access only if it ends.
+Show the five permissions, the app grant's duration even if creation fails,
+and the **Access & Authorizations** destination at `/settings/consents`. Use the
+card language for the full explanation. Whenever creation waits for the
+owner's access, including an expired CMA sign-in, show the verified sign-in
+link below the review until approval is recorded. Signing in preserves
+all-services access. Until CMA accepts a creation request approved for
+named services, the owner must review the list again if the required
+services change or permission is withdrawn.
+Only an open page repeats the
+[access request](../API.md#post-apiv1usersmeapp-consentretry).
+A retry never repeats an approval or creation. A missed reply leaves
+the approval and progress display in place. The waiting panel confirms
+approval immediately. If attempts end without confirmation, it adds that
+the app can pick up access on the person's next call with their own NyxID sign-in.
+With caller bindings off and no recorded approval, show one sign-in sentence and an
+external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.
 Server polling continues independently of the page. Cards restore from
 history after reload and remain in the thread that made the call. Submission
@@ -807,6 +827,11 @@ Implementation: `frontend/src/components/assistant/chat-composer.tsx` and `front
 
 ## Setup links in chat
 
+Web and mobile chat render an inline code span as an ordinary chat link only
+when the entire span is an HTTP(S) URL or root-relative path that the client's
+existing NyxID link resolver accepts. Link labels keep their authored
+destination. Other inline code and fenced blocks stay code.
+
 NyxBot thread and group transcripts wrap
 their existing message components in `AssistantLinkModalHost`. An ordinary
 click on a same-origin `/connect/nyx_clk_<token>` or
@@ -896,7 +921,23 @@ The library, directory, recent runs, names, run title, decision version and
 history can load and retry independently.
 
 The list shows origin, approval, a short description, recent runs and
-built-in workflows. A version shows example paths, what can follow each
+built-in workflows. The library follows `replaces` from newest to oldest.
+It groups older entries under **Earlier versions** and counts from the
+first template, independent of workspace version numbers. Example steps in
+the library use the same number as the heading. Broken links and cycles
+stand alone. An exact hash match identifies the template version
+even when the workspace started with a later template. After all workspace
+versions load, a member who can create work can add a missing newer template
+to the same workflow. It opens for approval. The current approval and active
+runs stay in place.
+The list, approved version and start form show up to two approved check
+agents and a count of the rest. Recent runs omit check agents. A run header
+names only agents on its own check steps. Copies with the same name keep
+the shortest distinct ID ending (at least four characters) in all these
+views. Unapproved copies and direct links with an incomplete directory
+also show an ID ending.
+
+A version shows example paths, what can follow each
 state, roles, checks, limits and proven or stated promises. Only an exact
 library version hash enables translation of names, inputs, roles and their
 descriptions, steps, outputs, questions, choices, states and conditions.
@@ -910,10 +951,15 @@ Authors' statements stay literal. A proof covers program behavior, never
 the quality of a review.
 Approval shows the role assignments and owners of check agents. Start
 builds fields from the version's inputs and preserves the types of answers.
+A yes/no input starts blank. The first question mark in either script ends
+its label and the rest of the description becomes help text.
 A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
 and 9,007,199,254,740,991 inclusive. Start and assignment drafts stay in
 memory per version while the workflow is open. Closing the form or
-publishing another version keeps them. Success clears the submitted draft.
+publishing another version keeps them. Success clears only the submitted
+draft, preserving later edits and drafts from a different assignment link.
+A failed request belongs to its own form.
+The form closes when the person loses the right to submit.
 The inputs are visible before approval. A new input type uses plain text
 for server validation. Assignments are checked again on each edit. No
 approval can be submitted with an empty candidate list. A pending action
@@ -921,16 +967,22 @@ or verification blocks a second submission immediately.
 Mixed lists mark each promise as proven or unproven. Only a fully proven
 version gets the overall badge. An active workflow opens its approved
 version when the version and approval hashes agree. Archived workflows
-show their state. When a newer version awaits approval, both numbers
-appear in the list. Changing approval affects future runs only. A built
-version can be approved with unproven promises. The approval form counts
+show their state. When a newer version awaits approval, the list names both
+versions and pairs the template number with the approved version.
+Changing approval affects future runs only. A built version can be
+approved with unproven promises. The approval form counts
 and lists them before submission. When the overall proof is false but
 every promise claims proof, both views mark all promises unproven.
 Departments with unknown routing are unavailable. Guild’s independence
 refusal marks the role it identifies and preserves the other choices.
-Command agents appear only for matching
-checks in assignments. A decision for a person needs an active member with
-at least the effective member role.
+An agent that supports commands can fill a role. A fixed reviewer or
+check runner cannot also do the work. A department can fill independent
+roles because different workers claim them. A decision needs an active
+member with at least the effective member role. The judge in a reviewed workflow
+must be a named agent who runs none of the checks. The form checks required
+values, command and report support, connection and permission to start
+for both manual assignments and prepared links. A missing choice or
+conflict appears at the affected role.
 
 The workspace map viewport groups steps by `wave`. Fit respects the same
 20% minimum as manual zoom, including on the work map. On a run, planned
@@ -949,7 +1001,19 @@ when available, and the short ending commit ID with a full copy action.
 Only explicit `timed_out` shows **Stopped at the time limit** on the card,
 in the list and in the dialog. Exit code 124 alone is an ordinary failure.
 A check ordered for a specific commit also needs a matching ending commit
-to pass.
+to pass. Check reports keep their line breaks even on failure. A missing
+or blank report shows the reason for failure when supplied. Work evidence uses
+output descriptions and folds long values. Only HTTPS addresses without
+sign-in details become links. On runs the graph, list and dialog show
+the actual decision. The outline graph shows which choice continues work.
+
+A run with an ending reason explains it and shows any detail as plain text.
+A work limit names the depth, direct children or all descendants when known.
+The stopped run and its work item show open points before earlier merges.
+They keep step, reason, findings, report and commit even on incomplete rows,
+link work keys to their items and flag hidden, omitted or shortened content.
+A full commit ID links to GitHub only when pull request links in work evidence
+identify a single repository on this run. Otherwise the ID remains copyable.
 
 For an open run, the graph, step dialog and step list match each step to
 the Board's open questions by work item and, when present, question ID.
@@ -977,6 +1041,15 @@ The list distinguishes sequence, ordering and use of a
 result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
 
+Questions preserve single line breaks on the work item and in the dialog.
+A decision lists failed checks on the same result above its text. When
+a plan decision offers another plan, selecting that choice reveals an
+optional note of up to 2,000 characters. A failed answer keeps the note
+visible and sends it again with the same choice even if the graph or version
+fails to reload. Changing the choice leaves the note out of the request.
+When the last plan question omits the return choice, the continuation
+hint remains and the note field stays hidden.
+
 Question dialogs normally give long Markdown text at least 60% of the
 viewport height. The text scrolls independently of the answer controls.
 On short, narrow screens, including when the keyboard opens, the text
@@ -986,8 +1059,8 @@ the question.
 When a question repeats the work goal exactly, the work page
 shows the text once with the question and keeps any acceptance criteria.
 A closed question offers exact choices as buttons followed by confirmation.
-Other questions allow free text even when suggestions are present. The graph
-and the decision show which answer continues the work when the version and
+Other questions allow free text even when suggestions are present. The outline graph
+and the question show which answer continues the work when the version and
 a unique outline step identify it. The step number takes precedence over
 the name. If either the step item or graph node omits its outline step
 number, their names must match. Without a number, the outline lookup
@@ -1251,7 +1324,11 @@ choice. Without a restart, the page saves the text and asks the service
 to tell the agent. When the page cannot confirm that the agent accepts
 messages, it explains that the next run gets the text if the agent cannot
 receive it now. Offer no new start when a person holds the run.
-For a paused run the agent gets the change on its next run.
+The item and chat card show whether the service woke, notified or restarted
+the agent. For `next_start`, they confirm only that the new text was saved.
+The work can still be held, need a decision or have failed. A refresh that
+shows closed work or a pending decision clears the delivery notice.
+An absent or unfamiliar `effect` keeps the usual save result.
 A live update with unchanged text advances the revision without a review.
 A 412 always shows the latest text beside the draft and ends any retry.
 
@@ -1299,8 +1376,11 @@ A member can choose themselves unless already reviewing. **No review** is
 available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
 
 Translate the reason a question moved and keep any agent note in its original
-words. Show a queued offline assignment's reported deadline in local
-time, or the approximate default if absent. Use `closed_at` or the map's
+words. For a queued offline assignment that can be reassigned, show the
+reported deadline in local time or the approximate default if absent.
+On the list and item page, keep the offline status but omit **Reassign work**
+and reassignment advice for any workflow step with a named assignee.
+Unassigned steps keep their usual routing options. Use `closed_at` or the map's
 `closed` flag for an unfamiliar work status. Start and assignment still
 require their specific statuses. When the count is available, **Search comments** searches the discussion.
 **Open at this comment** opens a link starting at that comment without the
@@ -1513,13 +1593,39 @@ A signed-in person with `assistant:workspace-requests` opens
 `/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
 The page shows the same missing page for an unknown ID, another person’s
 ID or a disabled feature. It names the app or agent key that asks, or NyxID
-itself, and lists the requests in order. Each entry explains the change and
-shows its targets and every body field as plain text. The page pairs each
+itself, and lists the requests in order. Both review surfaces say that
+the requester can read each response, including any new signing secret.
+Each entry explains the change and shows its targets and every body
+field as plain text. The page pairs each
 workspace ID and direct computer ID with its name. For an external computer
 ID, the connection names the new or existing computer it refers to.
 The page shows permissions in words, push addresses and instructions in
 full, and unfamiliar fields by name with their original values. It receives
 no signing secrets or workspace responses.
+
+A coordinator change names the agent and explains that it and the service
+that runs it can read all work in the workspace. Removal leaves the
+workspace without a coordinator. Each workspace limit shows the current
+and proposed values and marks a default. A schedule shows the time and
+zone, the next start in the person's own zone from the server instant,
+the title, goal and recipient. Show the current and proposed settings on
+a change, including who set it up. A restart can leave another person's
+stop in force. Explain that possibility and omit the next start until the
+service confirms the schedule is on. Show retained failure settings,
+roles and unfamiliar fields under **Stays as it is**. Show defaults for
+omitted fields. Without an assignee, explain whether a coordinator will
+assign the work after all changes in this list. Distinguish an archived
+workspace from a department this list archives. An earlier restore
+makes an archived department available for the schedule. Name any
+agent chosen for work or review that takes no work. A stored target
+does not prevent switching the schedule off, renaming it or changing
+its time. If a replacement drops a limit or required review, name each
+missing setting. Show the name and both values of each raised limit
+and say when the required review changes. In each case, explain that
+the app needs to send a corrected list.
+For an agent that signs in by itself, show its name, description, key
+name, access and permissions. Department access includes the owner,
+direct members and people who own an agent in the same department.
 
 Department limits use readable labels with units for time and spending.
 Creating a department without a simultaneous run limit shows the default
@@ -1527,18 +1633,25 @@ of 10. An update shows only the changes requested, including explicit
 `null` values that remove limits.
 
 While the request waits, **Approve** and **Decline** apply to the entire
-list. Waiting requests expire after 24 hours. If a workspace, computer or
-department cannot be read, the affected request identifies each unreadable
-target by ID. A missing registration shows the external computer ID.
+list. Waiting requests expire after 24 hours. If a workspace, computer,
+department, agent, member, schedule or key cannot be read, the affected
+request names the kind of target and shows its ID when available.
+A missing registration shows the external computer ID.
 In either case, or whenever the review has no digest, the page offers
-**Reload** and **Decline** only. A confirmed change to a department’s
-revision ends the request as **Failed** with neither decision available.
+**Reload** and **Decline** only. A confirmed change to a workspace,
+schedule or department revision ends the request as **Failed** with
+neither decision available.
 
 Approval sends the digest of the visible review. Both buttons stay disabled
 while the decision is in flight. A changed review loads again and needs a
 new decision. The page follows delivery while NyxID sends the requests and
 shows the status of each entry. A failure distinguishes a refusal, a changed
-revision, an unknown outcome and an expired approval. If approval expires,
+revision, an unknown outcome and an expired approval. Explain which
+requests took effect, which were refused or left unsent and that the app
+can send a new list. Direct people to workspace settings for a raised
+or removed workspace limit. When Workspaces refuses a schedule with
+`person_required`, explain that this page cannot approve the change
+and the person can edit the schedule on the workspace page. If approval expires,
 the page says whether anything was sent and asks for a new request only
 for the unsent entries. After a decision, a valid `return_to` offers
 **Return to the connected app**. Only a press leaves the page.
@@ -1853,10 +1966,70 @@ use `approval_agent` first, then the job's agent and then the assignee.
 
 A goal is in **Waiting** while its agent has handed out the parts and no turn
 of it is running, also when Guild still reports it as working (see
-`waits_for_parts` in [Guild](14-guild.md)). The card names up to three open
-parts with their agents and counts the rest. When no part is loaded, it says
-**Waiting for plan parts**. List, work page and Map use the same status.
-**Waiting** therefore also reads the pages of working items.
+`waits_for_parts` in [Guild](14-guild.md)). List, work page and Map use the same status.
+**Waiting** therefore also reads the pages of working items. **Group by reason**
+separates work that needs somebody, is stuck, waits for other work or
+waits for a time.
+
+Before filtering, follow the oldest open part or blocker to its own reason.
+Compare creation times at full precision and break ties by work ID. Stop at
+a cycle or incomplete list. Use the highest revision of each item. Follow
+dependencies only when every open page has the same known `as_of` position.
+Backlog counts as open. An unfamiliar wait or
+hold reads **Unknown**. A part stuck on a service explains its parent's wait
+and supplies the service start time even if the part also has an open question.
+
+Use the existing work, question, agent and team reads. The board and private
+member view request `may_start_for=new` for offline evidence. A complete
+Team map gives the current offline state for each agent it lists. Use the
+directory for that check only when Team is incomplete or lacks the agent.
+Removal, a switch-off or a disabled account still prevents pickup. Only a capacity
+wait for an active agent who holds other work gets a queue number. Count
+work held solely for that agent's capacity, highest priority first, then
+creation time and ID. Omit the number when the queue or priority is unknown.
+Show the current work key when available.
+
+Use the question or service start for elapsed time. The last edit gives a
+lower bound for queued or waiting work. For a working goal marked
+`waits_for_parts`, it can date the claim. Without a separate wait time
+show neither a duration nor a missing-parts warning. On the board and item
+page, offer **Continue now** to a planner only when the server returns
+`can_continue_now: true` for a future queued start or a time pause with
+a paused run. Hide the button if the field is absent or the planned start
+has arrived. The board uses one timer for the nearest start and the minute
+update. When **Continue now** succeeds, a newer revision in the workspace's
+cached work lists, parts or item details takes precedence. In that case
+the response leaves all cached copies alone. Otherwise it updates the
+item and lists before they refresh. If the Board has loaded the new
+status list, the item moves there even when the list is empty. Until
+then, the old list keeps the updated item so its card can appear in the
+new column through a failed refresh. Lists with other filters only
+update existing matches.
+A scheduled time is the earliest possible start. Other holds may
+still apply. A scheduled hold without a start time keeps the short label.
+Show a refusal above the cards so it survives a refresh.
+
+Mark **Stuck** only with a complete list for the item's status, a complete
+question list and the evidence below. Only **No open parts remain** requires
+all open lists at one known position. When a live change leaves the lists at
+different positions, that mark waits for the next full refresh. Other marks
+can still appear. A local wait keeps its own reason and never gets a mark.
+Offer **Give it to somebody else** through the assignment dialog only for
+assignable work outside review. Omit reassignment controls and advice on
+workflow runs and steps. A stopped workspace shows no **Continue now** or
+**Give it to somebody else** button and no reassignment advice.
+
+- A waiting item has waited for parts for over five minutes since its last
+  edit, with no open parts, hold, scheduled time or question.
+- A service has waited over an hour, or a running agent has an explicit
+  offline obstacle and was last seen at least an hour ago. Last seen alone
+  never establishes absence.
+- Queued work awaits pickup by a removed, switched-off or explicitly offline
+  agent, or by a department with no person and no available agent.
+  Check a department only if the assignment names no role and the team
+  confirms the department has no roles. A role can include agents in
+  departments below it. A future start, question or other wait keeps its
+  own reason.
 
 A work change refreshes the current status list and the working list.
 A move also refreshes the previous status list. When the last part closes,

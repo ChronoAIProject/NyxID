@@ -25,7 +25,7 @@ const knownEvidence = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("work"), values, ...report }),
   z.object({ kind: z.literal("check"), command, exit_code: z.int(), duration_ms: count,
     timed_out: z.boolean().optional(), argv_sha256: hash.optional(), output_bytes: count.optional(),
-    output_sha256: hash, commit: commit.optional(), passed: z.boolean(), ...report }),
+    report: text.optional(), reason: text.optional(), output_sha256: hash, commit: commit.optional(), passed: z.boolean(), ...report }),
   z.object({ kind: z.literal("review"), approved: z.boolean(), findings: text, cut: z.boolean(), ...report }),
   z.object({ kind: z.literal("decide"), choice: text, by: actor.optional(), at }),
 ]);
@@ -48,10 +48,14 @@ export const graph = z.object({
 
 export const binding = z.object({ hash, roles: z.record(role, party), checks: z.record(command, id("agt")) });
 const outline = z.object({
+  reviewed: z.object({
+    replans: count.optional(), repairs: count.optional(), vote_input: name.optional(),
+    plan_input: name.optional(), delegate_input: name.optional(), replan_choice: text.optional(),
+  }).optional(),
   name: text, needs: z.object({ name, type: text, required: z.boolean(), about: text.optional(), choices: text.min(1).max(200).array().max(50).optional() }).array(),
   roles: z.object({ name: role, about: text, never: strings, apart: text.optional(), person: z.boolean().optional() }).array(),
   limits: z.object({ steps: number.max(200), at_once: number.max(20), days: number.max(30) }),
-  steps: z.object({ number, name: text, kind: text, role: role.optional(), run: command.optional(), options, release: text.min(1).max(200).optional(),
+  steps: z.object({ number, name: text, kind: text, report: z.boolean().optional(), role: role.optional(), run: command.optional(), options, release: text.min(1).max(200).optional(),
     gives: z.object({ name, type: text, required: z.boolean().default(false), description: text.optional(), choices: strings }).array().max(30).optional(),
   }).array(),
   states: z.object({ number, name: text, phase: text.optional(), steps: number.array(), next: z.object({ to: number, when: text.optional() }).array() }).array(),
@@ -67,7 +71,7 @@ export const version = z.object({
   published_by: actor, published_at: at,
   approval: binding.extend({ approved_by: memberId, approved_at: at, revision: number }).optional(),
 });
-export const builtIn = z.object({ key: builtInKey, name: text, version });
+export const builtIn = z.object({ key: builtInKey, replaces: builtInKey.optional(), name: text, version });
 export const contract = z.object({
   id: contractId, workspace_id: workspaceId, revision: number, name: text, state: text, built_in: builtInKey.optional(),
   newest_version: number, approved_version: number.optional(), created_by: actor, created_at: at, updated_at: at,
@@ -77,6 +81,7 @@ export const run = z.object({
   work_item_id: itemId, contract_id: contractId, version: number, hash, state: text, head,
   steps: z.object({ ordered: count, open: count, limit: number }), ordered_in: number.optional(),
   started_by: actor, started_at: at, ended_at: at.optional(),
+  ended: z.object({ reason: text, detail: text.optional(), limit: text.optional() }).optional(),
 });
 export const entry = z.object({ number, prev: hash, contract: hash, kind: text, at,
   body_sha256: hash, hash, body: values.optional(), erased: z.boolean().optional() })
@@ -143,15 +148,35 @@ export function approved(c: Workflow, v?: Version) {
     v.state === "built" && v.approval?.hash === v.hash;
 }
 
+export function planReturn(outline: Outline, step: Step) {
+  const states = outline.states.filter(s => step.ordered_in != null ? s.number === step.ordered_in :
+    step.step != null && s.steps.includes(step.step));
+  const state = states.length === 1 ? states[0] : undefined;
+  return (state?.phase ?? state?.name) === "PlanDecision" ? outline.reviewed?.replan_choice : undefined;
+}
+
 // Order numbers count executions. Only older replies need the unique-name fallback.
 export function releaseFor(g: Graph, step: Step, v?: Version) {
   if (!v || !knownNode(step) || step.kind !== "decide" || v.hash !== g.contract.hash || v.number !== g.contract.version ||
       (step.version ?? g.contract.version) !== v.number || (g.contract.id && g.contract.id !== v.contract_id)) return;
   const state = v.outline.states.find(s => s.number === step.ordered_in);
+  // At the plan limit Guild removes just the return choice from the numbered decision.
+  const replan = step.step != null && planReturn(v.outline, step);
+  function choicesMatch(options?: string[]) {
+    if (!step.options?.length) return true;
+    const offered = replan && !step.options.includes(replan) ? options?.filter(c => c !== replan) : options;
+    return offered?.length === step.options.length && step.options.every((choice, i) => choice === offered[i]);
+  }
   const matches = v.outline.steps.filter(s => s.kind === "decide" &&
     (step.step == null ? s.name === step.name : s.number === step.step) &&
     (!step.role || s.role === step.role) && (step.ordered_in == null || state?.steps.includes(s.number)) &&
-    (!step.options?.length || (s.options?.length === step.options.length && step.options.every((choice, i) => choice === s.options?.[i]))));
+    choicesMatch(s.options));
   const only = matches.length === 1 ? matches[0] : undefined;
-  return only?.release && only.options?.includes(only.release) ? only.release : undefined;
+  return only?.release && only.options?.includes(only.release) &&
+    (!step.options?.length || step.options.includes(only.release)) ? only.release : undefined;
+}
+
+export function safeWorkflowUrl(value: string) {
+  return /^https:\/\/[^/\s\\?#]+/i.test(value) && value.length <= 2048 && !/[\s\\\p{Cc}]/u.test(value) &&
+    !value.split(/[/?#]/)[2]?.includes("@") && URL.canParse(value);
 }

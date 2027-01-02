@@ -1828,10 +1828,15 @@ async fn execute_authorized_tool_impl(
                 let mut result = crate::services::assistant_account_tools::memory_error_result_for(
                     error.explain(args, None), Some(chat), &state.config.frontend_url,
                 );
-                if let Some(message) = offered.as_ref().and_then(|spec|
-                    assistant_team_tools::argument_message("Invalid memory arguments", args, spec)
-                ) {
-                    result.value["message"] = message.into();
+                if let Some(spec) = offered.as_ref()
+                    && let Some((general, recovery)) = result.value["message"].as_str()
+                        .and_then(|text| text.split_once(". "))
+                    && let Some(detail) = assistant_team_tools::argument_message(general, args, spec)
+                {
+                    let message = format!("{detail}. {recovery}");
+                    if message.chars().count() <= assistant_team_tools::VALIDATION_MESSAGE_CHARS {
+                        result.value["message"] = message.into();
+                    }
                 }
                 return Ok((result.value, true));
             }

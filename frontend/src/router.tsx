@@ -5,6 +5,7 @@ import { AssistantRouteLayout } from "@/components/assistant/assistant-shell";
 import { CmaSessionProvider } from "@/components/assistant/cma-session-provider";
 import { FloatingCmaSessions } from "@/components/assistant/cma-session-card";
 import { captureGroupInvite } from "./lib/collaboration-invite";
+import { stopAppAccessRetries } from "@/lib/app-access-after-press";
 import "@/lib/platform-personal-handoff";
 import { PersonalLinkPage } from "@/pages/platform-personal-link";
 import { onboardingSearch } from "@/schemas/platform-onboarding";
@@ -1734,6 +1735,10 @@ export const router = createRouter({
   // render error, blanking the whole app — nav chrome included — so a single
   // broken view reads as "every button is dead".
   defaultErrorComponent: AppRouteError,
+});
+
+router.subscribe("onBeforeNavigate", ({ hrefChanged }) => {
+  if (hrefChanged) stopAppAccessRetries();
 });
 
 declare module "@tanstack/react-router" {

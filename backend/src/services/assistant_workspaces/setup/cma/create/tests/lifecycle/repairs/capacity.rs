@@ -46,7 +46,7 @@ async fn parallel_confirms_share_the_last_place() {
             .unwrap(),
         ))
     };
-    let (_, first) = post(0).await.unwrap();
+    let (_, first, _) = post(0).await.unwrap();
     post(1).await.unwrap();
     let (a, b) = tokio::join!(post(2), post(3));
     let (ok, denied) = if a.is_ok() { (a, b) } else { (b, a) };

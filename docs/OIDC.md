@@ -481,6 +481,218 @@ bound the session or revalidation interval to the acceptable delay.
 
 ---
 
+### Caller binding settings
+
+Only a platform admin in a first-party session can [configure caller bindings](API.md#patch-apiv1adminoauth-clientsclient_id)
+for an active confidential app with a secret. For a disabled app the admin
+can only clear its service. Select one active catalog service
+by ID in `caller_service_id`. It identifies the service whose callers the app
+acts for. Only one active app can name a given service. Saving the setting
+or reactivating the app checks this in the same transaction. An absent or
+empty selection disables new exchanges. The idle
+limit `binding_idle_days` counts from the last exchange and defaults to 7
+days. Choose a whole number from 1 through 90. A shorter limit applies
+immediately, measured from the last exchange. A longer limit can extend the
+next window only after a successful exchange within the stored deadline.
+If the limit is lowered and later raised again, an access can become usable
+again as long as its own stored deadline has not passed.
+The initial one-hour deadline never changes. Introspection, open binding
+lists, key issuance and exchange use the same deadlines.
+
+[Serving readiness](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
+is required for activation. Enable client key renewal as well. Both
+capabilities must be available across the serving fleet. Clearing or
+changing the service ends outstanding caller bindings permanently, even
+if the original setting is later restored. The change revokes each binding
+and its backing record and queues its receiver notification in the same
+transaction. Existing consents remain
+visible and revocable under Authorized Applications.
+
+### Acting for a caller
+
+Use [POST /oauth/bindings](API.md#post-oauthbindings) with HTTP Basic and
+a fresh DPoP proof. Present the signed identity issued for a call to this
+service, the person's own sign-in access token, or a personal access token
+issued to this same app. The service must receive a signed principal for
+the identity option. Its signed `owner_session` must refer to the same person's
+live sign-in satisfying MFA policy, or `owner_turn` must identify their
+running private turn. Calls made through connected apps and unattended
+jobs do not carry sign-in evidence. Each signed identity can create one binding. NyxID
+records its use atomically with the binding. Creation also records
+`oauth_broker_binding_issued` in the person's activity with the client ID,
+binding hash prefix, scope, sender constraint and source (`signed_identity`,
+`sign_in` or `app_token`). Refusals and later exchanges add no issuance
+event. A private NyxBot conversation
+qualifies only during the exact running turn started by its owner. Guest,
+shared, scheduled and webhook turns cannot create access. Neither can an
+Agent Key or a service account.
+
+NyxID checks the client, its rate limit, its settings and serving support
+before it reports errors in the request body. An app can therefore send an
+empty JSON object without a proof to learn whether the exchange is offered to it.
+`400 invalid_request` means it is offered, and `403 exchange_not_allowed`
+means it is not offered at this moment. The request writes no binding. Keep
+the second answer for a few minutes at most, because it also applies while
+serving support is still incomplete during an update.
+
+The client and the person's existing consent must cover
+`openid profile email roles proxy`. Each issuance uses those five scopes
+and only the active connections on the explicit list that the person can
+still use. A connection with an unresolved node route is omitted along
+with its node grants. Each exchange rechecks this list, so restored connections return
+automatically. An empty list grants no connection. A missing list
+requires consent. The token's `resources` always name the app's own
+service as well. The app needs this to accept the restricted token as one
+made for it. It opens no connection, because `allowed_service_ids` alone
+decides which connections can be used. The app
+cannot select additional resources or request offline access. The exchange
+itself never grants consent.
+
+Keep the returned handle private. Use HTTP Basic and a fresh proof signed
+by the original key for every exchange and for DELETE, even when other
+proofs are optional. The proof binds this handle. The first and subsequent
+access tokens are five-minute Bearer tokens. Existing proof-bound broker
+tokens keep their DPoP requirement. A caller token cannot create another
+binding, register a client, obtain a delegated token or act as a refresh
+token.
+
+Exchange the handle within one hour of creation. Receiving or using the
+first token does not start the idle window. Subsequent exchanges reset
+the idle window. Return the handle with DELETE when finished.
+`POST /oauth/revoke` rejects caller handles with `400 unsupported_token_type`.
+Withdrawing
+consent ends the person's bindings and all their keys for this app.
+Disabling the account ends its caller bindings. See the
+[rollback checks](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
+before reverting an app or server.
+
+### App consent inside NyxID
+
+Enable [caller bindings](#caller-binding-settings) on the app first.
+Direct the person to `/oauth-consent?app={client_id}` on the NyxID frontend.
+Append `&service={connection_id_or_slug}` for each proposed connection.
+Only `app` and `service` are accepted. A link may mix IDs and slugs.
+The limit is 40 entries, counting duplicates. The page refuses a longer
+link in full. It [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
+for the signed-in person. NyxID checks an exact connection ID first,
+then a personal slug, a shared organization slug and finally a catalog
+slug with one matching connection. A disabled direct match blocks fallback.
+For an unknown or inaccessible service, the page links to Services and says
+“This link names a service that is not available to you.”
+
+NyxID supplies the service names and owners. It preselects only proposed
+connections whose catalog entry appears in the app's
+`default_service_catalog_slugs`. Other connections appear under
+**This link also asks for:** with empty boxes on every opening. The person
+can uncheck any connection, including a preselected one. The app explains
+which services it needs if the person leaves one out.
+The registration must cover all five caller scopes. The page requests only
+`openid profile email roles proxy`. Machine access requires its own
+selection in the ordinary OAuth flow.
+
+The page explains that the person's own agents can use this access.
+After approval, NyxID asks the app to pick up access for the person.
+Approval alone never issues credentials to an agent.
+
+The review lasts 15 minutes and belongs to the same personal browser session.
+Allow rechecks the app, its defaults, all proposed connections including
+unchecked ones, the session and the withdrawal version. A failed approval
+opens a fresh review with the registered defaults. An existing explicit grant keeps
+its earlier permissions and expiry and adds the approved selection.
+
+For a live grant covering all services, a link without services leaves
+access unchanged and offers no approval. **Allow only these** requires
+a nonempty selection. The signed `replaces_all` decision replaces the
+service list with exactly the checked connections. The grant must still
+match its reviewed fingerprint. It retains its expiry and earlier scopes
+and adds any missing scopes from the five shown. If the app has active
+Machine access, the review also warns that replacement ends that access.
+NyxID shows this notice before approval.
+
+> You allowed {{app}} to use all your services before. If you continue, it can use only the services listed here.
+>
+> Your earlier sign-in to {{app}} ends with this, so you may have to sign in there again.
+>
+> Keys that {{app}} already made for you, for example for a running Sandbox, keep their services until they end or you end them.
+
+Under **Services & Credentials → Agent Keys**, choose **Revoke** on a key
+to end it. Replacement changes the consent revision and grant time.
+Earlier access tokens, bound and legacy refresh tokens, and broker and
+caller handles for this person and app can no longer be used. A new
+caller exchange receives the new list. Replacement preserves existing
+keys. Withdrawing the grant ends app-issued keys.
+
+The `oauth_consent_granted` activity records whether this was a replacement.
+
+Approval returns to the originating NyxID screen when the browser supplies a known
+local referrer. After the approval response, return as soon as the app
+confirms delivery or ten seconds have elapsed since the press, whichever
+comes first. If delivery is still unconfirmed at return, show the explanation
+once on the destination screen. The app can pick up access on the person's
+next call with their own NyxID sign-in. Without a known referrer the consent
+page shows completion and any pickup explanation in place. It never
+redirects to the app or issues an authorization code or token.
+
+[Workspace creation](chat/14-guild.md#personal-cma-agents) and the
+[NyxBot creation card](API.md#cma-creation-consent) use this same explicit
+consent. Review and withdrawal are available under **Access & Authorizations**
+at `/settings/consents`. The app keeps this permission after creation,
+including a failed creation, until withdrawal or expiry.
+
+Whenever a [CMA creation](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
+waits for the person's access, even if only the CMA sign-in expired, the
+owner can approve the displayed connections in NyxID or sign in to CMA
+again. The form, card and Sandboxes page show both choices together
+until the workspace job records approval. The sign-in link then stays hidden.
+Signing in preserves the existing grant. Until CMA accepts a creation
+request approved for named services, the owner must review the list again
+if the required services change or permission is withdrawn.
+
+### Receiving access after approval
+
+Every app using in-page approval implements **`POST /api/v1/nyxid-access`**
+under its registered caller service base URL. The request has no body.
+Verify the short-lived `X-NyxID-Identity-Token` for this service, audience
+and issuer and require a person as the principal. Use the same procedure
+as on that person's next signed request to renew access or
+[create a caller binding](#caller-binding-settings) and resume waiting work.
+The endpoint must be safe to repeat. **Only `204` is success.** Return it
+when access is ready. NyxID ignores response bodies and follows no redirects.
+Never log the signed identity, binding handle, token or proof, including
+in error messages, traces and metrics.
+
+NyxID calls once in the approval request after the transaction commits,
+including when the approval widens an explicit grant or leaves it unchanged.
+The call uses the live personal browser session, the normal catalog
+destination checks and per-person limits, and a five-second timeout.
+
+Each `oauth_app_access_requested` activity names the app and caller service
+and indicates whether the request is a retry. After all checks, NyxID records
+`sent` immediately before starting the request. If this write fails, NyxID
+sends nothing, tries to record `skipped` and lets the page retry within
+the usual limits. The `sent` record alone does not
+confirm receipt. It remains if the browser disconnects before the outcome
+can be recorded.
+
+When the request finishes, NyxID records a second activity with `ready`
+for HTTP 204 or `pending` for any other response, timeout or connection
+failure. If a host name resolves to a forbidden address, the connection
+fails and NyxID records `pending`.
+
+If a check prevents the request, NyxID records just one activity. It uses
+`not_configured` for an unsuitable base URL, service type, authentication
+method or identity setting, and `skipped` for other checks such as the
+per-person limit.
+
+Failure leaves the approval intact. The open page can
+[retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
+within two minutes, with a fresh signed identity each time. A 204 ends
+the attempts. Leaving the page ends retries, even if the approval response
+is still on its way. Switching accounts, including in another tab, stops
+retries and clears the approving person's pickup notice. No background job signs this
+request. If the app hasn't confirmed access, the page explains that the
+app can pick it up on the person's next call.
+
 ## Client keys
 
 A confidential app can create an Agent Key for a person and renew keys it
@@ -765,7 +977,8 @@ An [approved setup request](chat/14-guild.md#workspace-setup-requests)
 uses the same 60-second delegated profile with its own reserved client
 and purpose `guild_request`. Its sole details entry has type `guild_request`,
 `operation`, concrete `path` without query, `revision` only for
-`updateDepartment`, `body_sha256`, `confirmed_by` equal to `page` and
+`updateDepartment`, `updateWorkspace` and `updateTrigger`,
+`body_sha256`, `confirmed_by` equal to `page` and
 `confirmation_id` equal to the request ID plus a hyphen and the one-based
 entry number. The token has no roles. Introspection rebuilds the entry
 from the owner’s sealed request and accepts only the entry in progress.

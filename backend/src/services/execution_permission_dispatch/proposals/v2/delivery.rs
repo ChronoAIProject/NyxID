@@ -223,7 +223,7 @@ pub(super) async fn complete_response(
                 .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_owned())))
                 .collect::<Vec<_>>();
             let limit = if program_media {
-                nyxid_programs::limits::ANSWER
+                nyxid_programs::limits::DEFAULT.answer
             } else {
                 MAX_PAYLOAD - 4096
             };

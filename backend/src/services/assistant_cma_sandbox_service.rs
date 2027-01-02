@@ -459,25 +459,30 @@ pub(super) async fn begin_creation_with_journal(
         filter.insert("request_hash", normalized.hash.clone());
         let mut replacement = bson::to_document(&row).map_err(|_| invalid_request())?;
         replacement.remove("_id");
-        let setup = journal.filter(|j| j.setup.is_some());
-        let context = (db.clone(), previous, filter, replacement, setup);
+        let context = (db.clone(), previous, filter, replacement, journal);
         match super::transaction_service::run_db_only(
             &db,
             &context,
-            |tx, (db, previous, filter, replacement, setup)| {
+            |tx, (db, previous, filter, replacement, journal)| {
                 Box::pin(async move {
                     super::erasure_admission::fence_in_session(db, &previous.user_id, tx).await?;
                     // Recovery may have closed the key since proxy admission
                     // read its journal. Check it before reacquiring the slot.
+                    let mut covered = doc! {
+                        "user_id": &previous.user_id,
+                        "sandbox_ref_id": &previous.id,
+                        "sandbox_generation": previous.generation,
+                        "idempotency_key": &previous.idempotency_key,
+                        "covered_key": {"$ne": Bson::Null},
+                    };
+                    // Only an atomic journal retry can consume a pre-admission
+                    // refusal. A closed upstream outcome remains final.
+                    if journal.is_some() {
+                        covered.insert("credential_refusal", doc! {"$ne":true});
+                    }
                     if db
                         .collection::<Document>(assistant_cma_creation::COLLECTION_NAME)
-                        .find_one(doc! {
-                            "user_id": &previous.user_id,
-                            "sandbox_ref_id": &previous.id,
-                            "sandbox_generation": previous.generation,
-                            "idempotency_key": &previous.idempotency_key,
-                            "covered_key": {"$ne": Bson::Null},
-                        })
+                        .find_one(covered)
                         .projection(doc! {"_id": 1})
                         .session(&mut *tx)
                         .await?
@@ -491,7 +496,7 @@ pub(super) async fn begin_creation_with_journal(
                         .return_document(ReturnDocument::After)
                         .session(&mut *tx)
                         .await?;
-                    if let (Some(parent), Some(journal)) = (&saved, setup) {
+                    if let (Some(parent), Some(journal)) = (&saved, journal) {
                         journal.reserve(db, tx, parent).await?;
                     }
                     Ok(saved)
@@ -1024,7 +1029,15 @@ pub enum SandboxOrigin {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SandboxSetupRequirement {
-    CmaCredentials { login_url: String },
+    CmaCredentials {
+        login_url: String,
+    },
+    CmaConsent {
+        sandbox_id: String,
+        generation: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        login_url: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1173,11 +1186,12 @@ struct CreationHints {
     deployment_fingerprint: String,
 }
 
-fn project_creation(
+async fn project_creation(
+    db: &Database,
     row: &AssistantCmaSandbox,
     hints: Option<&CreationHints>,
     deployment: Option<&(String, String)>,
-) -> SandboxDto {
+) -> AppResult<SandboxDto> {
     let mut dto = SandboxDto::from(row);
     if let Some(hints) = hints {
         dto.cancel_creation_available = hints.cancellable;
@@ -1187,13 +1201,32 @@ fn project_creation(
             && row.operation_id == hints.operation_id
             && let Some((fingerprint, login_url)) = deployment
             && *fingerprint == hints.deployment_fingerprint
+            && let Some(key) = row.idempotency_key.as_deref()
         {
-            dto.setup_requirement = Some(SandboxSetupRequirement::CmaCredentials {
-                login_url: login_url.clone(),
-            });
+            let sign_in = super::assistant_workspaces::setup::cma::create::sandbox_sign_in_allowed(
+                db,
+                &row.user_id,
+                key,
+                row.generation,
+            )
+            .await?;
+            let login_url = sign_in.then(|| login_url.clone());
+            dto.setup_requirement =
+                if super::oauth_app_consent::cma::registration(db, &row.cma_service_id)
+                    .await?
+                    .is_some()
+                {
+                    Some(SandboxSetupRequirement::CmaConsent {
+                        login_url,
+                        sandbox_id: row.id.clone(),
+                        generation: row.generation,
+                    })
+                } else {
+                    login_url.map(|login_url| SandboxSetupRequirement::CmaCredentials { login_url })
+                };
         }
     }
-    dto
+    Ok(dto)
 }
 
 pub(crate) async fn dto_with_creation(
@@ -1230,7 +1263,12 @@ pub(crate) async fn dto_with_creation(
     } else {
         None
     };
-    project_creation(row, Some(&hints), deployment.as_ref())
+    project_creation(db, row, Some(&hints), deployment.as_ref())
+        .await
+        .unwrap_or_else(|_| SandboxDto {
+            cancel_creation_available: hints.cancellable,
+            ..SandboxDto::from(row)
+        })
 }
 
 /// One local journal projection per page, without keys or recovery material.
@@ -1269,10 +1307,12 @@ async fn owner_dtos(db: &Database, rows: &[AssistantCmaSandbox]) -> AppResult<Ve
         None
     };
     let hints: BTreeMap<_, _> = creations.iter().map(|c| (&c.sandbox_ref_id, c)).collect();
-    Ok(rows
-        .iter()
-        .map(|row| project_creation(row, hints.get(&row.id).copied(), deployment.as_ref()))
-        .collect())
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let hint = hints.get(&row.id).copied();
+        result.push(project_creation(db, row, hint, deployment.as_ref()).await?);
+    }
+    Ok(result)
 }
 
 pub(crate) async fn owner_dto(db: &Database, row: &AssistantCmaSandbox) -> AppResult<SandboxDto> {

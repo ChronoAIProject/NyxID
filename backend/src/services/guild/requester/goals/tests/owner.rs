@@ -9,6 +9,7 @@ pub(super) struct Directory {
     specialist: bool,
     sent: Vec<Value>,
     held_by_limit: bool,
+    unknown_priority: bool,
     offline: bool,
     admin: bool,
     wrong_subject: bool,
@@ -20,6 +21,10 @@ pub(super) struct Directory {
     left: bool,
     leave_on_read: bool,
     failed: bool,
+    working_error: Option<u16>,
+    open_items: Option<Vec<Value>>,
+    question_body: Option<Value>,
+    repeat_cursor: bool,
     closed_root: bool,
     missing_team: bool,
     departments: Vec<Value>,
@@ -119,6 +124,9 @@ impl Directory {
         );
         let suffix = path.strip_prefix(&format!("/v1/workspaces/{ws}")).unwrap();
         let mut job = work();
+        if self.unknown_priority {
+            job["priority"] = json!("future_kind");
+        }
         if self.held_by_limit {
             job["holds"] = json!(["limit"]);
         }
@@ -275,6 +283,11 @@ impl Directory {
             path if self.specialist && path == format!("/asks/{}", id("ask")) => ok(question()),
             path if self.specialist && path == format!("/work-items/{}", id("wrk")) => ok(job),
             "/asks" if self.asks_failed => ResponseTemplate::new(503),
+            "/asks" if self.question_body.is_some() => {
+                let mut ask = question();
+                ask["body"] = json!(self.question_body);
+                ok(json!({"items":[ask]}))
+            }
             "/asks" if self.closed_root => ok(json!({"items":[]})),
             "/asks" => ok(
                 json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
@@ -287,6 +300,18 @@ impl Directory {
                 let status = r.url.query_pairs().find(|(k, _)| k == "status").unwrap().1;
                 if self.failed {
                     return ResponseTemplate::new(503);
+                }
+                if self.repeat_cursor {
+                    return ok(json!({"items":[],"next_cursor":"same"}));
+                }
+                if status == "working"
+                    && let Some(error) = self.working_error
+                {
+                    return ResponseTemplate::new(error);
+                }
+                if let Some(items) = &self.open_items {
+                    let rows: Vec<_> = items.iter().filter(|w| w["status"] == *status).collect();
+                    return ok(json!({"items":rows}));
                 }
                 match &*status {
                     "working" if self.paged => {
@@ -465,6 +490,19 @@ async fn private_department_and_agent_pages_fit_and_reject_each_others_cursors()
 }
 
 #[tokio::test]
+async fn open_work_keeps_an_unfamiliar_priority_in_a_private_read() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().unknown_priority = true;
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        let page = c.ok(OPEN, &query).await;
+        assert_eq!(page["items"][0]["key"], "T-1");
+        assert!(page["items"][0]["wait"]["position"].is_null());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn open_work_follows_an_empty_page_and_marks_a_missing_department_partial() {
     scenario_with("Report", async |c| {
         let (_server, remote) = service(c).await;
@@ -481,6 +519,276 @@ async fn open_work_follows_an_empty_page_and_marks_a_missing_department_partial(
         assert_eq!(rest["items"], json!([]));
         assert_eq!(rest["waiting_for_you"][0]["question"], "Which option?");
         assert!(rest["next_cursor"].is_null());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_stops_at_an_empty_page_with_the_same_cursor() {
+    scenario_with("Report", async |c| {
+        let (server, remote) = service(c).await;
+        remote.lock().unwrap().repeat_cursor = true;
+        let query = json!({"workspace":c.goal().await["workspace"]});
+        let page = c.ok(OPEN, &query).await;
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["details_incomplete"], true);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path().ends_with("/work-items"))
+                .count(),
+            2
+        );
+    })
+    .await;
+}
+
+fn scheduled(count: usize) -> Vec<Value> {
+    (2..=count + 1)
+        .map(|i| {
+            let mut row = work();
+            row["id"] = json!(format!("wrk_{i:026}"));
+            row["key"] = json!(format!("T-{i}"));
+            row["status"] = json!("queued");
+            row["not_before"] = json!("2099-01-01T00:00:00Z");
+            row
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn open_work_rechecks_a_shown_task_that_starts_during_recovery() {
+    interrupted_scan_after_move(1, "working").await;
+}
+
+#[tokio::test]
+async fn open_work_rechecks_an_unseen_task_that_moves_to_waiting_during_recovery() {
+    interrupted_scan_after_move(2, "waiting").await;
+}
+
+async fn interrupted_scan_after_move(index: usize, status: &str) {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut items = scheduled(2);
+        items.push(work());
+        remote.lock().unwrap().open_items = Some(items.clone());
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let first = c.ok(OPEN, &query).await;
+        assert_eq!(first["items"][0]["key"], items[0]["key"]);
+        query["cursor"] = first["next_cursor"].clone();
+        remote.lock().unwrap().working_error = Some(503);
+        let second = c.ok(OPEN, &query).await;
+        assert_eq!(second["items"][0]["key"], items[1]["key"]);
+        assert_eq!(second["details_incomplete"], true);
+        assert!(second["next_cursor"].is_string());
+        query["cursor"] = second["next_cursor"].clone();
+
+        items[index]["status"] = json!(status);
+        items[index]["revision"] = json!(3);
+        remote.lock().unwrap().open_items = Some(items);
+        remote.lock().unwrap().working_error = None;
+        let (changed, failed) = c.call(OPEN, &query).await;
+        assert!(failed);
+        assert_eq!(changed["message"], facts::OPEN_WORK_CHANGED);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_resumes_across_repeated_failures_and_recoveries() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut items = scheduled(18);
+        items.push(work());
+        remote.lock().unwrap().open_items = Some(items.clone());
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":6});
+        let mut keys = Vec::new();
+        for error in [Some(503), None, Some(503), None] {
+            remote.lock().unwrap().working_error = error;
+            let page = c.ok(OPEN, &query).await;
+            if error.is_some() {
+                assert_eq!(page["details_incomplete"], true);
+            }
+            keys.extend(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["key"].clone()),
+            );
+            query["cursor"] = page["next_cursor"].clone();
+            assert_eq!(query["cursor"].is_string(), keys.len() < items.len());
+        }
+        assert_eq!(
+            keys,
+            items
+                .iter()
+                .map(|row| row["key"].clone())
+                .collect::<Vec<_>>()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_warns_before_answering_a_question_preview() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut item = work();
+        item["title"] = json!("📚".repeat(200));
+        let mut items = scheduled(1);
+        items.push(item);
+        remote.lock().unwrap().open_items = Some(items);
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        for body in [
+            json!({"kind":"question","text":"Q".repeat(181),"choices":[]}),
+            json!({"kind":"question","text":"Which option?",
+                "choices":(0..10).map(|i| format!("{}{i}", "📚".repeat(199))).collect::<Vec<_>>()}),
+        ] {
+            remote.lock().unwrap().question_body = Some(body);
+            let page = c.ok(OPEN, &query).await;
+            assert!(json!(page.to_string()).to_string().len() < 10_000);
+            let ask = &page["waiting_for_you"][0];
+            if ask["choices"].as_array().unwrap().is_empty() {
+                assert!(ask["question"].as_str().unwrap().ends_with('…'));
+            } else {
+                assert_eq!(ask["question"], "Which option?");
+                assert_eq!(ask["choices"][0], ask["choices"][9]);
+            }
+            assert!(ask["answer_url"].as_str().unwrap().contains(&id("ask")));
+            assert_eq!(
+                ask["warning"],
+                "Read the full question at answer_url before answering."
+            );
+            assert_eq!(page["details_incomplete"], true);
+            assert_eq!(page["partial"], true);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_pages_around_a_long_question_and_keeps_its_choices() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let choices: Vec<_> = "一二三四五六七八九十"
+            .chars()
+            .map(|n| n.to_string().repeat(200))
+            .collect();
+        remote.lock().unwrap().question_body = Some(json!({
+            "kind":"question","text":"Which option?","choices":choices
+        }));
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":10});
+        let items = scheduled(10);
+        remote.lock().unwrap().open_items = Some(items.clone());
+        let mut shown = 0;
+        loop {
+            let page = c.ok(OPEN, &query).await;
+            assert!(json!(page.to_string()).to_string().len() < 10_000);
+            assert_eq!(page["waiting_for_you"][0]["choices"], json!(choices));
+            assert!(page["waiting_for_you"][0].get("warning").is_none());
+            let rows = page["items"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert_eq!(row["key"], items[shown]["key"]);
+                assert_eq!(row["status"], "queued");
+                assert_eq!(row["wait"]["reason"], "scheduled");
+                shown += 1;
+            }
+            if page["next_cursor"].is_null() {
+                assert!(query["cursor"].is_string());
+                break;
+            }
+            query["cursor"] = page["next_cursor"].clone();
+        }
+        assert_eq!(shown, items.len());
+        query.as_object_mut().unwrap().remove("cursor");
+        remote.lock().unwrap().open_items = Some(vec![]);
+        let page = c.ok(OPEN, &query).await;
+        assert!(json!(page.to_string()).to_string().len() < 10_000);
+        assert_eq!(page["items"], json!([]));
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(page["waiting_for_you"][0]["choices"], json!(choices));
+
+        let mut item = work();
+        item["title"] = json!("📚".repeat(200));
+        remote.lock().unwrap().open_items = Some(vec![item]);
+        remote.lock().unwrap().question_body = Some(json!({
+            "kind":"question","text":"📚".repeat(180),
+            "choices":(0..10).map(|i| format!("{i}{}", "📚".repeat(199))).collect::<Vec<_>>()
+        }));
+        let page = c.ok(OPEN, &query).await;
+        assert!(json!(page.to_string()).to_string().len() < 10_000);
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["details_incomplete"], true);
+        assert_eq!(page["items"][0]["wait"]["reason"], "answer");
+        let ask = &page["waiting_for_you"][0];
+        assert_eq!(ask["ask_id"], id("ask"));
+        assert_eq!(ask["item"], id("wrk"));
+        assert!(ask["answer_url"].as_str().unwrap().contains(&id("ask")));
+        assert_eq!(ask["choices"].as_array().unwrap().len(), 10);
+        assert!(ask["choices"][0].as_str().unwrap().chars().count() < 200);
+        assert!(ask["question"].as_str().unwrap().chars().count() < 180);
+        assert_eq!(
+            ask["warning"],
+            "Read the full question at answer_url before answering."
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn open_work_keeps_waiting_rows_when_a_later_status_fails() {
+    scenario_with("Report", async |c| {
+        let (server, remote) = service(c).await;
+        let mut query = json!({"workspace":c.goal().await["workspace"],"limit":1});
+        let mut waiting = work();
+        waiting["id"] = json!(format!("wrk_{:026}", 2));
+        waiting["key"] = json!("T-2");
+        waiting["status"] = json!("waiting");
+        waiting["updated_at"] = json!("2020-01-01T00:00:00Z");
+        waiting["waiting_for"] = json!({"type":"children"});
+        remote.lock().unwrap().open_items = Some(vec![waiting, work()]);
+        remote.lock().unwrap().working_error = Some(503);
+        let (page, failed) = c.call(OPEN, &query).await;
+        let statuses = |requests: &[Request]| {
+            requests
+                .iter()
+                .filter_map(|r| {
+                    r.url
+                        .query_pairs()
+                        .find(|(key, _)| key == "status")
+                        .map(|(_, value)| value.into_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        // The transport retries the failed GET once before the scan stops.
+        let initial = statuses(&server.received_requests().await.unwrap());
+        assert_eq!(
+            initial,
+            ["waiting", "queued", "in_review", "working", "working"]
+        );
+        assert!(!failed, "a failed extra read discarded the available rows");
+        assert_eq!(page["items"][0]["key"], "T-2");
+        assert!(page["items"][0]["wait"]["stuck"].is_null());
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["details_incomplete"], true);
+        assert!(page["next_cursor"].is_string());
+        remote.lock().unwrap().working_error = None;
+        query["cursor"] = page["next_cursor"].clone();
+        let rest = c.ok(OPEN, &query).await;
+        assert_eq!(rest["items"][0]["key"], "T-1");
+        assert!(rest["next_cursor"].is_null());
+        assert_eq!(
+            &statuses(&server.received_requests().await.unwrap())[initial.len()..],
+            ["waiting", "queued", "in_review", "working", "backlog"]
+        );
+
+        remote.lock().unwrap().working_error = Some(403);
+        query.as_object_mut().unwrap().remove("cursor");
+        assert!(c.call(OPEN, &query).await.1);
     })
     .await;
 }
@@ -930,10 +1238,22 @@ async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_pr
 #[tokio::test]
 async fn queued_work_uses_the_services_offline_obstacle() {
     scenario_with("Report", async |c| {
-        let (_server, remote) = service(c).await;
+        let (server, remote) = service(c).await;
         let args = json!({"workspace": c.goal().await["workspace"],"item":"T-1"});
         remote.lock().unwrap().offline = true;
         let item = c.ok(GET, &args).await;
+        let requests = server.received_requests().await.unwrap();
+        let team = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/team"))
+            .unwrap();
+        assert!(
+            team.url
+                .query_pairs()
+                .any(|(k, v)| k == "may_start_for" && v == "new"),
+            "{:?}",
+            team.url.query()
+        );
         assert_eq!(item["items"][0]["assigned_to"]["offline"], true);
         assert!(
             item["items"][0]["availability"]

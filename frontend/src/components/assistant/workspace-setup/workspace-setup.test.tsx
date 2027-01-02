@@ -8,6 +8,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { appI18n } from "@/i18n";
+import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
+import { workItem } from "@/schemas/assistant_workspaces";
 import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { useNyxAgentLive, nyxAgentLiveRefresh } from "@/hooks/use-nyxagent-live";
@@ -1229,17 +1231,23 @@ it.each(["save", "retry", "approval"])("restarts with the saved chat edit the ag
   });
 });
 
-it("shows the entire sealed edit before sending only the signed decision", async () => {
+it.each([
+  ["restarted", "The agent started again with the new text."],
+  ["next_start", "The new text was saved."],
+])("shows the sealed edit and its confirmed result %s", async (effect, message) => {
   const proposal = "action-" + id;
+  const workspace = "wsp_00000000000000000000000000";
   const edit = { item: "wrk_00000000000000000000000001", revision: 7, title: "Revised assignment",
     goal: "新".repeat(20000), acceptance_criteria: ["First", "Second"], restart: true };
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     if (init.method === "POST") {
       writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
-      return Response.json({ ok: true, agent: writes.length === 1 ? "not_told" : "told" });
+      return Response.json(writes.length === 1 ? { ok: true, agent: "not_told" } : { ok: true, agent: "told", effect });
     }
+    if (endpoint.includes("view=item")) return Response.json({ id: edit.item, key: "ST-1", title: "Revised assignment",
+      goal: "Revised", status: "failed", holds: [], blocked_by: [], acceptance_criteria: [], revision: 8 });
     if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
-    return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
+    return Response.json({ workspace, name: "Studio", conversation,
       button: true, operation: "edit_work", edit, key: "ST-1", member: "mem_00000000000000000000000000" });
   };
   const actor = mount();
@@ -1258,7 +1266,17 @@ it("shows the entire sealed edit before sending only the signed decision", async
   await waitFor(() => expect(writes).toHaveLength(2));
   expect(writes[1]!.data.key).toEqual(writes[0]!.data.key);
   expect(writes[1]!.data.action).toEqual({ kind: "edit_work", ...edit });
+  expect(await screen.findByText(message)).toBeVisible();
   await waitFor(() => expect(screen.queryByText("Start again with the new text")).toBeNull());
+  if (effect === "next_start") {
+    function RefreshedItem() {
+      const { data } = useWorkspaceRead({ user: owner, revision: getAssistantIdentityRevision(), workspace, view: "item", item: edit.item }, workItem);
+      return <p>{data?.status}</p>;
+    }
+    render(<QueryClientProvider client={client}><RefreshedItem /></QueryClientProvider>);
+    expect(await screen.findByText("failed")).toBeVisible();
+    await waitFor(() => expect(screen.queryByText(message)).toBeNull());
+  }
 });
 
 it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {
@@ -1497,7 +1515,7 @@ it("previews all ten specialists and their exact permissions before any individu
     expect(lead.getByText(text)).toBeVisible();
   }
   const posts = within(rows[2]!);
-  for (const text of ["Publish the announcement", /cannot create work for others/, "People with an agent in the same department",
+  for (const text of ["Publish the announcement", /cannot create work for others/, "The owner, department members and people who own an agent in the same department",
     /Director \(coordinator\).*Editor \(lead\)/, /Permission mode · Auto/, /Who pays · You · Personal credits/, /Model · Mini/,
     "Posts", "launch", "Create post", "create_tweet", "POST /tweets", "No other operations on this connection."]) {
     expect(posts.getByText(text)).toBeVisible();
@@ -1715,7 +1733,7 @@ it("confirms the revised assignment and tools only after a fresh review", async 
   await u.click(click("Refresh review"));
   const create = await screen.findByRole("button", { name: "Create and share" });
   expect(writes[0]?.data.plan).toMatchObject({ agents: [{ access: "department", tools: "read_and_create" }] });
-  expect(screen.getByText("People with an agent in the same department")).toBeVisible();
+  expect(screen.getByText("The owner, department members and people who own an agent in the same department")).toBeVisible();
   expect(screen.getByText("Read and create work")).toBeVisible();
   await u.click(create);
   expect(writes[1]?.data).toMatchObject({ version: 2, digest: "server-2", confirm_team: true, confirm_hire_access: true });
@@ -1740,7 +1758,7 @@ it("offers Only me even when the department choice is unavailable", async () => 
   current = hiring();
   const u = mount();
   await u.click(await screen.findByRole("button", { name: "Edit access" }));
-  expect(screen.queryByRole("option", { name: "People with an agent in the same department" })).toBeNull();
+  expect(screen.queryByRole("option", { name: "The owner, department members and people who own an agent in the same department" })).toBeNull();
   await u.selectOptions(screen.getByRole("combobox", { name: "Who can assign work" }), "owner");
   await u.click(click("Refresh review"));
   expect(await screen.findByText("Only me")).toBeVisible();

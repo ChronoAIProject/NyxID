@@ -1568,9 +1568,45 @@ fn argument_issue(prefix: &str, args: &Value, schema: &Value) -> Option<String> 
     value_issue(&format!("{prefix}{field}"), value, spec)
 }
 
+// Validation already rejected the value. Use only advertised fields and
+// discriminators to decide whether one form can explain the failure.
+fn unique_form<'a>(value: &Value, forms: &'a [Value]) -> Option<&'a Value> {
+    let candidates = forms.iter().filter(|form| match value {
+        Value::Object(fields) => form["properties"]
+            .as_object()
+            .is_some_and(|properties| fields.keys().all(|key| properties.contains_key(key))),
+        Value::String(_) => form["type"] == "string",
+        _ => false,
+    });
+    let mut by_fields = candidates.clone();
+    let first = by_fields.next()?;
+    if by_fields.next().is_none() {
+        return Some(first);
+    }
+    let fields = value.as_object()?;
+    let mut matching = candidates.filter(|form| {
+        fields.iter().all(|(key, input)| {
+            let rule = &form["properties"][key];
+            (rule.get("const").is_none() && rule.get("enum").is_none()) || matches_spec(input, rule)
+        })
+    });
+    let form = matching.next()?;
+    matching.next().is_none().then_some(form)
+}
+
 fn value_issue(field: &str, value: &Value, spec: &Value) -> Option<String> {
-    if spec.get("oneOf").is_some() || spec.get("const").is_some() {
-        return None;
+    if let Some(forms) = spec["oneOf"].as_array() {
+        return unique_form(value, forms)
+            .and_then(|form| value_issue(field, value, form))
+            .or_else(|| Some(format!("{field}: does not match any allowed form")));
+    }
+    if let Some(expected) = spec.get("const") {
+        let requirement = match expected {
+            Value::String(text) => text.clone(),
+            Value::Bool(_) | Value::Number(_) => expected.to_string(),
+            _ => return None,
+        };
+        return Some(format!("{field}: must be {requirement}"));
     }
     let kind = &spec["type"];
     let kind = if let Some(types) = kind.as_array() {
@@ -2412,6 +2448,79 @@ mod tests {
                 format!("Invalid arguments for nyxid__{name}{detail}")
             );
         }
+    }
+
+    #[test]
+    fn native_one_of_items_explain_only_an_unambiguous_form() {
+        for (item, detail) in [
+            (json!({"id":"private"}), ".endpoint_ids: required"),
+            (
+                json!({"id":"private","endpoint_ids":[42]}),
+                ".endpoint_ids[0]: expected string",
+            ),
+            (
+                json!({"private":"private"}),
+                ": does not match any allowed form",
+            ),
+            (json!(false), ": does not match any allowed form"),
+        ] {
+            let args = json!({"subagent":"a","services":[item]});
+            let AppError::ValidationError(message) = validate("grant_subagent", &args).unwrap_err()
+            else {
+                panic!("expected a public validation error")
+            };
+            assert_eq!(
+                message,
+                format!("Invalid arguments for nyxid__grant_subagent: services[0]{detail}")
+            );
+        }
+        for (kind, detail) in [
+            ("org", ".subject_id: required"),
+            ("person", ": does not match any allowed form"),
+        ] {
+            let args = json!({"agent":"private","sharing":{
+                "expected_version":0,"enabled":true,"shared_access":{},
+                "audience":[{"role":"user","subject_kind":kind}]
+            }});
+            let AppError::ValidationError(message) =
+                validate("set_agent_sharing", &args).unwrap_err()
+            else {
+                panic!("expected a public validation error")
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "Invalid arguments for nyxid__set_agent_sharing: sharing.audience[0]{detail}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn native_one_of_email_form_explains_the_required_subject_kind() {
+        let args = json!({"agent":"a","sharing":{
+            "expected_version":0,"enabled":true,"shared_access":{},
+            "audience":[{"role":"user","subject_kind":"org","email":"private@example.test"}]
+        }});
+        let AppError::ValidationError(message) = validate("set_agent_sharing", &args).unwrap_err()
+        else {
+            panic!("expected a public validation error")
+        };
+        assert_eq!(
+            message,
+            "Invalid arguments for nyxid__set_agent_sharing: sharing.audience[0].subject_kind: must be person"
+        );
+    }
+
+    #[test]
+    fn valid_grant_still_accepts_both_service_forms_together() {
+        let args =
+            json!({"subagent":"a","services":["first",{"id":"second","endpoint_ids":["read"]}]});
+        validate("grant_subagent", &args).unwrap();
+        assert_eq!(
+            argument_message("Invalid", &args, &schema("grant_subagent")),
+            None
+        );
     }
 
     #[test]

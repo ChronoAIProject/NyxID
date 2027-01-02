@@ -6,7 +6,7 @@ import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { isWorkspaceReturnTo } from "@/lib/oauth";
 import { formatDateTime } from "@/lib/utils";
-import { isSpecialistRequest, type SetupEntry, type WorkspaceRequest } from "@/schemas/workspace-request";
+import { hasTemplateProblem, isSpecialistRequest, type SetupEntry, type WorkspaceRequest } from "@/schemas/workspace-request";
 import { remainingLabel, URGENT_THRESHOLD_MS } from "./blocks/approval-card";
 import { AssistantButton as Button } from "./ui/button";
 import { ASSISTANT_PAGE_WIDTH } from "./ui/surfaces";
@@ -22,7 +22,14 @@ export default function WorkspaceRequestPage() {
 function reviewWarning(entry: SetupEntry, number: number) {
   const { unreadable, runtime_id } = entry;
   const computer = typeof runtime_id === "object" ? runtime_id.external_id : runtime_id;
-  const messages = [];
+  const messages = (entry.inactive ?? []).map(({ name, reason }) => {
+    if (reason === "workspace_archived") return t("This workspace is archived. No changes are possible.");
+    if (reason === "will_archive") return t("This list archives {{name}}, so it can’t receive scheduled work.", { name });
+    if (reason === "left") return t("{{name}} left the workspace.", { name });
+    if (reason === "paused") return t("{{name}} is paused.", { name });
+    if (reason === "takes_no_work") return t("{{name}} doesn’t accept work.", { name });
+    return t("{{name}} is archived.", { name });
+  });
   if (unreadable?.includes("workspace")) {
     messages.push(t("Could not read workspace {{id}} for request {{number}}.", { id: entry.workspace_id, number }));
   }
@@ -31,7 +38,13 @@ function reviewWarning(entry: SetupEntry, number: number) {
   } else if (unreadable?.includes("runtime")) {
     messages.push(t("Could not read computer {{id}} for request {{number}}.", { id: computer, number }));
   }
-  if (unreadable?.includes("department")) {
+  if (unreadable?.includes("agent")) messages.push(t("Could not read an agent for request {{number}}.", { number }));
+  if (unreadable?.includes("member")) messages.push(t("Could not read a member for request {{number}}.", { number }));
+  if (unreadable?.includes("trigger")) messages.push(t("Could not review schedule {{id}}.", { id: entry.trigger_id }));
+  if (unreadable?.includes("key")) messages.push(t("Could not verify your agent key for request {{number}}.", { number }));
+  if (unreadable?.includes("department") && !entry.department_id) {
+    messages.push(t("Could not read a department for request {{number}}.", { number }));
+  } else if (unreadable?.includes("department")) {
     messages.push(t("Could not read department {{id}} for request {{number}}.", { id: entry.department_id, number }));
   }
   return messages.join("\n");
@@ -45,8 +58,24 @@ function failure({ reason_code, requests }: WorkspaceRequest) {
     case "superseded": return t("A later change replaced this request.");
     case "selection_unavailable": return t("This specialist or workspace is no longer available for sharing.");
     case "registration_refused": return t("The workspace did not accept this change.");
-    case "request_refused": return t("The workspace refused a request.");
-    case "revision_changed": return t("The department has changed since the request was made.");
+    case "request_refused": {
+      const refused = requests.find(e => !isSpecialistRequest(e) && e.status === "refused");
+      const limit = refused?.operation === "updateWorkspace" && refused.limit_refused;
+      const schedule = (refused?.operation === "createTrigger" || refused?.operation === "updateTrigger") && refused.schedule_refused;
+      const completed = requests.some(e => !isSpecialistRequest(e) && e.status === "sent");
+      return [
+        limit ? t("This page can’t raise or remove a limit. Use workspace settings to change it.")
+          : schedule ? t("This page can’t approve that change, but you can edit the schedule on the workspace page.")
+          : t("The workspace refused a request."),
+        completed ? t("Earlier requests took effect. The refused request made no changes.")
+          : t("No changes took effect."),
+        requests.some(e => !isSpecialistRequest(e) && e.status === "not_sent") && t("Later requests were not sent."),
+        t("The app can send a new list."),
+      ].filter(Boolean).join(" ");
+    }
+    case "revision_changed": return requests.some(e => e.operation === "updateWorkspace" || e.operation === "updateTrigger")
+      ? t("A workspace, department or schedule has changed since the request was made.")
+      : t("The department has changed since the request was made.");
     case "outcome_unknown": return t("NyxID could not confirm the outcome. Check the workspace before trying again.");
   }
 }
@@ -103,7 +132,8 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const waiting = status === "waiting";
   const pending = decision.isPending || review.isFetching;
   const warnings = waiting ? requests.map((entry, i) => isSpecialistRequest(entry) ? "" : reviewWarning(entry, i + 1)) : [];
-  const blocked = warnings.some(Boolean);
+  const templateProblem = requests.some(entry => !isSpecialistRequest(entry) && hasTemplateProblem(entry));
+  const blocked = templateProblem || warnings.some(Boolean);
   const changed = data.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
     || (decision.error && decision.variables?.decision === "approve"
     && decision.variables.digest !== digest && (!sharing || !!digest));
@@ -127,8 +157,10 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
             : t("A connected app is asking for these changes.")
           : t("The agent key {{name}} is asking for these changes.", { name: requester.name })}
       </p>
-      {compact && waiting && !sharing && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
-        <p>{t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
+      {waiting && !sharing && <div className="mt-2 space-y-1 type-secondary text-muted-foreground">
+        <p>{requests.some(e => e.operation === "createTrigger" || e.operation === "updateTrigger")
+          ? t("Schedules can start work automatically. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")
+          : t("Setup starts no work. Personal agents use their owner’s credits. The workspace owner pays for workspace agents.")}</p>
         <p>{t("The requester can read the outcome and each response, including any new signing secret.")}</p>
       </div>}
       <div role="status" className={`${compact ? "mt-3" : "mt-4"} flex flex-wrap items-center gap-x-4 gap-y-1 type-body`}>
@@ -148,7 +180,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       refused={data.reason_code === "registration_refused"}
       pick={agent_id => decide({ decision: "preview", agent_id })} /> : <ol className="space-y-3">
       {requests.map((entry, i) => !isSpecialistRequest(entry) && <li key={i}>
-        <RequestEntry compact={compact} number={i + 1} entry={entry} warning={warnings[i]} />
+        <RequestEntry compact={compact} preview={waiting || status === "sending"} number={i + 1} entry={entry} warning={warnings[i]} />
       </li>)}
     </ol>}
     {waiting ? <div key={digest} data-review-actions className={compact ? "mt-4 space-y-3" : "mt-5 space-y-3"}>
@@ -158,6 +190,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       </p>}
       <p className="type-body text-muted-foreground">
         {sharing ? t("The app can see the result. Your choice of specialist stays private.")
+          : templateProblem ? t("The app needs to send a new list with the required settings.")
           : blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
           : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
       </p>

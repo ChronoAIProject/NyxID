@@ -90,13 +90,14 @@ async fn a_goal_is_marked_while_its_hosted_agent_only_waits_for_the_parts() {
                 for (surface, mut page) in [
                     (Surface::Item, row.clone()),
                     (Surface::Items, json!({"items":[row]})),
+                    (Surface::Facts, json!({"items":[row]})),
                 ] {
                     annotate(&state, workspace, viewer, surface, &mut page)
                         .await
                         .unwrap();
                     results.push(surface.rows(&mut page)[0]["waits_for_parts"] == true);
                 }
-                assert_eq!(results[0], results[1]);
+                assert!(results.iter().all(|marked| *marked == results[0]));
                 results[0]
             };
             let agent = json!({"type":"agent","id":id("agt")});

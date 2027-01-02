@@ -1048,3 +1048,24 @@ async fn workspace_interrupted_turn_retries_only_with_a_clean_ledger() {
         )
         .await
 }
+
+#[tokio::test]
+async fn wake_with_edited_goal_and_pending_message_starts_a_fresh_turn() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let driver = Driver::default();
+                offer(&state).await;
+                complete_offer(&state, &driver, false).await;
+                stub.wake_with_edit();
+                reoffer(&state, &stub, 2, 2).await;
+                complete_offer(&state, &driver, false).await;
+                driver.assert_edited_turn();
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}

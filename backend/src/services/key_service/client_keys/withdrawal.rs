@@ -278,3 +278,24 @@ pub(crate) async fn clean_withdrawn(db: &Database, after: &mut String) -> AppRes
     }
     Ok(())
 }
+
+pub(crate) async fn active_count(
+    db: &Database,
+    tx: &mut ClientSession,
+    client: &str,
+) -> AppResult<u64> {
+    let pending = issuance::count(db, tx, client).await?;
+    let renewal_floor = bson::DateTime::from_chrono(now() - WINDOW);
+    let mut stages = status(vec![
+        doc! {"$match":{"is_active":true,"client_ownership.client_id":{"$eq":client,"$type":"string"},
+        "$or":[{"expires_at":null},{"expires_at":{"$gte":renewal_floor}}]}},
+    ]);
+    stages.extend([doc! {"$match":{"allowed":true}}, doc! {"$count":"count"}]);
+    let mut cursor = db
+        .collection::<Document>(API_KEYS)
+        .aggregate(stages)
+        .session(&mut *tx)
+        .await?;
+    Ok(pending
+        + crate::services::oauth_broker_service::caller::count(cursor.next(tx).await.transpose()?)?)
+}

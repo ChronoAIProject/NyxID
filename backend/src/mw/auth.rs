@@ -774,6 +774,7 @@ fn delegated_read_denied_path(path: &str) -> bool {
             | ["nyxbot", "responses", _]
             | ["nyxbot", "responses", _, "events"]
             | ["users", "me", "oauth-consent-requests", _]
+            | ["users", "me", "app-consent", "prepare" | "allow"]
             | ["keys", _, "monitoring"]
             | ["api-keys", _, "machine-grant"]
             | ["users", "me", "consents", _, "machine-grant"]
@@ -1443,6 +1444,33 @@ pub(crate) fn is_assistant_conversation_key_candidate(
 #[derive(Clone, Copy)]
 pub(crate) struct AccountManagementRoute;
 
+// The client resolves connections and verifies key metadata before and
+// after issuing a key. The handlers enforce ownership for personal keys.
+fn caller_management_allowed(parts: &Parts) -> bool {
+    let path = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or_else(|| parts.uri.path(), |uri| uri.path());
+    let key_detail = path
+        .strip_prefix("/api/v1/api-keys/")
+        .is_some_and(|id| Uuid::parse_str(id).is_ok());
+    match parts.method {
+        Method::GET => {
+            key_detail
+                || matches!(
+                    path,
+                    "/api/v1/services"
+                        | "/api/v1/user-services"
+                        | "/api/v1/api-keys"
+                        | "/api/v1/catalog"
+                )
+        }
+        Method::POST => matches!(path, "/api/v1/api-keys" | "/api/v1/api-keys/scope-plan"),
+        Method::DELETE => key_detail,
+        _ => false,
+    }
+}
+
 async fn check_app_management(state: &AppState, parts: &Parts, client_id: &str) -> AppResult<()> {
     if parts.extensions.get::<AccountManagementRoute>().is_none() {
         return Ok(());
@@ -1459,9 +1487,18 @@ async fn check_app_management(state: &AppState, parts: &Parts, client_id: &str) 
     {
         return Ok(());
     }
+    enforce_app_management(state, client_id, &parts.method, route).await
+}
+
+pub(crate) async fn enforce_app_management(
+    state: &AppState,
+    client_id: &str,
+    method: &Method,
+    route: &str,
+) -> AppResult<()> {
     state
         .app_management_observations
-        .record(&state.shutdown, client_id, &parts.method, route);
+        .record(&state.shutdown, client_id, method, route);
     if crate::services::feature_flag_service::app_token_management_enforced(&state.db).await? {
         return Err(AppError::unsupported_credential(
             "A first-party human account session is required",
@@ -1747,7 +1784,12 @@ impl AuthUser {
 
                     let user_id_str = user_id.to_string();
                     let access = crate::services::oauth_token_authority_service::validate_access(&state.db, &claims).await?;
-                    if let Some(client_id) = access.unflagged_client_id.as_deref() {
+                    if crate::services::oauth_broker_service::caller::binding_hash(&claims.jti).is_some()
+                        && parts.extensions.get::<AccountManagementRoute>().is_some() {
+                        if !caller_management_allowed(parts) {
+                            return Err(AppError::Forbidden("Caller access cannot manage the account".into()))
+                        }
+                    } else if let Some(client_id) = access.unflagged_client_id.as_deref() {
                         check_app_management(state, parts, client_id).await?;
                     }
 
@@ -4210,6 +4252,8 @@ mod tests {
                 first_party_management: false,
                 organization_directory_enabled: false,
                 client_key_renewal_enabled: false,
+                caller_service_id: None,
+                binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,

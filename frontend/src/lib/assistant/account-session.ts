@@ -12,6 +12,32 @@ export function announceAssistantAccount(userId: string | null) {
   } catch { /* The Assistant also checks the session when the tab becomes visible. */ }
 }
 
+function watchAccountHint(receive: (owner: string | null) => void, unavailable?: () => void) {
+  function onStorage(event: StorageEvent) {
+    if (event.key === ACCOUNT_KEY) receive(event.newValue);
+  }
+  window.addEventListener("storage", onStorage);
+  // Catch a switch that happened on another tab before this view mounted.
+  try {
+    const owner = localStorage.getItem(ACCOUNT_KEY);
+    if (owner !== null) receive(owner);
+  } catch { unavailable?.(); }
+  return () => window.removeEventListener("storage", onStorage);
+}
+
+// A different account hint can stop work immediately. Only the verified
+// profile in watchAssistantSession can establish the new identity.
+export function watchAssistantOwner(owner: string | undefined, stop: () => void) {
+  const unsubscribe = useAuthStore.subscribe(state => {
+    if (state.user?.id !== owner) stop();
+  });
+  const unwatch = watchAccountHint(hint => {
+    if (hint !== owner) stop();
+  });
+  if (useAuthStore.getState().user?.id !== owner) stop();
+  return () => { unsubscribe(); unwatch(); };
+}
+
 /** An account hint prompts a cookie-authenticated profile read. */
 export function watchAssistantSession() {
   let pending: AbortController | undefined;
@@ -56,11 +82,6 @@ export function watchAssistantSession() {
     }
   }
 
-  function onStorage(event: StorageEvent) {
-    if (event.key === ACCOUNT_KEY && (pending || event.newValue !== (useAuthStore.getState().user?.id ?? ""))) {
-      void verify(true);
-    }
-  }
   function onVisible() {
     if (document.visibilityState === "visible" && !pending) void verify(false);
   }
@@ -75,20 +96,17 @@ export function watchAssistantSession() {
     if (event.persisted) void verify(true);
   }
 
-  window.addEventListener("storage", onStorage);
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("pageshow", onPageShow);
   document.addEventListener("visibilitychange", onVisible);
-  // Catch a switch that happened on another tab before this route mounted.
-  try {
-    const owner = localStorage.getItem(ACCOUNT_KEY);
-    if (owner !== null && owner !== (useAuthStore.getState().user?.id ?? "")) void verify(true);
-  } catch { void verify(false); }
+  const unwatch = watchAccountHint(hint => {
+    if (pending || hint !== (useAuthStore.getState().user?.id ?? "")) void verify(true);
+  }, () => void verify(false));
   return () => {
     pending?.abort();
     pending = undefined;
     reveal();
-    window.removeEventListener("storage", onStorage);
+    unwatch();
     window.removeEventListener("pagehide", onPageHide);
     window.removeEventListener("pageshow", onPageShow);
     document.removeEventListener("visibilitychange", onVisible);

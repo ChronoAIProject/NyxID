@@ -39,7 +39,7 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
   const error = list.error ?? inside.error;
   const busy = useRetryAfter(error) || list.isFetching || inside.isFetching;
   const choice = !error && !busy && picked && !picked.blocked_by.length && picked.review
-    ? { parent: picked.parent, review: picked.review } : undefined;
+    ? { parent: picked.parent, review: picked.review, consent_review: picked.consent?.review } : undefined;
   const problem = (code?: string) => reason(code ?? "cma_parent_unavailable") ?? t("This place is unavailable. Choose another place.");
   const fields = <fieldset className="min-w-0 space-y-2">
     <Label asChild><legend>{t("Where should it work?")}</legend></Label>
@@ -97,5 +97,5 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
       <Button type="button" disabled={busy} onClick={() => void (list.error ? list : inside).refetch()}>{t("Refresh")}</Button>
     </div>}
   </fieldset>;
-  return { fields, choice, source };
+  return { fields, choice, source, consent: picked ? picked.consent : undefined };
 }

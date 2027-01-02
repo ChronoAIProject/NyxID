@@ -227,7 +227,7 @@ impl<'a> Links<'a> {
     pub async fn open(state: &'a AppState, auth: &AuthUser) -> Result<Self> {
         let person = Person::authenticated(auth)?;
         let caller = PrincipalClaims::from_auth(auth);
-        if !matches!(caller, PrincipalClaims::Person) {
+        if !matches!(caller, PrincipalClaims::Person { .. }) {
             return Err(Error::Refused);
         }
         let gateway = CatalogCmaGateway::new(state);
@@ -253,7 +253,7 @@ impl<'a> Links<'a> {
             person,
             gateway,
             owner,
-            caller: PrincipalClaims::Person,
+            caller: PrincipalClaims::person(),
             deployment,
         })
     }
@@ -279,8 +279,7 @@ impl<'a> Links<'a> {
                 None,
             )
             .await?
-            .1["sandboxes"]
-            .take())
+            .1)
     }
 
     pub(crate) async fn sandboxes(&self, cursor: Option<&str>) -> Result<Value> {

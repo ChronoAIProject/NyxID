@@ -19,7 +19,8 @@ pub(crate) const WINDOW: Duration = Duration::days(90);
 pub(super) const LIFETIME: Duration = Duration::days(30);
 
 mod create;
-pub(crate) use create::{Creation, Selection};
+mod issuance;
+pub(crate) use create::{Creation, Selection, issue_caller_key};
 
 pub(crate) enum Operation {
     Create(Box<Creation>),
@@ -147,10 +148,12 @@ pub(crate) async fn execute(
     client: &OauthClient,
     op: Operation,
 ) -> AppResult<Reply> {
-    transaction_service::run_db_only(db, &Request { db, client, op }, |tx, req| {
-        Box::pin(req.apply(tx))
-    })
-    .await
+    let request = Request { db, client, op };
+    if matches!(request.op, Operation::Create(_) | Operation::Renew { .. }) {
+        issuance::run(db, &client.id, &request, |tx, req| Box::pin(req.apply(tx))).await
+    } else {
+        transaction_service::run_db_only(db, &request, |tx, req| Box::pin(req.apply(tx))).await
+    }
 }
 
 impl Request<'_> {
@@ -659,7 +662,7 @@ pub(crate) use lifecycle::expire_overlaps;
 pub(super) use lifecycle::first_use;
 mod withdrawal;
 pub(crate) use withdrawal::{
-    allowed, clean_withdrawn, cutoff, fence_current, require_current, retain_current,
+    active_count, allowed, clean_withdrawn, cutoff, fence_current, require_current, retain_current,
 };
 pub(super) use withdrawal::{creation_time, fence_use};
 

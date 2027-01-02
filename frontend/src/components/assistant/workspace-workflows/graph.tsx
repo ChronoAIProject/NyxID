@@ -5,12 +5,13 @@ import { CheckCircle2, Circle, CircleAlert, Clock3, FileCheck2, List, Network, R
 import { Link } from "@tanstack/react-router";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { knownNode, knownStep, releaseFor, type Candidate, type Graph, type Step, type Version } from "@/schemas/workspace-contracts";
+import { knownNode, knownStep, releaseFor, safeWorkflowUrl, type Candidate, type Graph, type Step, type Version } from "@/schemas/workspace-contracts";
+import { Commit } from "./stopped";
 import { AssistantButton as Button } from "../ui/button";
 import { MapViewport, card, focus } from "../workspace-map/canvas";
 import { choiceLabel, isolate, other, nameOf, status, waiting, words } from "./words";
 
-type Props = { graph: Graph; template?: boolean; version?: Version; people: Candidate[]; workspace?: string;
+type Props = { graph: Graph; template?: boolean; version?: Version; templateNumber?: number; people: Candidate[]; workspace?: string;
   questions?: ReadonlyMap<string, ReactNode>;
   step?: string; onStep?: (step?: string) => void };
 
@@ -70,18 +71,30 @@ function replacement(g: Graph, s: Step, template?: boolean) {
   return t("Replaced by {{step}}", { step: isolate(row ? stepName(g, row, template) : s.replaced_by!) });
 }
 
-function Commit({ value }: { value: string }) {
-  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
-  return <span className="inline-flex flex-wrap items-center gap-1">
-    <code title={value}>{state === "failed" ? value : value.slice(0, 10)}</code>
-    <Button variant="quiet" size="sm" onClick={async () => {
-      try { await navigator.clipboard.writeText(value); setState("copied"); }
-      catch { setState("failed"); }
-    }}>{state === "copied" ? t("Copied") : t("Copy full commit ID")}</Button>
-  </span>;
+function WorkValues({ values, step, version, template }: {
+  values: Record<string, unknown>; step: Step; version?: Version; template?: boolean;
+}) {
+  const steps = version && (step.version ?? version.number) === version.number
+    ? version.outline.steps.filter(s => s.kind === "work" && (step.step == null ? step.name === s.name : s.number === step.step))
+    : [];
+  const outputs = steps.length === 1 ? steps[0]?.gives : undefined;
+  return <dl className="space-y-2">{Object.entries(values).map(([key, value]) => {
+    const field = outputs?.find(g => g.name === key);
+    const name = field?.description || key;
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    return <div key={key}>
+      <dt className="type-body-strong"><bdi>{template ? words(name) : name}</bdi></dt>
+      <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]" dir="auto">
+        {field?.type === "url" && safeWorkflowUrl(text)
+          ? <a href={text} className="type-action-link text-violet-deep" target="_blank" rel="noreferrer">{text}</a>
+          : text.length > 500 || text.split("\n").length > 8
+            ? <details><summary className="cursor-pointer">{t("Show full text")}</summary>{text}</details> : text}
+      </dd>
+    </div>;
+  })}</dl>;
 }
 
-function Evidence({ step, people, dialog, template }: { step: Step; template?: boolean; people: Candidate[]; dialog?: boolean }) {
+function Evidence({ step, people, dialog, template, version }: { version?: Version; step: Step; template?: boolean; people: Candidate[]; dialog?: boolean }) {
   const Heading = dialog ? "h3" : "h5";
   const e = step.evidence;
   const result = outcome(step);
@@ -90,10 +103,7 @@ function Evidence({ step, people, dialog, template }: { step: Step; template?: b
     <Heading className="flex items-center gap-2 type-body-strong"><FileCheck2 className="size-4" />{t("Step evidence")}</Heading>
     {e.kind === "unknown" && <p>{other(e.name)}</p>}
     {"by" in e && e.by && <p><bdi>{nameOf(people, e.by)}</bdi></p>}
-    {e.kind === "work" && <dl>{Object.entries(e.values).map(([key, value]) => <div key={key}>
-      <dt className="type-secondary text-faint">{key}</dt>
-      <dd className="whitespace-pre-wrap">{typeof value === "string" ? value : JSON.stringify(value)}</dd>
-    </div>)}</dl>}
+    {e.kind === "work" && <WorkValues step={step} version={version} template={template} values={e.values} />}
     {e.kind === "review" && <>
       {(result === "failed" || result === "approved" || result === "changes") && <p>{status(result)}</p>}
       <p className="whitespace-pre-wrap">{e.findings}</p>
@@ -101,13 +111,15 @@ function Evidence({ step, people, dialog, template }: { step: Step; template?: b
     </>}
     {e.kind === "check" && <>
       <p><code>{e.command}</code>{(result === "failed" || result === "passed") && <> · {resultLabel(step, result)}</>}</p>
+      {e.report?.trim() ? <p dir="auto" className="whitespace-pre-wrap">{e.report}</p>
+        : e.reason && <p>{t("This check gave no report.")}</p>}
       <p>{t("Exit code {{code}} · {{ms}} ms", { code: e.exit_code, ms: e.duration_ms })}</p>
       {e.commit && <p>{t("Commit")} <Commit key={e.commit} value={e.commit} /></p>}
       {e.argv_sha256 && <p>{t("Command and arguments hash")} <code>{e.argv_sha256}</code></p>}
       {e.output_bytes != null && <p>{t("Raw output · {{size}} bytes", { size: e.output_bytes })}</p>}
       <p>{t("Raw output hash")} <code>{e.output_sha256}</code></p>
     </>}
-    {e.kind === "decide" && <p><bdi>{template ? words(e.choice) : e.choice}</bdi> · {workspaceDate(e.at)}</p>}
+    {e.kind === "decide" && <p>{t("Decided: {{choice}}", { choice: choiceLabel(e.choice, template) })} · {workspaceDate(e.at)}</p>}
     {"run_id" in e && e.run_id && <p className="type-secondary text-faint">{e.run_id}</p>}
   </section>;
 }
@@ -121,10 +133,11 @@ function repeatOf(graph: Graph, step: Step) {
       n.name === step.name && n.kind === step.kind && n.role === step.role));
 }
 
-function Details({ step, graph, version, people, workspace, questions, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+function Details({ step, graph, version, templateNumber, people, workspace, questions, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
   const template = currentTemplate(graph, step, library);
+  const number = templateNumber ?? step.version ?? graph.contract.version;
   const result = outcome(step);
-  const release = releaseFor(graph, step, version);
+  const release = !graph.run && releaseFor(graph, step, version);
   const ref = (id: string) => {
     const row = graph.nodes.find(n => n.id === id);
     return row ? isolate(stepName(graph, row, library)) : t("Details unavailable");
@@ -135,8 +148,8 @@ function Details({ step, graph, version, people, workspace, questions, dialog, t
   const next = graph.edges.filter(e => e.from === step.id).map(e => ref(e.to));
   return <div className="space-y-2 type-body [overflow-wrap:anywhere]">
     <p className="flex items-center gap-2">{mark(step)}{resultLabel(step, step.state)}{result && result !== step.state && <> · {resultLabel(step, result)}</>}</p>
-    {step.step != null ? <p>{t("Outline step {{step}} · Version {{version}}", { step: step.step, version: step.version ?? graph.contract.version })}</p>
-      : step.version != null && <p>{t("Version {{number}}", { number: step.version })}</p>}
+    {step.step != null ? <p>{t("Outline step {{step}} · Version {{version}}", { step: step.step, version: number })}</p>
+      : step.version != null && <p>{t("Version {{number}}", { number })}</p>}
     {step.kind === "check" && <p>{t("Automated check")}</p>}
     {step.role && <p><bdi>{template ? words(step.role) : step.role}</bdi></p>}
     {!!parallel.length && <p>{t("In parallel with {{steps}}", { steps: parallel.map(s => ref(s.id)).join(", ") })}</p>}
@@ -158,7 +171,8 @@ function Details({ step, graph, version, people, workspace, questions, dialog, t
       {step.subject.commit && (step.evidence?.kind !== "check" || step.subject.commit !== step.evidence.commit) &&
         <Commit key={step.subject.commit} value={step.subject.commit} />}
       {step.subject.digest && <code className="block">{step.subject.digest}</code>}</p>}
-    {graph.run && <Evidence template={template} dialog={dialog} step={step} people={people} />}
+    {graph.run && <Evidence version={version?.number === (step.version ?? graph.contract.version) && version?.hash === graph.contract.hash ? version : undefined}
+      template={template} dialog={dialog} step={step} people={people} />}
     {workspace && knownNode(step) && step.work_item_id && <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
       search={{ workspace, item: step.work_item_id, ask: questions?.has(step.id) ? undefined : step.ask_id }}>{step.key || t("Open work")}</Link>}
   </div>;
@@ -218,7 +232,7 @@ function Waves({ graph, version, rows, columns, select, people, template, questi
         const jumps = outgoing.length > 6 ? outgoing : outgoing.filter(e => waves.get(e.to) !== i + 1);
         const targets = jumps.flatMap(e => graph.nodes.find(n => n.id === e.to)?.number ?? []);
         const repeat = repeatOf(graph, step);
-        const release = releaseFor(graph, step, version);
+        const release = !graph.run && releaseFor(graph, step, version);
         const note = targets.length > 6 ? t("To step {{number}} and {{more}} more", { number: targets.slice(0, 6).join(", "), more: targets.length - 6 }) :
           targets.length ? t("To step {{number}}", { number: targets.join(", ") }) : null;
         const question = questions?.get(step.id);
@@ -232,6 +246,9 @@ function Waves({ graph, version, rows, columns, select, people, template, questi
             {step.replaced_by && <span className="max-w-full type-secondary text-muted-foreground">{replacement(graph, step, template)}</span>}
             {step.who && <bdi className="max-w-full type-secondary text-muted-foreground">{nameOf(people, step.who)}</bdi>}
             {row.length > columns && <span className="type-secondary text-muted-foreground">{t("Parallel steps · {{numbers}}", { numbers: row.map(n => n.number).join(", ") })}</span>}
+            {graph.run && step.evidence?.kind === "decide" && <span className="max-w-full type-secondary text-violet-deep">
+              {t("Decided: {{choice}}", { choice: choiceLabel(step.evidence.choice, local) })}
+            </span>}
             {release && <span className="max-w-full type-secondary text-violet-deep">{t("Continues with {{choice}}", { choice: choiceLabel(release, local) })}</span>}
             {repeat && <span className="type-secondary text-violet-deep"><RotateCcw className="mr-1 inline size-3" />{t("Repeat of step {{number}}", { number: repeat.number })}</span>}
             {note && <span className="max-w-full type-secondary text-violet-deep">{note}</span>}

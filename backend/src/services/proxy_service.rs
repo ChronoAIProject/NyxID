@@ -4047,11 +4047,13 @@ async fn finish_resolution(
     }).await?;
     // Use the already resolved catalog snapshot. A private endpoint override
     // may keep its own audience, but cannot opt itself into caller identifiers.
+    let recipient = catalog
+        .as_ref()
+        .filter(|service| same_header_destination(&service.base_url, &resolution.target.base_url));
     resolution.target.service.identity_include_principal =
-        catalog.as_ref().is_some_and(|service| {
-            service.identity_include_principal
-                && same_header_destination(&service.base_url, &resolution.target.base_url)
-        });
+        recipient.is_some_and(|service| service.identity_include_principal);
+    resolution.target.service.identity_include_client =
+        recipient.is_some_and(|service| service.identity_include_client);
     super::credential_verification::require_resolution(&resolution)?;
     if !resolve_header_values {
         return Ok(resolution);
@@ -4793,6 +4795,7 @@ fn build_minimal_downstream_service(
         identity_include_email: user_service.identity_include_email,
         identity_include_name: user_service.identity_include_name,
         identity_include_principal: false,
+        identity_include_client: false,
         identity_jwt_audience: user_service.identity_jwt_audience.clone(),
         identity_token_issuer: None,
         forward_access_token: user_service.forward_access_token,
@@ -4880,7 +4883,14 @@ async fn resolve_gateway_url_override(
         .await?;
 
     match user_token.and_then(|t| t.gateway_url) {
-        Some(url) if !url.is_empty() => Ok(Some(url)),
+        Some(url) if !url.is_empty() => {
+            // A personal gateway is not the destination the administrator chose.
+            if !same_header_destination(&service.base_url, &url) {
+                service.identity_include_principal = false;
+                service.identity_include_client = false;
+            }
+            Ok(Some(url))
+        }
         _ => Err(AppError::BadRequest(format!(
             "Connect your {} instance first (provide your gateway URL in Providers)",
             provider.name
@@ -5955,6 +5965,53 @@ mod tests {
     use tokio::{net::TcpListener, sync::mpsc};
 
     #[tokio::test]
+    async fn caller_identifiers_stay_with_the_catalog_destination() {
+        let db = connect_test_database("gateway_caller_identity")
+            .await
+            .unwrap();
+        let (owner, now) = (uuid::Uuid::new_v4().to_string(), bson::DateTime::now());
+        db.collection::<bson::Document>(PROVIDER_CONFIGS)
+            .insert_one(doc! {
+                "_id": "gateway", "slug": "gateway", "name": "Gateway", "provider_type": "api_key",
+                "is_active": true, "requires_gateway_url": true,
+                "created_by": &owner, "created_at": now, "updated_at": now,
+            })
+            .await
+            .unwrap();
+        let mut catalog = dummy_service();
+        catalog.provider_config_id = Some("gateway".into());
+        catalog.base_url = "https://service.example.com".into();
+        catalog.identity_include_principal = true;
+        catalog.identity_include_client = true;
+        for (gateway, same) in [
+            ("https://service.example.com/", true),
+            ("https://personal.example.net", false),
+        ] {
+            let tokens = db.collection::<bson::Document>(USER_PROVIDER_TOKENS);
+            tokens
+                .replace_one(
+                    doc! {"_id": "token"},
+                    doc! {
+                        "_id": "token", "user_id": &owner, "provider_config_id": "gateway",
+                        "token_type": "api_key", "status": "active", "gateway_url": gateway,
+                        "created_at": now, "updated_at": now,
+                    },
+                )
+                .upsert(true)
+                .await
+                .unwrap();
+            let mut service = catalog.clone();
+            let url = resolve_gateway_url_override(&db, &owner, &mut service)
+                .await
+                .unwrap();
+            assert_eq!(url.as_deref(), Some(gateway));
+            assert_eq!(service.identity_include_principal, same, "{gateway}");
+            assert_eq!(service.identity_include_client, same, "{gateway}");
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn foreign_explicit_selector_cannot_reveal_slug_or_catalog_mismatch() {
         let db =
             crate::test_utils::connect_transaction_test_database("selector_foreign_diagnostic")
@@ -6533,6 +6590,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -8759,6 +8818,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_include_principal: false,
+                identity_include_client: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -10540,6 +10600,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_include_principal: false,
+                identity_include_client: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -11020,6 +11081,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_include_principal: false,
+                identity_include_client: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -11277,6 +11339,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_include_principal: false,
+                identity_include_client: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -11544,6 +11607,7 @@ mod tests {
             identity_include_email: false,
             identity_include_name: false,
             identity_include_principal: false,
+            identity_include_client: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,

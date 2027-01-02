@@ -157,6 +157,46 @@ pub async fn label(
     audit(&state, &owner, &id, "rename");
     Ok(Json(row))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Consent {
+    generation: i64,
+    review: Option<String>,
+}
+
+pub(crate) async fn consent(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Consent>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    use crate::services::{audit_service::AuditActor, oauth_app_consent::cma};
+    use axum::response::IntoResponse;
+    let browser = super::oauth_app_consent::browser(&state, &auth, &headers)?;
+    owner(&state, &auth).await?;
+    let waiting = cma::Waiting::load(&state, browser, &id, input.generation).await?;
+    if let Some(proof) = input.review {
+        let press = waiting
+            .allow(&state, browser, &proof, &AuditActor::from_auth_user(&auth))
+            .await?;
+        Ok(super::oauth_app_consent::finish(
+            &state,
+            &auth,
+            press,
+            StatusCode::NO_CONTENT.into_response(),
+        )
+        .await)
+    } else {
+        let review = waiting.review(&state, browser).await?;
+        Ok((
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(review),
+        )
+            .into_response())
+    }
+}
+
 pub async fn commands(
     State(state): State<AppState>,
     auth: AuthUser,

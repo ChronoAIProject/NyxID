@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { HostedConnectContext } from "@/lib/assistant/hosted-connect-link";
 import { TextBlock } from "./text-block";
 
 describe("TextBlock", () => {
@@ -35,6 +36,54 @@ describe("TextBlock", () => {
     expect(screen.getByText("Scoped").tagName).toBe("STRONG");
     expect(screen.getByText("brokered").tagName).toBe("EM");
     expect(screen.getByText("charges:read").tagName).toBe("CODE");
+  });
+
+  it("renders a whole NyxID page in inline code as the usual chat link", () => {
+    const page = `${window.location.origin}/channel-bots`;
+    const setup = "/channel-bots/connect/demo?label=Helper&extra=ignored";
+    render(<TextBlock text={`打开 \`${page}\` 或 \`${setup}\``} />);
+    const link = screen.getByRole("link", { name: page });
+    expect(link).toHaveAttribute("href", page);
+    expect(link).not.toHaveAttribute("target");
+    expect(screen.getByRole("link", { name: setup })).toHaveAttribute(
+      "href", `${window.location.origin}/channel-bots/connect/demo?label=Helper`,
+    );
+  });
+
+  it("uses the hosted action for inline connect URLs until reply buttons arrive", () => {
+    const path = "/connect/nyx_clk_example";
+    const reply = <TextBlock text={`\`${path}\``} />;
+    const { rerender, container } = render(reply);
+    expect(screen.getByRole("link", { name: "Connect service" })).toHaveAttribute(
+      "href", window.location.origin + path,
+    );
+    rerender(<HostedConnectContext value>{reply}</HostedConnectContext>);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(container).not.toHaveTextContent(path);
+  });
+
+  it("keeps other code literal and respects existing link labels", () => {
+    const page = `${window.location.origin}/channel-bots`;
+    const snippets = [
+      "https://example.com/channel-bots",
+      `${window.location.origin}/api/v1/webhooks/example`,
+      `${page}#section`,
+      `open ${page}`,
+      `${page}/connect/demo?label=Helper more text`,
+      "channel-bots",
+    ];
+    const text = [
+      snippets.map((value) => `\`${value}\``).join(" "),
+      `[\`${page}\`](https://example.com/help)`,
+      `[\`${page}\`][help]\n\n[help]: https://example.com/help`,
+      `\`\`\`\n${page}\n\`\`\``,
+      `\`\`\`text\n${page}\n\`\`\``,
+    ].join("\n\n");
+    const { container } = render(<TextBlock text={text} />);
+    expect([...container.querySelectorAll("code")].map((el) => el.textContent?.trim()))
+      .toEqual([...snippets, page, page, page, page]);
+    expect([...container.querySelectorAll("a")].map((el) => el.href))
+      .toEqual(["https://example.com/help", "https://example.com/help"]);
   });
 
   it("keeps raw HTML inert and never renders remote images", () => {

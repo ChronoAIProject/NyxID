@@ -2678,7 +2678,7 @@ async fn program_catches_missing_legacy_and_oversized_answers_after_one_send() {
         let len = if legacy {
             20_000
         } else {
-            nyxid_programs::limits::ANSWER + 1
+            nyxid_programs::limits::DEFAULT.answer + 1
         };
         program_setup(
             &f,
@@ -2712,7 +2712,7 @@ async fn program_catches_missing_legacy_and_oversized_answers_after_one_send() {
         }
         let result = Box::pin(run_program(&f, code, false)).await;
         assert_eq!(result["value"][0], "answer_too_large", "{result}");
-        assert_eq!(result["value"][1], nyxid_programs::limits::ANSWER);
+        assert_eq!(result["value"][1], nyxid_programs::limits::DEFAULT.answer);
         assert!(
             result["value"][2]
                 .as_str()

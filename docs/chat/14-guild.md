@@ -104,6 +104,17 @@ and sends no acting run. Approval and revocation require a person with
 administrator access and are naturally idempotent. The service enforces the
 current rights. No source files cross the browser boundary.
 
+The library can link a template to its predecessor with `replaces`.
+Publishing a later built-in on the same workflow returns a new workspace
+version number. It leaves approval and running work in place. The page
+counts template versions separately, following the links from the first
+entry. The version hash identifies an exact template match.
+
+The directory reads approved check assignments and agent names for visible
+workflows. Recent runs omit check agents and a run names only those on its
+own graph. Workflow and run details reuse the directory to distinguish
+same-name copies by ID. The roster exposes support for expected values
+and check reports in `supports` only with the workflows flag.
 On a workflow version or run, the page loads the people, agents and
 departments for assignments, rules and the graph. It follows cursors one
 page at a time, up to ten pages per list. For a repeated ID the highest
@@ -145,10 +156,24 @@ A shared copy needs its own build in the destination workspace. Approval
 binds the exact version hash to roles and checks. Guild decides whether
 the assignments are independent. On a 409 `not_independent` the workspace
 route passes through a validated role pointer, omitting Guild’s message.
-People making a decision must be active members or higher. Command agents
-need both `commands` in `supports` and the exact `command:<name>` capability.
-They cannot fill ordinary roles or appear in routing choices or the
-coordinator’s roster. Closed questions require one exact choice.
+People making a decision must be active members or higher. A review or
+work step with required outputs needs an agent with `expected_values`
+when assigned to an agent. Every check needs that support, `commands`
+and the exact `command:<name>` capability. A check with `report: true`
+also requires `check_reports`. A disconnected agent or an agent refused by
+`may_start` cannot take the assignment. Approval requests `may_start_for=new`
+on every agent page. In a reviewed workflow, the review
+in the Judging phase requires one agent who runs none of the checks.
+Agents with command support can also fill workflow roles. Fixed reviewers
+and check runners cannot do the work. A department can supply independent roles
+because Guild checks workers when they claim each step. Command agents
+stay out of ordinary task routing and the coordinator’s roster.
+Closed questions require one exact choice.
+For a plan decision, only the exact `reviewed.replan_choice` offers an
+optional note to the planner. The workspace sends 1 to 2,000 characters
+in `answer.note`, omits blank notes and preserves the field path for a
+refusal. Other answer paths omit the field.
+Everyone who can read the answered question sees the note.
 When a question omits `closed` or sets it to false, the person can answer
 in their own words even if the question suggests choices.
 Private chat uses the existing confirmed answer path. A person-only
@@ -173,9 +198,19 @@ the original outcome and the replacement node ID in `replaced_by`.
 The outline preserves each state's optional library `phase` and each step's
 `gives`, including URL and commit fields. Check evidence can include
 `timed_out`, the command and arguments hash (`argv_sha256`) and the raw byte
-count (`output_bytes`) alongside the raw output hash. A mismatched graph
-or verification cannot describe the current run. History preserves unknown
-kind names and object bodies, including fields added by later services. Erasure leaves the hash and
+count (`output_bytes`) alongside the raw output hash. Check evidence also
+preserves a report or reason on failure. A run can identify its ending
+with `ended.reason`, `detail` and, for a work limit, `limit` (depth,
+children or descendants). For a stopped contract item, the detail read
+exposes `open_points`, earlier `merges`, `partial` and `omitted` beside
+the named result values when the workflows flag is enabled. Only step,
+order, key, work item ID, reason, findings, cut, report and commit can
+appear on a row. Invalid fields drop individually. Internal paths, run IDs
+and unrelated output stay hidden. A mismatched graph
+or verification cannot describe the current run.
+Run history includes step evidence and requires the same access as the run.
+History preserves unknown kind names and object bodies, including fields
+added by later services. Erasure leaves the hash and
 `erased` marker without the body. Verification comes from the service.
 The page checks coverage and the current head before reporting a match.
 
@@ -302,6 +337,20 @@ item page. With `agent: "not_told"` and `reason: "cannot_hear"`, the notice
 offers to restart with the saved text. The proposal has already been
 consumed. The person's click sends `edit_work` with `restart: true` and
 the original workspace, text fields, revision and request key.
+
+For **Continue now**, the originator, lead or administrator sends the item
+and displayed revision. Work lists and item details report `can_continue_now`
+for open work with a revision and either a future queued start or a time
+pause with a paused run. The tool applies the same test. Read the current
+item again before the write. Reject a revision mismatch, closed work,
+a missing paused run on a time pause or any other wait with 412 `changed`.
+For a time pause, send the current `paused_run_id` as `run_id` to
+`resumeWorkItem` without `If-Match`.
+For queued work with a future `not_before`, send only `{"not_before":null}`
+to `updateWorkItem` with the revision in `If-Match`. A hold by itself
+can be a short service delay. Return the item from the successful write.
+It may still be queued behind another hold. A 409 `stale_fence` becomes
+412 `changed` so the page can refresh the item.
 
 Assignment, start, resume and cancellation take the revision shown when
 the person opens the action. On a compatible build send that revision
@@ -510,9 +559,10 @@ from the page checks the session again. After the save, one read of the
 run checks who holds it, its state and whether it accepts messages.
 The service sends a message to an active agent only if the agent
 accepts guidance or the person requests a restart. A restart ends the
-active run and offers the item again. A paused run stays paused even with
-`restart: true`. Its message waits for the next briefing. Without an agent
-on either kind of run, the next briefing has the saved text.
+active run and offers the item again. Before saving, warn that a restart
+may wake a paused agent. If the agent stays paused, it receives the new
+text at the next briefing. Without an agent on either kind of run, the
+next briefing has the saved text.
 After a lost reply, matching text does not identify who saved it. An
 explicit retry repeats the original edit, revision and restart choice
 with the same key. A 412 ends the retry and returns the draft to review.
@@ -800,6 +850,46 @@ records the setup without opening or starting a NyxBot turn. The form uses the
 [creation routes](../API.md#nyxbot-notifications), Workspaces, workspace setup,
 personal CMA links and `assistant:workspace-cma-agent-create-v1`. A new Sandbox
 also requires the personal Sandboxes switch.
+
+With [caller bindings](../OIDC.md#caller-binding-settings) enabled for the
+CMA catalog service, **Create and link agent** first checks for a live grant
+covering all services for this owner and app. In that case, creation uses
+CMA's existing sign-in without a consent review, grant change or job stamp.
+A synchronous `409 consent_required` with no resource or operation ID pauses
+submission. The owner can press **Allow only these** to
+[replace the grant](../OIDC.md#app-consent-inside-nyxid) or sign in to CMA
+again to keep access to all services. Both paths use the same job, key and
+request body.
+
+Otherwise creation grants the registered app access to the displayed
+connections. Exactly one active client must match.
+Its registration must support all five caller scopes and key renewal.
+The browser checks the same serving requirements as the exchange.
+Read sorted `sandbox_creation_services` from the owner's CMA quota for every
+parent, including existing Sandboxes. Match exact IDs, personal and organization
+slugs, then unique catalog aliases. Unknown, disabled, inaccessible or missing
+requirements block approval. Sign the app, owner session, deployment, parent,
+mapping, sorted connection IDs and grant version. Read them again on press.
+A change requires another review. The union preserves earlier explicit grants
+and their expiry. This is separate from the timed workspace permission.
+
+Commit consent, activity, job and receipt together. Only the mapping digest
+survives on the job. An idempotent replay returns that job without granting
+again. A new approval sends the [signed access request](../OIDC.md#receiving-access-after-approval)
+from the browser request after commit. A receipt replay and a job poll
+send no such request. Before submitting, recheck the mapping and live consent. For a missing
+grant or credential wait, show **Allow** in NyxID using the same requirements.
+The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
+deadline, operation and creation key. Continue polling accepted operations.
+Show the [sign-in link](12-cma-sessions.md#owner-approval-for-cma-creation)
+below the access decision on every such wait, including an expired CMA
+sign-in, until approval is recorded. Signing in preserves the grant. Until
+CMA accepts a creation request approved for named services, the owner must
+review the list again if the required services change or permission is
+withdrawn. With caller bindings or key renewal off, only the sign-in link
+remains for these jobs.
+Once approval is recorded, hide the sign-in link even if the setting changes.
+If no review is available, show ordinary progress and keep polling the same job.
 
 The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,
@@ -1371,11 +1461,38 @@ A routing answer names an individual agent. No assignment accepts a person ID.
 ### Workspace setup requests
 
 The personal `assistant:workspace-requests` flag follows `assistant:guild`.
-Require Workspaces, setup, NyxAgent, Guild, the
+Require Workspaces, setup, NyxAgent, the workspace service, the
 [request client](../ENV.md#workspaces) and
 [fleet readiness](../SECURITY_ROLLOUT_READINESS.md). The
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
 one person. No conversation, model turn or agent decision is involved.
+
+Only new submissions that include `updateWorkspace`, `createTrigger`,
+`updateTrigger` or `createAgent` require the expanded serving capability
+and a compatible Workspaces contract at version 1.1.0 or later. If either is missing, reject
+the first new operation as unknown. A workspace update with limits also
+requires contract 1.2.0 or later. Otherwise reject `requests[i].body.limits`.
+The five original operations retain their sealed form, page fields and
+digest during upgrades.
+
+Allow one update per workspace, trigger or department with its revision.
+Combine coordinator and limit changes for a workspace. An appointment
+requires `coordinator_reads_all: true`. Null removes the coordinator.
+Reject a read grant on removal, an acknowledgement alone, other fields,
+empty changes and empty limits. Each limit must be a number in the contract range.
+Reject null even though a direct workspace edit can remove a ceiling.
+Allow only schedules with five cron fields, a known time zone, at least
+five minutes between starts and a future start. Apply the [workspace day
+and clock rules](../API.md#workspace-setup-requests) to submissions and
+previews. A schedule edit needs at least one field. Reject a template
+that assigns work and its review to the same person or agent. Leader
+review needs a department assignment or an explicit department ID.
+A self-calling agent needs the approving person's user ID as its person
+owner and a single-line key ID. Reject a second registration with the
+same key in the same workspace at the second key ID.
+Check nested fields and enum values against the contract. Every submitted
+field must survive a typed round trip unchanged. Keep omitted defaults out
+of the sealed body.
 
 For a missing or invalid body field, the app receives its indexed path
 and the operation's type, choices or limits in `expected`. When an optional
@@ -1392,19 +1509,45 @@ field alongside it still points to `requests[i].body`. For
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns
 and newlines in reviewed text. Check nested extension keys and values,
-external IDs, URLs before parsing and names returned by Guild. Keep the
+external IDs, URLs before parsing and names returned by Workspaces. Keep the
 stricter single-line checks for names. The shared check also covers setup
 plan department descriptions and instructions, direct instruction edits
 and template attribution.
 
-Bind the caller’s kind, ID and name at submission. Seal the targets, exact
-body bytes, return link and later results together in `workspace_requests`.
+Bind the caller’s kind, ID and name at submission. Serialize each submitted
+body as compact JSON. Seal the targets, those exact bytes, the return link
+and later results together in `workspace_requests`.
 Render the review from the sealed bytes. Resolve external IDs only from a
 preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
-Read each workspace once and all other targets concurrently.
-Bind the names and current department revision into the review digest.
-An unreadable target blocks approval until a fresh review succeeds. Only
+Read each workspace once and resolve the entries concurrently.
+Use that sign-in to resolve both coordinators, schedule originators,
+departments and anyone named to do or review the work. Block changes
+to archived workspaces.
+An archive anywhere in the list blocks scheduled work for that department.
+A restore makes the department available only to later schedules in
+the same workspace. Keep current names visible when available. Only a
+request to switch a schedule on without a new template requires the
+stored targets. Always check the schedule originator. When choosing a
+new agent for work or review, block an agent that takes no work. A pause
+alone allows the assignment. Keeping the same agent in the same role
+does not require a fresh check of whether it takes work.
+Block a replacement that drops or raises a stored limit or removes or
+changes a required review. Name each omission and show both values for
+each increase. Compare leader reviews after retaining an omitted role
+when the department stays the same. Use the department assigned the
+work or, if there is none, the template's department ID.
+Bind the full stored template and the originator, including settings
+unknown to the pinned client. For unassigned work, use the coordinator
+in place after all changes to that workspace. Verify the key against
+the owner's personal agent key inventory.
+An unreadable key or a trigger whose current source is not a schedule
+blocks approval. Bind names, current workspace, trigger and department
+revisions, schedule settings and each requested limit's current value
+and default status into the review digest. Use `WorkspaceLimits::DEFAULTS`
+for absent limits. Compute the next schedule instant after the digest on
+every read so time alone cannot change the decision.
+An unreadable required target blocks approval until a fresh review succeeds. Only
 a verified revision mismatch ends review. Resolve the targets again and
 compare the digest at approval. Fence the decision against erasure and recheck the
 owner’s session in the same transaction. Audit the caller, decision maker
@@ -1458,8 +1601,14 @@ seven days after approval. Issue each first token before that cutoff and
 save the in-progress entry before sending it. A restart resumes
 the first unresolved entry with a fresh token, identical bytes and key.
 A transport failure, HTTP 401 or 429, server failure or `idempotency_in_flight`
-leaves the entry in progress. Reserve the final hour of the seven-day
-replay window to avoid sending a repeat after Guild forgets the key.
+leaves the entry in progress. A 401 uses the ordinary retry interval.
+Honor `Retry-After` for 429, 5xx and `idempotency_in_flight`. After those
+checks a known refusal needs its matching 4xx status. An unknown code
+with a 4xx status other than 401 or 429 ends delivery with entry error
+`unknown`. A revision mismatch ends the list with `revision_changed`.
+Other definite refusals end it with `request_refused`.
+Reserve the final hour of the seven-day replay window to avoid sending
+a repeat after Workspaces forgets the key.
 Keep the entry in progress until the full seven days from its first
 token have elapsed, then stop with an unknown outcome. If the cutoff
 passes before the next entry starts, keep all completed answers and
@@ -1469,10 +1618,21 @@ without the original deployment or an active owner. Set the TTL deadline
 seven days after the active deadline, completion or an owner stop. An
 answer that arrives after the cutoff counts as completion.
 Late cleanup never restarts retention. Never dispatch later entries after
-a refusal or an unknown outcome. Guild checks access at each attempt.
+a refusal or an unknown outcome. Workspaces checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,
-and creation with more than ten concurrent runs. Account erasure removes
-the document even during delivery. A late response cannot recreate it.
+and creation with more than ten concurrent runs. Workspaces compares each
+workspace limit with the stored value or its default at delivery. A first
+ceiling above the default or a shorter `period_seconds` counts as a raise.
+NyxID displays the values and leaves that decision to Workspaces. Raising or
+removing a limit returns 403 `person_required` for the entire update,
+including any coordinator change. Workspaces also refuses the entire
+schedule edit if a replacement omits or raises a stored limit or removes
+or changes a required review. A `person_required` refusal on a schedule
+directs the person to the workspace page. Workspaces does not retain
+that refusal under the delivery key. NyxID leaves
+later entries `not_sent` and keeps the failure in the receipt.
+Account erasure removes the document even during delivery. A late
+response cannot recreate it.
 
 ### Workspace setup in chat
 
@@ -2555,9 +2715,9 @@ the destination is omitted and there is more than one choice.
 
 Each agent has a separate assignment choice in each workspace. **Only me**
 (`owner`) is the default for a personal agent and for missing stored fields.
-**People with an agent in the same department** (`department`) requires
-`assistant:workspace-live-v1`. The service counts department members and
-people who own a non-archived agent in the department. **Everyone in this workspace**
+**The owner, department members and people who own an agent in the same department**
+(`department`) requires `assistant:workspace-live-v1`. Only non-archived
+agents count toward department access. **Everyone in this workspace**
 (`workspace`) allows all active participants. Display the choice beside
 permission mode in sharing and setup. Work from others can use the agent's
 existing services and charges its owner. For NyxBot, explain in sharing
@@ -3577,6 +3737,12 @@ field reports what happened after the save.
 
 - `none` means no agent holds the run.
 - `told` means the service accepted the message. Only `taken` confirms pickup.
+  A receipt may add `effect`. The service woke the paused agent (`woken`),
+  sent the message to a running agent (`told`), started it again
+  (`restarted`) or saved the text without confirming a start (`next_start`).
+  The last effect can also follow a restart that left work held, waiting for
+  a decision or failed. Omit other values. A new claim supplies the latest
+  goal and pending messages even when it continues a previous conversation.
 - `not_told` means delivery is unconfirmed. Without a reason, a retry
   repeats the exact edit with the same key, revision and restart choice.
   When the active agent takes no messages and the person chose to continue,
@@ -3923,7 +4089,7 @@ overrides. Do not publish different agent names to the workspace.
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. In private owner chat, use `view: "departments"` before creating a goal or explaining a department. Follow `next_cursor` with the same view and limit. Private agent and department cursors are separate. Held work always returns the combined list with the same cursor, even with `view: "departments"`. Follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Fill each page with up to 8 KiB of rows, counted as the quoted text that NyxAgent passes to its model, which cuts a result at 10,000 bytes. Shorten a department part or an agent description that alone exceeds a page, and set `details_incomplete` for the description. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
-| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. Use `month` for costs or `timing` for [finished task counts and times](#activity-and-costs). Keep the same filters for every cursor. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Each open row includes [wait facts](#wait-facts). With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. Use `month` for costs or `timing` for [finished task counts and times](#activity-and-costs). Keep the same filters for every cursor. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `assignment_offset` starting at zero on your own item to read its current title, goal and criteria. Join `assignment_json` pages using `next_assignment_offset` until null. Start over if the revision changes. Use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID, optional `department_id` and the input, scheduling, run limit and predecessor options described above. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
@@ -4318,3 +4484,80 @@ workspace tools above for the exact originating share. The agent's usual
 mode decides confirmations. No other tool, service or grant is available. Use only
 the saved private transport and binding, never a newer reply preference.
 Deleting the conversation removes its links without canceling external work.
+
+### Wait facts
+
+`stuck_keys` covers the workspace scan, including work beyond the displayed
+rows. A workspace-wide read scans up to five pages of 200 items and pages
+the displayed rows within that scan. Keep the highest revision of each
+item. A partial scan, search or restricted view cannot prove absence.
+Follow `next_cursor` for more. Before applying an offset to a fresh scan,
+check the ordered IDs and revisions of just the rows already shown. A
+change there requires a fresh read without a cursor. Later rows can change
+or become available as the caller pages through the list. If a later work
+read fails, return the available rows with `partial` and `details_incomplete`.
+The cursor keeps the scan's starting point and a digest of the rows
+already shown, even when the page uses every available row. On recovery,
+repeat the scan and check those rows before continuing. An access refusal
+or a failed read with no new rows still fails the request. An empty
+service page that repeats its cursor ends the scan with incomplete
+details. A cursor can still lead to rows already found in that scan.
+
+Count the quoted JSON for `waiting_for_you` and the other fixed fields
+before fitting rows and their wait facts into the 8 KiB budget. Show at
+least one row when work is available. A shorter page keeps a `next_cursor`
+for the first row left out. The quoted answer, including the cursor and
+trust notice, stays below 10,000 bytes. Shorten `stuck_keys` before removing
+optional notes. Keep the work key, status and `wait` on each open row. If
+the first question still needs more space, shorten its text and choices
+while keeping the choice count, `ask_id`, `item` and `answer_url`. Whenever
+the question or any choices are shortened, a `warning` beside `answer_url`
+directs the reader to the full question before answering. Report omitted
+details with `partial` and `details_incomplete`.
+
+Outside a held run, the agent list uses service order to select each page,
+then sorts that page by availability. An agent who goes offline but stays
+eligible keeps the same place relative to the cursor. Agent offsets are
+bound to the ordering they use. A cursor for a different order requires
+a fresh agent list. Held runs continue by agent ID.
+
+The private member view requests `may_start_for=new` on team and roster
+reads. An organization-owned coordinator omits that question. For an agent
+listed on a complete team map, the map determines whether the agent is
+offline. Otherwise use the complete roster. Removal, a switch-off or a
+disabled account still prevents pickup. Unavailability
+can block pickup only for queued work awaiting its assignee, after a
+complete read of open questions. It never overrides a time pause, question,
+future start or review. A local wait rules out a stuck mark. Check direct
+department membership only when the assignment has no role and the
+department has no roles. A role can reach departments below it.
+
+A stuck mark requires a complete list for the item's status and a complete
+question list. Only the missing-parts mark and dependency chains require
+every open page at the same known `as_of` position. For missing parts,
+apply the time and hold checks in the [Board](05-frontend-ui.md#board).
+
+Each open row's `wait` reports the group, reason and oldest dependency at
+the bottom of the chain (`waiting_on`). Compare full creation timestamps,
+then IDs. Unfamiliar waits and holds use `unknown`. If the dependency is
+stuck, `waiting_on_stuck` gives its evidence without marking the parent.
+A stuck service takes precedence over a question on that part for both
+reason and duration. `since` uses the ask or service start, or the last edit
+as a lower bound for waiting or queued work (`basis` is `ask`, `service`,
+`minimum` or `queue`). A working goal with `waits_for_parts` can still show
+the claim time. That timestamp proves neither elapsed wait nor missing parts.
+
+Only a capacity wait for an active agent holding other work (`busy`) can
+include a queue position. Count the complete agent queue held solely for
+capacity by descending priority, then creation time and ID. A missing or
+unfamiliar priority leaves that agent's queue unnumbered. If the typed
+agent client cannot decode a list, retry that page with the same agent
+and query. Accept unknown priorities while validating the other fields
+as usual. Keep the rows and the current work key. The row can also include an agent and the
+earliest possible start time (`until`). `stuck` names the evidence or
+is null. Omit `action` and `by` on stopped workspaces, work in review,
+contracts and non-assignable steps. For a workflow step with a named
+assignee, the tool, board, list and item page omit reassignment controls
+and advice. Unassigned steps keep their usual routing options.
+Otherwise these fields describe what a planner can do.
+The read grants no right to wake or reassign work.

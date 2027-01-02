@@ -2,10 +2,10 @@ use super::journal::bounded;
 use super::*;
 use futures::TryStreamExt;
 use mongodb::options::ReturnDocument;
-use nyxid_programs::limits::{OWNER_RUNNING, OWNER_WAITING};
+use nyxid_programs::limits::DEFAULT;
 
-const MAX_RUNNING: usize = nyxid_programs::limits::RUNNING;
-pub(super) const MAX_WAITING: usize = nyxid_programs::limits::WAITING;
+const MAX_RUNNING: usize = DEFAULT.running;
+pub(super) const MAX_WAITING: usize = DEFAULT.waiting;
 
 impl Store<'_> {
     pub(super) async fn slots(
@@ -72,7 +72,7 @@ impl Store<'_> {
                 .map_err(|_| Error::StorageUnavailable)?;
         }
         let (running, waiting) = if aggregate {
-            (OWNER_RUNNING, OWNER_WAITING)
+            (DEFAULT.owner_running, DEFAULT.owner_waiting)
         } else {
             (MAX_RUNNING, MAX_WAITING)
         };
@@ -196,7 +196,7 @@ impl Store<'_> {
         aggregate: bool,
     ) -> Result<()> {
         let (running, waiting) = if aggregate {
-            (OWNER_RUNNING, OWNER_WAITING)
+            (DEFAULT.owner_running, DEFAULT.owner_waiting)
         } else {
             (MAX_RUNNING, MAX_WAITING)
         };
@@ -246,13 +246,14 @@ impl Store<'_> {
         now: DateTime,
         tx: &mut ClientSession,
     ) -> Result<Option<McpProgramRun>> {
-        // Expired live rows still require settlement. A terminal change has
+        // Expired live rows still require settlement. A retained answer has
         // its own delivery window, even after the original run deadline.
         let mut filter = doc! {"caller":&caller.key,"owner_id":&caller.owner_id,
         "fingerprint":fingerprint, "$or":[
             {"state":{"$in":["running","waiting","interrupted"]}},
             {"expires_at":{"$gt":now}},
-            {"changes":{"$gt":0},"finished_at":{"$type":"date"},
+            {"$or":[{"changes":{"$gt":0}},{"final_answer":{"$type":"object"}}],
+             "finished_at":{"$type":"date"},
              "$expr":{"$gt":[{"$add":["$finished_at",REPEAT_MS]},now]}}
         ]};
         let runs = self.db.collection::<McpProgramRun>(RUNS);
@@ -583,7 +584,7 @@ fn unknown_selection(run: &McpProgramRun) -> Result<Selection> {
 }
 
 fn repeatable(run: &McpProgramRun, now: DateTime) -> bool {
-    run.changes > 0
+    (run.changes > 0 || run.final_answer.is_some())
         && run.finished_at.is_some_and(|end| {
             (0..REPEAT_MS).contains(&(now.timestamp_millis() - end.timestamp_millis()))
         })

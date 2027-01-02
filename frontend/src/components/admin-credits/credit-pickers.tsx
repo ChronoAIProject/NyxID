@@ -357,7 +357,13 @@ function MemberPicker({
         <Input
           value={search}
           onChange={(event) => onSearch(event.target.value)}
-          placeholder={translateUi("Search {{value1}}s", { value1: kind })}
+          placeholder={
+            kind === "organization"
+              ? translateUi("Search organizations")
+              : kind === "group"
+                ? translateUi("Search groups")
+                : translateUi("Search people")
+          }
           className="border-0 pl-9 focus-visible:ring-0"
         />
       </div>

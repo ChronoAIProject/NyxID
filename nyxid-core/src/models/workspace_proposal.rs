@@ -64,6 +64,9 @@ pub struct CmaSetup {
     /// CMA requested sign-in before admission. Consumed on the next dispatch.
     #[serde(default)]
     pub credential_retry: bool,
+    /// Hash of the app, deployment and exact slug-to-connection mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_stamp: Option<String>,
     /// Bound under the live lease when this job acquires a new Sandbox slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_generation: Option<i64>,

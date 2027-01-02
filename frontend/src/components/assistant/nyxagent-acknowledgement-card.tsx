@@ -1,3 +1,4 @@
+import { CmaConsentTerms, useCmaReview } from "./cma-consent";
 import { cardSummary } from "@/lib/assistant/card-text";
 import { WorkspaceDecision } from "./workspace-action";
 import { scheduleDeadline } from "@/lib/schedule-deadline";
@@ -109,13 +110,15 @@ export function NyxAgentAcknowledgementCard({
   accessMode,
   deciding,
   onDecision,
+  conversationId,
   onRequestAgain,
 }: {
   readonly acknowledgement: NyxAgentAcknowledgement;
   readonly accessMode?: NyxAgentAccessMode;
   readonly deciding: boolean;
   readonly onRequestAgain?: () => void;
-  readonly onDecision: (choice: "allow" | "deny", acceptReducedScope?: boolean) => Promise<unknown>;
+  readonly conversationId?: string;
+  readonly onDecision: (choice: "allow" | "deny", acceptReducedScope?: boolean, consentReview?: string) => Promise<unknown>;
 }) {
   const { t: translateUi, language } = useCardTranslation();
   const pinned = usePinnedDecisionCard();
@@ -133,6 +136,8 @@ export function NyxAgentAcknowledgementCard({
     (acknowledgement.status === "pending" || (acknowledgement.status === "allowed" && acknowledgement.kind === "action")) &&
     Date.parse(acknowledgement.expires_at) <= now;
 
+  const creation = acknowledgement.confirmation?.mandatory === "cma_creation";
+  const access = useCmaReview(conversationId, creation && !expired && acknowledgement.status === "pending" ? acknowledgement.id : undefined);
   const confirmationsBypassed = ownerConfirmationBypassed(acknowledgement, accessMode);
   if (acknowledgement.authored_skill) return <AuthoredSkillCard acknowledgement={acknowledgement} confirmationsBypassed={confirmationsBypassed} deciding={deciding} onDecision={onDecision} />;
   if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_add_computer") {
@@ -212,8 +217,14 @@ export function NyxAgentAcknowledgementCard({
     if (Date.parse(acknowledgement.expires_at) <= Date.now()) { setNow(Date.now()); return; }
     setError(undefined);
     try {
-      await onDecision(choice);
+      if (choice === "allow" && creation) {
+        if (!access.consent) return;
+        await onDecision(choice, undefined, access.consent.review);
+      } else {
+        await onDecision(choice);
+      }
     } catch (cause) {
+      if (creation) access.refresh();
       setError(cause instanceof Error ? cause.message : "Could not save your decision. Try again.");
     }
   }
@@ -236,8 +247,9 @@ export function NyxAgentAcknowledgementCard({
   // The same look as an approval card (DESIGN.md "Approval cards"): main
   // action first, then Deny, then the reassurance.
   const actions = <div className="flex flex-wrap items-center gap-2">
-    <AssistantButton size="sm" disabled={deciding} onClick={() => void decide("allow")}>
-      <Check aria-hidden />{translateUi("Allow")}</AssistantButton>
+    <AssistantButton size="sm" disabled={deciding || (creation && !access.consent)} onClick={() => void decide("allow")}>
+      <Check aria-hidden />{access.consent?.replaces_all ? translateUi("Allow only these") : translateUi("Allow")}
+    </AssistantButton>
     <AssistantButton variant="deny" disabled={deciding} onClick={() => void decide("deny")}>
       <X aria-hidden />{translateUi("Deny")}</AssistantButton>
     <span className="type-body text-faint">{translateUi("Nothing happens until you decide.")}</span>
@@ -249,6 +261,14 @@ export function NyxAgentAcknowledgementCard({
       </div>
       <h3 className="mt-2.5 whitespace-pre-wrap break-words type-assistant-request-title-compact text-foreground">{label}</h3>
       <RequestDetails row={acknowledgement} />
+      {creation && <div className="my-3">
+        {access.consent ? <CmaConsentTerms consent={access.consent} t={translateUi} /> : access.failed ? <div role="alert">
+          <p className="[overflow-wrap:anywhere]">{access.missing
+            ? translateUi("CMA needs the {{service}} connection. Check it in Services, then refresh.", { service: access.missing })
+            : translateUi("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
+          <AssistantButton variant="quiet" onClick={access.refresh}>{translateUi("Refresh")}</AssistantButton>
+        </div> : <p role="status">{translateUi("Loading…")}</p>}
+      </div>}
       {messagePreview}
       {skills?.preview}
       {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
@@ -290,7 +310,8 @@ export function NyxAgentAcknowledgementCard({
         (the `routed` branch) is unchanged.
       */}
       {!key && <p className="my-3.5 border-y border-line py-3 type-body text-muted-foreground">
-        {acknowledgement.kind === "skills"
+        {creation ? translateUi("This creation runs once. The app permission lasts beyond this action.")
+          : acknowledgement.kind === "skills"
           ? routed
             ? translateUi("Allowing this proposal asks NyxBot to resolve the exact version. Adding or re-pinning the skill follows NyxBot's permission mode.")
             : translateUi("Allowing records your decision only; it attaches nothing by itself. Add the skill in the agent's Skills editor.")
@@ -318,7 +339,7 @@ export function NyxAgentAcknowledgementCard({
     ? [label, request?.title, message, ...(request?.criteria ?? [])].filter(Boolean).join("\n")
     : skills?.summary ?? label;
   const longRequest = reviewText.length > 200 || reviewText.split("\n").length > 3;
-  if ((pinned && (acknowledgement.workspace_arguments || acknowledgement.review_ids?.length || acknowledgement.confirmation?.presentation?.identifiers.length || key?.services.length || acknowledgement.kind === "account" || longRequest)) || (request && longRequest)) {
+  if ((pinned && (creation || acknowledgement.workspace_arguments || acknowledgement.review_ids?.length || acknowledgement.confirmation?.presentation?.identifiers.length || key?.services.length || acknowledgement.kind === "account" || longRequest)) || (request && longRequest)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
       summary={<><p className="line-clamp-2 break-words">{label}</p>{workTitle}{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
     ><div>{content}</div></DecisionReview>;

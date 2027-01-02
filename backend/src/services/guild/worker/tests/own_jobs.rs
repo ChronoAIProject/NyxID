@@ -190,6 +190,23 @@ async fn views(state: &AppState, row: &Run, open: bool) {
     if row.phase == "waiting" {
         item["status"] = json!("waiting");
     }
+    if open {
+        for assigned in [json!("a person"), json!({"agent":format!("agt_{:026}",2)})] {
+            let mut facts =
+                json!({"items":[{"id":row.item,"status":item["status"],"assigned_to":assigned}]});
+            annotate(
+                state,
+                &row.workspace_id,
+                Some(&row.user_id),
+                Surface::Facts,
+                &mut facts,
+            )
+            .await
+            .unwrap();
+            assert!(facts["items"][0].get("local_working").is_none(), "{facts}");
+            assert!(facts["items"][0].get("service_wait").is_none());
+        }
+    }
     for (surface, page) in [
         (Surface::Team, team),
         (Surface::Item, item.clone()),

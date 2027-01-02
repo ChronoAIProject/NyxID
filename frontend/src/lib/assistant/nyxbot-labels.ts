@@ -743,10 +743,12 @@ export function groupAgentUnavailableReason(
   }
 }
 
-export function assignmentLabels() {
+export function assignmentLabels(organization = false) {
   return {
-    owner: translateUi("Only me"),
-    department: translateUi("People with an agent in the same department"),
+    owner: organization ? translateUi("Workspace administrators") : translateUi("Only me"),
+    department: organization
+      ? translateUi("Workspace administrators, department members and people who own an agent in the same department")
+      : translateUi("The owner, department members and people who own an agent in the same department"),
     workspace: translateUi("Everyone in this workspace"),
   };
 }

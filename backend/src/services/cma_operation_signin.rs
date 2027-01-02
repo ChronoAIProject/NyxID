@@ -124,6 +124,17 @@ pub(crate) async fn timeout_notice(db: &Database, w: &Watch) -> Option<String> {
         Some(SandboxSetupRequirement::CmaCredentials { login_url }) => format!(
             "The Sandbox is waiting for sign-in. Tell the user to open {login_url}, sign in to CMA once, then ask NyxBot for the result here."
         ),
+        Some(SandboxSetupRequirement::CmaConsent {
+            login_url: Some(login_url),
+            ..
+        }) => {
+            format!(
+                "Ask the owner to review the services on the Sandbox card in NyxID or sign in to CMA at {login_url}."
+            )
+        }
+        Some(SandboxSetupRequirement::CmaConsent {
+            login_url: None, ..
+        }) => "Ask the owner to review the services on the Sandbox card in NyxID.".to_owned(),
         None => "Tell the user to ask NyxBot for the result here.".to_owned(),
     };
     let operation = super::identifier(w.operation_id.as_deref(), None)?;
@@ -144,14 +155,18 @@ pub(crate) fn is_notice(event: &AgentEvent, watch: &str) -> bool {
     event.kind == super::APPROVAL_EVENT_KIND && event.id == event_id(watch)
 }
 
-fn notice(w: &Watch, login_url: &str) -> AgentEvent {
-    wake_event(
-        w,
-        event_id(&w.id),
-        format!(
+fn notice(w: &Watch, requirement: &SandboxSetupRequirement) -> AgentEvent {
+    let message = match requirement {
+        SandboxSetupRequirement::CmaCredentials { login_url } => format!(
             "The Sandbox is waiting for a sign-in to CMA. Tell the user in their language in one sentence with this exact link: Sign in to CMA once at {login_url} and your Sandbox will continue automatically. No retry or recovery is needed."
         ),
-    )
+        SandboxSetupRequirement::CmaConsent { login_url: Some(login_url), .. } => format!(
+            "Tell the user in their language in one sentence that they can review access on the Sandbox card or sign in to CMA at {login_url} and their Sandbox will continue automatically. No retry or recovery is needed."
+        ),
+        SandboxSetupRequirement::CmaConsent { login_url: None, .. } =>
+            "Tell the user in their language that they can review access on the Sandbox card in NyxID. No retry or recovery is needed.".to_owned(),
+    };
+    wake_event(w, event_id(&w.id), message)
 }
 
 pub(super) async fn observe(
@@ -162,9 +177,7 @@ pub(super) async fn observe(
     let mut observed = w.clone();
     observed.cma = Some(cma.clone());
     let setup = current(db, std::slice::from_ref(&observed)).await?;
-    if let Some(SandboxSetupRequirement::CmaCredentials { login_url }) =
-        setup.and_then(|s| s.requirement)
-    {
+    if let Some(requirement) = setup.and_then(|s| s.requirement) {
         if w.cma_signin_notified {
             return Ok(false);
         }
@@ -174,7 +187,7 @@ pub(super) async fn observe(
             cma,
             doc! {"cma_signin_notified":{"$ne":true}},
             doc! {"cma_signin_notified":true},
-            vec![notice(w, &login_url)],
+            vec![notice(w, &requirement)],
         )
         .await;
     }
@@ -211,11 +224,10 @@ pub(crate) async fn prune(
                     continue;
                 }
             } else if w.cma_signin_notified
-                && let Some(SandboxSetupRequirement::CmaCredentials { login_url }) =
-                    current(db, std::slice::from_ref(&w))
-                        .await?
-                        .and_then(|s| s.requirement)
-                && notice(&w, &login_url).text == event.text
+                && let Some(requirement) = current(db, std::slice::from_ref(&w))
+                    .await?
+                    .and_then(|s| s.requirement)
+                && notice(&w, &requirement).text == event.text
             {
                 continue;
             }

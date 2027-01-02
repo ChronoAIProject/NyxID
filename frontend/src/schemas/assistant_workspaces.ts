@@ -103,7 +103,17 @@ type DepartmentFields = {
   routing: "leader" | "open";
 };
 export const connection = z.object({ computer: z.boolean().optional(), runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
-const result = z.object({ summary: z.string(), values: z.record(z.string(), z.unknown()).optional() }).nullish();
+const pointText = z.string().optional().catch(undefined);
+const point = z.object({
+  step: pointText, order: z.int().nonnegative().optional().catch(undefined),
+  key: pointText, work_item_id: itemId.optional().catch(undefined), reason: pointText,
+  findings: pointText, cut: z.boolean().optional().catch(undefined), report: pointText, commit: pointText,
+}).catch({});
+const result = z.object({
+  summary: z.string(), values: z.record(z.string(), z.unknown()).optional(),
+  open_points: point.array().optional().catch(undefined), merges: point.array().optional().catch(undefined),
+  partial: z.boolean().optional().catch(undefined), omitted: z.int().nonnegative().optional().catch(undefined),
+}).nullish();
 export const approvalFields = {
   approval_owner: z.string().optional(),
   approval_review: z.union([
@@ -146,6 +156,10 @@ export const workItem = z.object({
   used_up_limit: heldLimit.nullish(), can_mention_agents: z.boolean().optional(),
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
+  not_before: z.string().nullish(),
+  can_continue_now: z.boolean().optional(),
+  priority: z.string().optional(),
+  created_at: z.string().nullish(),
   updated_at: z.string().nullish(),
   first_agent_started_at: z.string().nullish(),
   closed_at: z.string().nullish(),
@@ -154,7 +168,7 @@ export const workItem = z.object({
   ...approvalFields, local_wait: localWait, approval_agent: id("agt").optional(),
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
-  assignee: actor.nullish(), result, failure,
+  assignee: actor.extend({ role: z.string().optional() }).nullish(), result, failure,
   expected_values: z.array(expectedValue).optional(),
   unknown_review: z.boolean().optional(),
   reviewer: actor.optional(), leader_review: z.boolean().optional(), revisions_requested: z.number().int().nonnegative().optional(),
@@ -302,9 +316,10 @@ export type Action =
   | { kind: "assign"; item: string; assignee: string; revision?: number }
   | { kind: "route"; ask: string; assignee: string }
   | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
+  | { kind: "continue_now"; item: string; revision: number }
   | { kind: "resume"; item: string; run: string; revision?: number }
   | { kind: "cancel"; item: string; reason: string; revision?: number }
-  | { kind: "answer"; ask: string; text: string }
+  | { kind: "answer"; ask: string; text: string; note?: string }
   | { kind: "edit_work"; item: string; revision: number; title?: string; goal?: string; acceptance_criteria?: string[]; restart?: boolean }
   | { kind: "set_review"; item: string; revision: number; reviewer: { type: "agent"; id: string } | { type: "me" } | { type: "none" } }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

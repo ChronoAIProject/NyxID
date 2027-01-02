@@ -134,6 +134,7 @@ pub(super) async fn send(
     #[derive(Deserialize)]
     struct Sent {
         work_item_id: WorkItemId,
+        effect: Option<Value>,
         #[serde(flatten)]
         message: Message,
     }
@@ -146,5 +147,11 @@ pub(super) async fn send(
     {
         return Err(Error::Unavailable);
     }
-    value(sent.message)
+    let mut result = value(sent.message)?;
+    if let Some(effect) = sent.effect.as_ref().and_then(Value::as_str)
+        && matches!(effect, "woken" | "told" | "restarted" | "next_start")
+    {
+        result["effect"] = json!(effect);
+    }
+    Ok(result)
 }

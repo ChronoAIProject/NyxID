@@ -3262,9 +3262,7 @@ async fn handle_tools_list(
     };
     let enabled = available && programs::eligible(auth);
     if enabled && let Some(search) = tool_defs.iter_mut().find(|t| t.name == "nyx__search_tools") {
-        search
-            .description
-            .push_str(nyxid_programs::discovery::SEARCH_HINT);
+        search.description.push_str(programs::SEARCH_HINT);
     }
     let mut tools_json: Vec<serde_json::Value> = tool_defs
         .iter()
@@ -4388,13 +4386,8 @@ fn guest_native_tool<'a>(
                     // Use only the fields offered under this guest's policy.
                     if matches!(error, crate::errors::AppError::BadRequest(_))
                         && let Ok(tools) = guest_tools::definitions(&state.db, chat, &owner).await
-                        && let Some(tool) = tools.iter().find(|t| t.name == tool_name)
                         && let Some(message) =
-                            crate::services::assistant_team_tools::argument_message(
-                                "Invalid personal record arguments",
-                                arguments,
-                                &tool.input_schema,
-                            )
+                            personal_records::argument_message(tool_name, arguments, &tools)
                     {
                         reply["message"] = message.into();
                     }
@@ -5539,6 +5532,8 @@ fn tool_failure_with_outcome_and_diagnostic(
 /// Build the execution context passed to `mcp_service::execute_tool` from
 /// the authenticated MCP caller -- API key identity + node scope.
 fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext<'a> {
+    use crate::services::identity_service::{PrincipalClaims, RequestToken};
+
     let mut restrictions = jwt::TokenRestrictionClaims::from_authenticated_scope(
         &auth.scope,
         auth.resource_uris.as_deref(),
@@ -5549,15 +5544,22 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     );
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
-        principal: Box::new(
-            crate::services::identity_service::PrincipalClaims::authenticated(
-                &auth.auth_method,
-                &auth.user_id,
-                auth.api_key_id.as_deref(),
-                auth.chat.as_ref(),
-                auth.org_agent_access.as_deref(),
-            ),
-        ),
+        principal: Box::new(PrincipalClaims::for_request(
+            &auth.auth_method,
+            &auth.user_id,
+            auth.api_key_id.as_deref(),
+            auth.chat.as_ref(),
+            auth.org_agent_access.as_deref(),
+            RequestToken {
+                jti: match auth.program_identity.as_ref() {
+                    Some(programs::Identity::Access(claims)) => Some(claims.jti.as_str()),
+                    _ => None,
+                },
+                session_id: auth.parent_session_id.as_deref(),
+                oauth_client_id: auth.oauth_client_id.as_deref(),
+                acting_client_id: auth.acting_client_id.as_deref(),
+            },
+        )),
         strict_response_utf8: false,
         execution_permission: auth.execution_permission.as_ref(),
         attachment_owner_key: auth.attachment_chat().is_some(),
@@ -8358,8 +8360,11 @@ async fn handle_meta_search(
     // to invoke discovered tools, which auto-activates on first call)
     let exact_service_id_query = mcp_service::exact_connection_query(&services, query).is_some();
     let enabled = available && programs::eligible(auth);
-    let names =
-        (enabled && detail == SearchDetail::Signatures).then(|| programs::catalog(&services));
+    let names = if enabled && detail == SearchDetail::Signatures {
+        programs::catalog(&services).ok()
+    } else {
+        None
+    };
     let search_result = mcp_service::search_all_tools_ranked(&services, query, &ranks);
 
     let mut candidates = search_result.matches;
@@ -8502,7 +8507,7 @@ async fn handle_meta_search(
             });
             if let Some((service, endpoint)) = mcp_service::resolve_tool_call(&tool.name, &services) {
                 let schema = attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema);
-                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema)) {
+                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema, endpoint.result_type.as_ref())) {
                     value["signature"] = serde_json::json!(signature);
                 }
                 if detail == SearchDetail::Signatures {
@@ -12689,6 +12694,50 @@ mod tests {
         assert!(ctx.api_key_id.is_none());
         assert!(ctx.allow_all_nodes);
         assert_eq!(ctx.attribution.unwrap().auth_kind, "session");
+    }
+
+    #[test]
+    fn mcp_exec_context_preserves_the_source_of_the_sign_in() {
+        use crate::services::identity_service::PrincipalClaims;
+        use crate::test_utils::{
+            cached_test_jwt_keys, init_test_audit_chain_hmac_key, test_app_config,
+        };
+        init_test_audit_chain_hmac_key();
+        let user = uuid::Uuid::new_v4();
+        let mut auth = McpAuthContext::user(user.to_string(), AuthMethod::Session);
+        auth.parent_session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(matches!(
+            *mcp_exec_context(&auth).principal,
+            PrincipalClaims::Person {
+                client_id: None,
+                owner_session: Some(_)
+            }
+        ));
+        auth.auth_method = AuthMethod::AccessToken;
+        auth.oauth_client_id = Some("registered-client".into());
+        assert!(matches!(
+            *mcp_exec_context(&auth).principal,
+            PrincipalClaims::Person {
+                client_id: Some(_),
+                owner_session: None
+            }
+        ));
+        let keys = cached_test_jwt_keys();
+        let config = test_app_config();
+        let token = jwt::generate_access_token(
+            &keys, &config, &user, "proxy", None, None, None, None, None,
+        )
+        .unwrap();
+        let mut claims = jwt::verify_token(&keys, &config, &token).unwrap();
+        claims.jti = format!("caller.{}.{}", "a".repeat(64), uuid::Uuid::new_v4());
+        auth.program_identity = Some(programs::Identity::Access(std::sync::Arc::new(claims)));
+        assert!(matches!(
+            *mcp_exec_context(&auth).principal,
+            PrincipalClaims::Agent {
+                owner_turn: None,
+                ..
+            }
+        ));
     }
 
     #[test]

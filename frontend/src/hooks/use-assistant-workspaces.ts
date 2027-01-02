@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { queryOptions, useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { z } from "zod";
 import { ApiError } from "@/lib/api-error";
 import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
@@ -111,8 +111,12 @@ export function useReadRefused(
   return isEnabled && hidden;
 }
 
+export function workspaceReadOptions<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
+  return queryOptions({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+}
+
 export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
-  return useQuery({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+  return useQuery(workspaceReadOptions(request, schema, config));
 }
 
 export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
@@ -287,7 +291,7 @@ type LeaveReview = { workspace: string; organization: boolean };
 
 export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, editKey }: {
   editKey?: string;
-  onWorkChanged?: (current?: Item) => void;
+  onWorkChanged?: (current?: Item | ApiError) => void;
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
   onConfirmed?: (value: string | undefined) => void;
@@ -298,20 +302,22 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
   return useMutation({
     retry: false, gcTime: 0,
-    mutationFn: (action: Action) => withKey(payload(action), async key => {
+    mutationFn: (action: Action) => withKey(payload(action), async requestKey => {
       const authorityGuard = guard(board);
       const editing = action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work");
       let response: unknown;
       try {
         response = await assistantJson(path, {
-          method: "POST", body: { workspace: board.workspace, key: editing && editKey ? editKey : key, action },
+          method: "POST", body: { workspace: board.workspace, key: editing && editKey ? editKey : requestKey, action },
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
         if (editing) {
-          const { agent, reason } = z.object({
+          const { agent, reason, effect } = z.object({
             ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]), reason: z.string().optional(),
+            effect: z.enum(["woken", "told", "restarted", "next_start"]).optional().catch(undefined),
           }).parse(response);
+          if (agent === "told" && effect) return "effect:" + effect;
           return agent === "not_told" && reason === "cannot_hear" ? reason : agent;
         }
         if (action.kind === "guidance") {
@@ -365,6 +371,41 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
           })) }),
         );
       }
+      if (action.kind === "continue_now") {
+        const { item } = z.object({ ok: z.literal(true), item: workItem }).parse(response);
+        const revision = item.revision;
+        if (item.id !== action.item || !revision || revision < action.revision) throw new Error("Invalid continuation response");
+        type WorkPages = InfiniteData<{ items: Item[] }>;
+        const detail = key({ ...board, view: "item", item: item.id });
+        const lists = client.getQueriesData<WorkPages>({
+          queryKey: [...accountKey(board), board.workspace],
+          predicate: q => q.queryKey[4] === "work" || q.queryKey[4] === "parts",
+        });
+        // A live move can reach another list before the continuation reply.
+        if ((client.getQueryData<Item>(detail)?.revision ?? 0) > revision ||
+            lists.some(([, data]) => data?.pages.some(page =>
+              page.items.some(row => row.id === item.id && (row.revision ?? 0) > revision)))) return;
+
+        // Only the Board's loaded status list can take a missing row.
+        const contains = (data: WorkPages) => data.pages.some(page => page.items.some(row => row.id === item.id));
+        const destination = key({ ...board, view: "work", filters: { status: item.status } });
+        const loaded = client.getQueryData<WorkPages>(destination);
+        if (loaded?.pages[0] && !contains(loaded)) {
+          const first = loaded.pages[0];
+          client.setQueryData(destination, { ...loaded, pages: [{ ...first, items: [item, ...first.items] }, ...loaded.pages.slice(1)] });
+        }
+        for (const [queryKey, data] of lists) {
+          if (!data || !contains(data)) continue;
+          const filters = queryKey[6] as Request["filters"];
+          const moved = loaded?.pages[0] && filters?.status && filters.status !== item.status;
+          client.setQueryData(queryKey, { ...data, pages: data.pages.map(page => ({
+            ...page, items: moved
+              ? page.items.filter(row => row.id !== item.id)
+              : page.items.map(row => row.id === item.id ? item : row),
+          })) });
+        }
+        client.setQueryData(detail, item);
+      }
       return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
     }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined,
@@ -403,8 +444,11 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
     },
     onError: (error, action) => {
       if (action.kind === "leave") return;
+      if (action.kind === "continue_now" && error instanceof ApiError && [403, 409].includes(error.status)) {
+        onWorkChanged?.(error);
+      }
       if (onWorkChanged && error instanceof ApiError && error.status === 412 &&
-        (action.kind === "start" || action.kind === "assign" || action.kind === "cancel" || action.kind === "resume")) {
+        (action.kind === "start" || action.kind === "assign" || action.kind === "cancel" || action.kind === "resume" || action.kind === "continue_now")) {
         const request = { ...board, item: action.item, view: "item" as const };
         // Live updates can unmount the dialog. Keep the result on the board.
         return read(request, workItem).then(item => {

@@ -54,7 +54,7 @@ impl Case {
     }
 
     async fn confirm_and_wait(&self, body: Value) -> String {
-        let (accepted, v) = Box::pin(confirm(
+        let (accepted, v, _) = Box::pin(confirm(
             &self.state,
             self.p,
             &Uuid::new_v4().to_string(),
@@ -463,6 +463,7 @@ async fn a_rename_after_the_receipt_requires_fresh_permission() {
     assert_eq!(t.remote.lock().unwrap().grant_calls, 0);
 }
 
+mod app_consent;
 mod capacity;
 mod followup;
 mod readback;

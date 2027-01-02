@@ -141,7 +141,9 @@ impl Error {
         if matches!(status.as_u16(), 400 | 422)
             && let Some(field) = problem.errors.iter().find(|e| match context {
                 Some(ResponseContext::Workflow) => workflows::field(&e.field),
-                Some(ResponseContext::Answer) => e.field == "/answer/text",
+                Some(ResponseContext::Answer) => {
+                    matches!(e.field.as_str(), "/answer/text" | "/answer/note")
+                }
                 _ => false,
             })
         {
@@ -201,6 +203,7 @@ impl Error {
             (422, "range_too_large") if matches!(context, Some(ResponseContext::WorkStats)) => {
                 "range_too_large"
             }
+            (409, "stale_fence") => return Self::Changed,
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
             (409, "invalid_state")
@@ -451,6 +454,7 @@ enum Action {
     Answer {
         ask: AskId,
         text: String,
+        note: Option<String>,
     },
     Review {
         ask: AskId,
@@ -497,6 +501,10 @@ enum Action {
     AcceptInvitation {
         invitation: invitations::Id,
         token: zeroize::Zeroizing<String>,
+    },
+    ContinueNow {
+        item: WorkItemId,
+        revision: Revision,
     },
     Resume {
         #[serde(default)]
@@ -771,6 +779,12 @@ struct Connection {
     scopes: Vec<Scope>,
 }
 
+fn known_priority<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<guild_client::contract::work::Priority>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 #[derive(Deserialize, Serialize)]
 struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -790,6 +804,16 @@ struct Item {
     revision: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_before: Option<Timestamp>,
+    #[serde(
+        default,
+        deserialize_with = "known_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
+    priority: Option<guild_client::contract::work::Priority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -824,6 +848,8 @@ struct Item {
     run_id: Option<RunId>,
     #[serde(skip_serializing)]
     paused_run_id: Option<RunId>,
+    #[serde(skip_deserializing)]
+    can_continue_now: bool,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     guidance: Option<guidance::Target>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -839,6 +865,42 @@ struct Item {
     acceptance_criteria: Vec<String>,
     result: Option<Submission>,
     failure: Option<Failure>,
+}
+
+pub(crate) enum Continuation<'a> {
+    Resume(&'a RunId),
+    ClearStart,
+}
+
+pub(crate) fn continuation(
+    status: Status,
+    time_pause: bool,
+    paused_run: Option<&RunId>,
+    not_before: Option<Timestamp>,
+    now: i64,
+) -> Option<Continuation<'_>> {
+    match status {
+        Status::Waiting if time_pause => paused_run.map(Continuation::Resume),
+        Status::Queued if not_before.is_some_and(|at| at.0.as_millisecond() > now) => {
+            Some(Continuation::ClearStart)
+        }
+        _ => None,
+    }
+}
+
+impl Item {
+    fn continuation(&self) -> Option<Continuation<'_>> {
+        if self.revision.is_none() || self.closed_at.is_some() {
+            return None;
+        }
+        continuation(
+            self.status,
+            self.waiting_for.as_ref().is_some_and(|w| w.kind == "time"),
+            self.paused_run_id.as_ref(),
+            self.not_before,
+            chrono::Utc::now().timestamp_millis(),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -1134,7 +1196,13 @@ impl EditWork {
                 )
                 .await
                 {
-                    Ok(_) => "told",
+                    Ok(sent) => {
+                        let mut result = json!({"ok":true,"agent":"told"});
+                        if let Some(effect) = sent.get("effect") {
+                            result["effect"] = effect.clone();
+                        }
+                        return Ok(result);
+                    }
                     Err(Error::Reason(_, "cannot_hear")) => {
                         return Ok(json!({"ok":true,"agent":"not_told","reason":"cannot_hear"}));
                     }
@@ -1628,6 +1696,37 @@ async fn directory_token(state: &AppState) -> Result<DirectoryToken> {
         header: super::secret_header(token)?,
         invalid,
     })
+}
+
+// The pinned client requires a known priority on every row. Only retry an
+// unreadable list with the same agent, workspace and query.
+pub(crate) async fn agent_work_page(
+    state: &AppState,
+    workspace: &WorkspaceId,
+    agent: &AgentId,
+    query: &guild_client::contract::work::WorkItemQuery,
+) -> Result<Page<Value>> {
+    let config = state.guild.as_ref().ok_or(Error::Refused)?;
+    let op = OPERATIONS
+        .iter()
+        .find(|op| op.id == "listWorkItems")
+        .ok_or(Error::Unavailable)?;
+    let path = op.path.replace("{workspace_id}", workspace.as_str());
+    let url = format!("{}{path}", config.url.as_str().trim_end_matches('/'));
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Unavailable)?;
+    let request = Call {
+        name: op.id,
+        request: http
+            .get(url)
+            .header("acting-as", agent.as_str())
+            .query(query),
+        success: op.success(),
+    };
+    let token = directory_token(state).await?;
+    parse(&request.send_directory(&token).await?)
 }
 
 async fn directory_for(
@@ -2182,7 +2281,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Departments => page::<Department>(&bytes),
         View::Members => page::<Member>(&bytes),
         View::Connections => Box::pin(computer::connections(state, person, &bytes)).await,
-        View::Work | View::Parts => page::<Item>(&bytes),
+        View::Work | View::Parts => {
+            let mut page = checked_page::<Item>(&bytes)?;
+            for item in &mut page.items {
+                item.can_continue_now = item.continuation().is_some();
+            }
+            value(page)
+        }
         View::Item => {
             let mut detail = detail(
                 state,
@@ -2242,7 +2347,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .await
                 .ok();
             }
+            detail.can_continue_now = detail.continuation().is_some();
             let mut row = value(&detail)?;
+            if detail.contract.as_ref().is_some_and(|c| {
+                c.state == guild_client::contract::contracts::ContractRunState::Stopped
+            }) && detail.result.is_some()
+                && workflows::require_access(state, person).await.is_ok()
+            {
+                let raw: Value = parse(&bytes)?;
+                workflows::stopped_result(&mut row["result"], &raw["result"]["output"]);
+            }
             row["edit_work"] = json!(edit_work);
             if contract::available(state).await {
                 row["can_mention_agents"] = json!(true);
@@ -2938,6 +3052,53 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 })?,
             )
         }
+        Action::ContinueNow { item, revision } => {
+            let ws = ws.ok_or(Error::Invalid)?;
+            let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(&item)))?
+                .send(state, person)
+                .await?;
+            let current: Item = parse(&bytes)?;
+            if current.id != item {
+                return Err(Error::Unavailable);
+            }
+            if current.revision != Some(revision) {
+                return Err(Error::Changed);
+            }
+            let (mut request, body) = match current.continuation().ok_or(Error::Changed)? {
+                Continuation::Resume(run) => (
+                    call(
+                        state,
+                        "resumeWorkItem",
+                        Some(ws),
+                        Some(Resource::Item(&item)),
+                    )?,
+                    value(Resume {
+                        run_id: Some(run.clone()),
+                        note: String::new(),
+                    })?,
+                ),
+                Continuation::ClearStart => (
+                    call(
+                        state,
+                        "updateWorkItem",
+                        Some(ws),
+                        Some(Resource::Item(&item)),
+                    )?
+                    .at_revision(revision)?,
+                    json!({"not_before":null}),
+                ),
+            };
+            request.request = request
+                .request
+                .header("Idempotency-Key", key.to_string())
+                .json(&body);
+            let mut updated: Item = parse(&request.send(state, person).await?)?;
+            if updated.id != item {
+                return Err(Error::Unavailable);
+            }
+            updated.can_continue_now = updated.continuation().is_some();
+            return Ok(json!({"ok":true,"item":updated}));
+        }
         Action::Resume {
             item,
             run,
@@ -2978,15 +3139,29 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 })?,
             )
         }
-        Action::Answer { ask, text: message } => (
-            call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
-            value(AnswerAsk {
-                answer: Answer::Question {
-                    text: text(message, 20000)?,
-                },
-                usage: None,
-            })?,
-        ),
+        Action::Answer {
+            ask,
+            text: message,
+            note,
+        } => {
+            let note = note
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| text(s, 2000))
+                .transpose()?;
+            if note.is_some() {
+                workflows::require_access(state, person).await?;
+            }
+            (
+                call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
+                value(AnswerAsk {
+                    answer: Answer::Question {
+                        text: text(message, 20000)?,
+                        note,
+                    },
+                    usage: None,
+                })?,
+            )
+        }
         Action::Review {
             ask,
             approve,
@@ -3288,6 +3463,30 @@ mod contract_tests {
                 assert_eq!(seen.load(Ordering::SeqCst), 1, "{method} {status}");
             }
         }
+    }
+
+    #[test]
+    fn board_work_preserves_priority_for_the_queue() {
+        let item: Item = serde_json::from_value(json!({
+            "id":"wrk_00000000000000000000000001","key":"T-1","title":"Read","goal":"Read",
+            "originator":"mem_00000000000000000000000001","status":"queued","priority":"high",
+            "holds":["capacity"],"blocked_by":[],"acceptance_criteria":[]
+        }))
+        .unwrap();
+        assert_eq!(json!(item)["priority"], "high");
+    }
+
+    #[test]
+    fn board_work_omits_unfamiliar_priority_without_losing_the_page() {
+        let item = json!({
+            "id":"wrk_00000000000000000000000001","key":"T-1","title":"Read","goal":"Read",
+            "originator":"mem_00000000000000000000000001","status":"queued","priority":"future_kind",
+            "holds":["capacity"],"blocked_by":[],"acceptance_criteria":[]
+        });
+        let bytes = serde_json::to_vec(&json!({"items":[item]})).unwrap();
+        let page = page::<Item>(&bytes).unwrap();
+        assert_eq!(page["items"][0]["key"], "T-1");
+        assert!(page["items"][0].get("priority").is_none());
     }
 
     #[test]

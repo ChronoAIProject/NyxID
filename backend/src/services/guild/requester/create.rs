@@ -169,6 +169,8 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     }
     let part = request.part.as_ref();
     Ok(CreateWorkItem {
+        blocker_failed: None,
+        on_failure: None,
         checks_id: None,
         participants: vec![],
         title,

@@ -18,6 +18,7 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import { AssistantLink } from "@/components/assistant/blocks/assistant-link";
 import { assistantModalLinkTarget } from "@/lib/assistant/assistant-link-target";
+import { isInlineLinkCandidate } from "../../../../../shared/autolinkPunctuation";
 import { useSmoothReveal } from "@/hooks/use-smooth-reveal";
 import { splitStableMarkdown } from "@/lib/assistant/markdown-stream";
 import { parseNyxBotHandoff } from "@/schemas/nyxbot-handoff";
@@ -153,6 +154,19 @@ function remarkSafeModelContent() {
         candidate.type = "text";
         return;
       }
+      if (candidate.type === "inlineCode" && !insideLink && typeof window !== "undefined") {
+        const value = candidate.value ?? "";
+        if (!isInlineLinkCandidate(value)) return;
+        const target = assistantModalLinkTarget(value, window.location.origin);
+        if (target) {
+          Object.assign(candidate, {
+            type: "link",
+            url: target.href,
+            children: [{ type: "text", value: target.kind === "connect" ? target.href : value }],
+          });
+        }
+        return;
+      }
       if (candidate.type === "image" && insideLink) {
         Object.assign(candidate, {
           type: "emphasis",
@@ -164,7 +178,7 @@ function remarkSafeModelContent() {
         });
         return;
       }
-      const childrenInsideLink = insideLink || candidate.type === "link";
+      const childrenInsideLink = insideLink || candidate.type === "link" || candidate.type === "linkReference";
       candidate.children?.forEach((child) => visit(child, childrenInsideLink));
     }
 

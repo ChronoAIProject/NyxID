@@ -431,6 +431,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
     if service.identity_include_principal {
         projection["identity_include_principal"] = json!(true);
     }
+    if service.identity_include_client {
+        projection["identity_include_client"] = json!(true);
+    }
     if let Some(issuer) = &service.identity_token_issuer {
         projection["identity_token_issuer"] = json!(issuer);
     }
@@ -948,6 +951,29 @@ impl CatalogCmaGateway {
         }
     }
 
+    /// Only the fixed owner quota read for a browser reviewing a creation.
+    pub(super) async fn creation_quota(&self, owner: &str) -> crate::errors::AppResult<Value> {
+        let (response, _) = self
+            .exchange(
+                owner,
+                reqwest::Method::GET,
+                &["api", "v1", "account", "quota"],
+                None,
+                &[],
+                None,
+                None,
+                &super::identity_service::PrincipalClaims::person(),
+            )
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        bounded_body(response)
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)
+    }
+
     async fn resolve(&self, owner_id: &str) -> CmaResult<(DownstreamService, User, Url)> {
         let owner = self
             .db
@@ -1133,7 +1159,7 @@ impl CatalogCmaGateway {
                 .revalidate(state)
                 .await
                 .map_err(|_| CmaGatewayError::Forbidden)?;
-            PrincipalClaims::Person
+            PrincipalClaims::person()
         } else if let Some((chat, _)) = &self.native_authority {
             PrincipalClaims::authenticated(
                 &crate::mw::auth::AuthMethod::ApiKey,
@@ -1214,7 +1240,10 @@ impl CatalogCmaGateway {
         let (service, owner, base) = self.resolve(owner_id).await?;
         let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
-        if matches!(caller, super::identity_service::PrincipalClaims::Person) {
+        if matches!(
+            caller,
+            super::identity_service::PrincipalClaims::Person { .. }
+        ) {
             if !service.identity_include_principal || self.watch_authority.is_some() {
                 return Err(CmaGatewayError::ConfigurationRequired);
             }
@@ -1256,7 +1285,11 @@ impl CatalogCmaGateway {
             .request(method.clone(), url.clone())
             .timeout(Duration::from_secs(20))
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-NyxID-Identity-Token", assertion.as_str());
+            .header(
+                "X-NyxID-Identity-Token",
+                super::proxy_service::sensitive_header_value(assertion.as_str())
+                    .map_err(|_| CmaGatewayError::ConfigurationRequired)?,
+            );
         if service.identity_propagation_mode == "both" {
             for (name, value) in
                 &super::identity_service::build_identity_headers(&principal, &service)
@@ -1478,21 +1511,7 @@ fn catalog_http_error(
 }
 
 fn validated_base(raw: &str) -> CmaResult<Url> {
-    if raw.len() > 2048 {
-        return Err(CmaGatewayError::ConfigurationRequired);
-    }
-    let url = Url::parse(raw).map_err(|_| CmaGatewayError::ConfigurationRequired)?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(CmaGatewayError::ConfigurationRequired);
-    }
-    Ok(url)
+    super::proxy_destination::signed_service_base(raw).ok_or(CmaGatewayError::ConfigurationRequired)
 }
 
 fn endpoint_url(base: &Url, segments: &[&str], cursor: Option<&str>) -> CmaResult<Url> {
@@ -3956,7 +3975,17 @@ mod tests {
         assert_ne!(digest, catalog_execution_fingerprint(&changed));
         changed = original.clone();
         changed.identity_include_principal = true;
-        assert_ne!(digest, catalog_execution_fingerprint(&changed));
+        let principal = catalog_execution_fingerprint(&changed);
+        assert_ne!(digest, principal);
+        let mut row = bson::to_document(&changed).unwrap();
+        for enabled in [false, true] {
+            row.insert("identity_include_client", enabled);
+            let service = bson::from_document(row.clone()).unwrap();
+            assert_eq!(
+                catalog_execution_fingerprint(&service) != principal,
+                enabled
+            );
+        }
         changed = original.clone();
         changed.identity_jwt_audience = Some("other-audience".into());
         assert_ne!(digest, catalog_execution_fingerprint(&changed));

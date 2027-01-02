@@ -57,6 +57,16 @@ pub(crate) async fn create(
                     answer(Reply::InvalidToken)
                 }
             })?;
+        // Caller tokens have one app-owned issuance path, fenced by their
+        // binding. They cannot be presented as another client's body token.
+        if auth
+            .token_jti
+            .as_deref()
+            .and_then(oauth_broker_service::caller::binding_hash)
+            .is_some()
+        {
+            return Err(answer(Reply::InvalidToken));
+        }
         let selection = keys::Selection {
             name: input.name,
             description: input.description,

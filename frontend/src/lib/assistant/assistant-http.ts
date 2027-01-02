@@ -1,3 +1,4 @@
+import { afterPress } from "@/lib/app-access-after-press";
 import { apiErrorBody } from "@/lib/api-error";
 import { markConnectionLost, markConnectionOk } from "@/lib/assistant/connection-state";
 import { ApiError, apiUrl, buildFetchConfig } from "@/lib/api-client";
@@ -18,6 +19,8 @@ const DEAD_SESSION_CODES = new Set([1001, 2000, 2001, 2002]);
 type AssistantMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface AssistantHttpRequest {
+  /** Only the person's explicit app approval can start foreground access retries. */
+  readonly appApproval?: boolean | ((delivered: boolean) => void);
   /** Explicit CMA adapter opt-in; never inferred from a response body. */
   readonly errorFormat?: "cma";
   readonly apiBaseUrl?: string;
@@ -128,12 +131,26 @@ async function withNetworkError<T>(
   }
 }
 
-export async function assistantHttp(
+export function assistantHttp(
   endpoint: string,
   options: AssistantHttpRequest = {},
 ): Promise<Response> {
-  options.authorityGuard?.();
   const identityRevision = getAssistantIdentityRevision();
+  const request = sendAssistantRequest(endpoint, options, identityRevision);
+  if (options.appApproval && !options.apiBaseUrl) {
+    const approval = request.then(response => identityRevision === getAssistantIdentityRevision() ? response : undefined);
+    const delivery = afterPress(approval, options.signal);
+    if (typeof options.appApproval === "function") void delivery.then(options.appApproval);
+  }
+  return request;
+}
+
+async function sendAssistantRequest(
+  endpoint: string,
+  options: AssistantHttpRequest,
+  identityRevision: number,
+): Promise<Response> {
+  options.authorityGuard?.();
   const method = options.method ?? "GET";
   const startedAt = Date.now();
   const engine = endpoint.startsWith("/assistant/direct/") ? "direct" : endpoint.startsWith("/assistant/nyxagent/") ? "nyxagent" : "unknown";

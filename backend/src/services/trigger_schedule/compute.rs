@@ -178,7 +178,10 @@ fn cron_occurrence(
     Ok(None)
 }
 
-fn resolve_wall_time(zone: Tz, local: chrono::NaiveDateTime) -> AppResult<DateTime<Utc>> {
+pub(crate) fn resolve_wall_time(
+    zone: Tz,
+    local: chrono::NaiveDateTime,
+) -> AppResult<DateTime<Utc>> {
     if let Some(instant) = zone.from_local_datetime(&local).earliest() {
         return Ok(instant.with_timezone(&Utc));
     }
