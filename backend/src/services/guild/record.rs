@@ -42,6 +42,10 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         }
         (crate::models::workspace_template::COLLECTION_NAME, "template") => "template",
         (crate::models::workspace_template::COLLECTION_NAME, "vacancies") => "vacancies",
+        (
+            crate::models::workspace_template::COLLECTION_NAME,
+            crate::services::assistant_workspaces::setup::templates::role::PHASE,
+        ) => phase,
         (crate::models::workspace_proposal::COLLECTION_NAME, "proposal") => "proposal",
         (crate::models::guild_review::COLLECTION_NAME, "pending") => "review",
         (crate::models::guild_review::COLLECTION_NAME, "decided")

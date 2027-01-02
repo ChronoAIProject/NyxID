@@ -299,9 +299,14 @@ async fn last_look() {
             .is_none()
     );
     let mut context = String::new();
-    Box::pin(comments::attach(&row, &session.directory, &mut context))
-        .await
-        .unwrap();
+    Box::pin(comments::attach(
+        &row,
+        &session.directory,
+        &mut context,
+        limits::MAX_INPUT_BYTES,
+    ))
+    .await
+    .unwrap();
     assert!(context.contains("Another opinion") && context.contains(r#""type":"agent""#));
     assert!(!context.contains("Do not echo"));
     add(4, "Use 11:00");
@@ -323,9 +328,14 @@ async fn last_look() {
     review.received(&state, &thread).await.unwrap();
     let current = store::owned(db, &row).await.unwrap();
     let mut next = String::new();
-    Box::pin(comments::attach(&current, &session.directory, &mut next))
-        .await
-        .unwrap();
+    Box::pin(comments::attach(
+        &current,
+        &session.directory,
+        &mut next,
+        limits::MAX_INPUT_BYTES,
+    ))
+    .await
+    .unwrap();
     assert!(next.contains("After the final look") && !next.contains("Use 11:00"));
     assert_eq!(driver.starts.load(SeqCst), 1);
     assert_eq!(driver.steers.load(SeqCst), 0);
@@ -501,9 +511,14 @@ async fn finish_with_discussion(last: LastRead) {
                 assert_eq!(current.comment_heads[0].item, held.item);
                 assert_eq!(current.comment_heads[0].reviewed, Some(id("cmt")));
                 let mut later = String::new();
-                Box::pin(comments::attach(&current, &session.directory, &mut later))
-                    .await
-                    .unwrap();
+                Box::pin(comments::attach(
+                    &current,
+                    &session.directory,
+                    &mut later,
+                    limits::MAX_INPUT_BYTES,
+                ))
+                .await
+                .unwrap();
                 assert!(later.contains("After the last look") && later.contains("Peer update"));
                 assert!(!later.contains("Pickup is at 11:00"));
                 assert_eq!(driver.starts.load(SeqCst), 1);
@@ -551,7 +566,7 @@ async fn a_failed_read_admits_the_turn_without_advancing_a_discussion_or_ignorin
                 assert_eq!(driver.starts.load(SeqCst), 1);
                 assert!(stub.finishes.lock().unwrap().is_empty());
                 let mut next = String::new();
-                comments::attach(&row, &session.directory, &mut next)
+                comments::attach(&row, &session.directory, &mut next, limits::MAX_INPUT_BYTES)
                     .await
                     .unwrap();
                 assert!(next.contains("Still unread"));
@@ -634,9 +649,14 @@ async fn participation() {
     d.withdraw_after_read.store(true, SeqCst);
     let read = async |run: &Run| {
         let mut text = String::new();
-        let heads = Box::pin(comments::attach(run, &session.directory, &mut text))
-            .await
-            .unwrap();
+        let heads = Box::pin(comments::attach(
+            run,
+            &session.directory,
+            &mut text,
+            limits::MAX_INPUT_BYTES,
+        ))
+        .await
+        .unwrap();
         (text, heads)
     };
     assert!(read(&held).await.0.is_empty());

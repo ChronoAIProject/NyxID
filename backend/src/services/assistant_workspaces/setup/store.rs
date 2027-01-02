@@ -177,17 +177,88 @@ pub(super) async fn open(
     let row = state.db.collection::<Proposal>(COLLECTION_NAME)
         .find_one(doc!{"user_id":&head.user_id,"proposal_id":&head.id,"phase":"proposal","generation":version})
         .await?.ok_or(Error::Missing)?;
-    let payload = unseal(state, &row).await?;
     if row.conversation_id != head.conversation_id
         || row.turn_id != head.turn_id
         || row.draft_expires_at.unwrap_or(row.expires_at)
             != head.draft_expires_at.unwrap_or(head.expires_at)
-        || digest(&row, &payload) != row.digest
         || (version == head.generation && head.digest != row.digest)
     {
         return Err(Error::Unavailable);
     }
+    let mut payload = version_payload(state, &row).await?;
+    if let Some(links) = payload.as_object_mut().and_then(|p| p.remove("role_links")) {
+        if head.creation.is_none() {
+            return Err(Error::Unavailable);
+        }
+        if templates::role::restore(state, &row.user_id, &links, &mut payload).await?
+            && digest(&row, &payload) != row.digest
+        {
+            return Err(Error::Unavailable);
+        }
+    }
     Ok((row, payload))
+}
+
+async fn version_payload(state: &AppState, row: &Proposal) -> Result<Value> {
+    let mut payload = unseal(state, row).await?;
+    let fields = payload.as_object_mut().ok_or(Error::Unavailable)?;
+    if let Some(binding) = fields.remove("role_binding") {
+        if !fields.contains_key("role_links")
+            || binding != digest(row, &json!([row.digest, payload]))
+        {
+            return Err(Error::Unavailable);
+        }
+    } else if fields.contains_key("role_links") || digest(row, &payload) != row.digest {
+        return Err(Error::Unavailable);
+    }
+    Ok(payload)
+}
+
+pub(super) async fn link_role(
+    state: &AppState,
+    head: &Proposal,
+    reference: &str,
+    text: &str,
+    role: &str,
+) -> Result<Vec<(String, bson::Binary)>> {
+    let mut versions = state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find(doc! {"user_id":&head.user_id, "proposal_id":&head.id, "phase":"proposal"})
+        .await?;
+    let mut changes = vec![];
+    let mut current = false;
+    while let Some(mut row) = versions.try_next().await? {
+        let mut payload = version_payload(state, &row).await?;
+        let mut paths = Vec::new();
+        for path in ["/plan/agents", "/template/plan/agents"] {
+            let Some(agents) = payload.pointer_mut(path).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for (i, agent) in agents.iter_mut().enumerate() {
+                if agent["ref"] == reference && agent["instructions"] == text {
+                    if path == "/plan/agents" {
+                        agent
+                            .as_object_mut()
+                            .ok_or(Error::Unavailable)?
+                            .remove("instructions");
+                        current |= row.generation == head.generation && row.digest == head.digest;
+                    } else {
+                        agent["instructions"] = json!("");
+                    }
+                    paths.push(format!("{path}/{i}"));
+                }
+            }
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        payload["role_links"][role] = json!(paths);
+        payload["role_binding"] = json!(digest(&row, &json!([row.digest, payload])));
+        seal(state, &mut row, &payload).await?;
+        changes.push((row.id, row.sealed.ok_or(Error::Unavailable)?));
+    }
+    current.then_some(changes).ok_or(Error::Changed)
 }
 
 // A stand-alone, short-lived intent has no mutable creation head.

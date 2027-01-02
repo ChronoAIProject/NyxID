@@ -1544,9 +1544,10 @@ In `nyxid__draft_workspace`, set the requested fields on each hire in
 `plan.agents`. For “only I may give it work”, use `access: "owner"`.
 The other choices are `department` and `workspace` (default). Set `tools` to
 `off` (receive work only, the default), `read` or `read_and_create`.
-The person can change either choice with **Edit access** before confirming
-the team in one click. The owner pays for the work. Seal the reviewed
-assignment and tools with the plan.
+The person can change either choice with **Edit access** before confirming.
+Offer one click for the team only if the plan has no private instructions.
+The owner pays for the work. Seal the reviewed assignment and tools with
+the plan.
 When preparing and saving a hire, check support for the requested choices
 alongside hire support. Each step reads fresh replica and activation records
 once for these checks, including when only the assignment scope was proposed.
@@ -1556,7 +1557,8 @@ for each department specialist with the same `ref`, even after a rename or
 change of duties. Omit both fields in `nyxid__revise_workspace`. The owner reviews
 the choices again on the revised card. An edit cannot silently drop a tool choice.
 Changing access or tools alone keeps the receipt for the same ordered
-identities, duties and destinations.
+identities, duties and destinations. Editing private instructions ends app
+tracking of the revised plan.
 Declining records a stopped receipt. A return link stays in the sealed
 review and requires the active submitting client's exact registered URI
 both at submission and when the person chooses to return.
@@ -1631,10 +1633,11 @@ the agent, its shares and its grants unchanged. If the candidate becomes
 disabled or archived, the person can decline the draft but cannot confirm
 it. A connected app can propose only department hires here.
 
-The signed-in person confirms the team and appointment together. Pin the
-workspace revision, incumbent ID and any displayed name in the sealed
-review. Recheck membership, role, destination and the reviewed registration
-before applying. For personal specialists wait for the share to become
+Without private role instructions the signed-in person confirms the team
+and appointment together. Pin the workspace revision, incumbent ID and
+any displayed name in the sealed review. Recheck membership, role,
+destination and the reviewed registration before applying. For personal
+specialists wait for the share to become
 active with `read_and_create`. Appoint the exact agent with the reviewed
 revision and acknowledgement of full workspace visibility. The worker
 checks permission to start new work before writing the appointment.
@@ -1667,6 +1670,22 @@ jobs exceeding 240 characters require fleet support for
 step. A loss of support blocks dispatch and uses the normal temporary
 retry window. If it persists, resume the paused job after support returns.
 Starting the goal sends only `goal` as the work request.
+
+A plan can include `agents[].instructions` for a new specialist or an
+existing personal specialist. Apply the department text rules with a
+limit of 1–8,000 characters and the stricter visibility check for apps
+and agents. Require `assistant:workspace-role-instructions-v1` across
+serving replicas. The owner reviews the complete text in the version
+bound by the digest and confirms each agent separately, including hires.
+Keep it out of the app receipt, agent profile and public share description.
+
+Seal the text and its digest in `workspace_templates` under phase
+`role_instructions`. Key revisions by owner, agent, workspace and the
+share generation at consent. Commit the row with the share and setup
+receipt. Clearing the text records an empty revision. Earlier runs keep
+their original revision until the share ends. Ending a share also clears
+the instructions kept with its request. Account erasure removes all rows.
+Export includes template metadata only.
 
 The team contains 1–32 agents. An existing specialist from the organization
 that owns the workspace may join that team's proposal. An unavailable
@@ -1909,6 +1928,15 @@ up to 16. Use creates an independent snapshot with empty roles.
 Skip unfilled roles at creation. Defer departments with an unfilled lead
 and preserve their intended membership in the private role list. Computer
 roles require computers. Offer new specialists only for other roles.
+
+On a page or chat revision, match the role by `ref` to the previous sealed
+vacancy. A separate hire matches the saved vacancy by reference, job and
+department, or by reference and job for a vacant coordinator. Only a newly
+selected `new_specialist` inherits omitted instructions. The owner reviews
+the full text and can edit or clear it before confirming access. Leave
+text over 8,000 characters unapplied and offer it in the editor for
+shortening. Vacancies saved without text have no default.
+
 All agent choices, services, machine access and sharing decisions belong
 to the person in ordinary setup. Changing or deleting a template never
 changes the resulting drafts or workspaces.
@@ -3332,6 +3360,20 @@ ends. Older creation records without `source_event` use its default of
 false. Omit the note for event turns, follow-ups, parts and other creators.
 Goal text never supplies this fact. The note grants no permissions and
 does not replace an approval.
+
+For a personal specialist, include the reviewed private instructions in
+`work.role_guidance` beside `department_guidance`. Use the revision for
+the run's original share across resumes, automatic repeats, corrections and
+child results. If the share ends and the owner shares the same specialist
+again, a new claim uses the new share's instructions. This text applies
+only to that agent's work in that workspace.
+Private chats and other workspaces do not receive it. Both kinds of
+guidance are subject to NyxID rules and grant no service, operation, tool
+or spending authority.
+Omit private role text from the stored conversation event. Count the
+complete escaped text, heading and separators toward the 96 KiB input
+limit before shortening child results or omitting a previous answer from
+a correction. Fail an oversized input without truncating the instructions.
 
 From the claim briefing, include answered questions, reviews, routing and
 decisions for the held item in answer order, newest last. Quote the answer

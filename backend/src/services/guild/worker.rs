@@ -41,7 +41,7 @@ use guild_client::{
     },
 };
 pub(crate) use input::ClaimInput;
-pub(super) use input::{Correction, creator_hash};
+pub(super) use input::{Continuation, Correction, creator_hash};
 use mongodb::{
     Database,
     bson::{self, DateTime, Document, doc},

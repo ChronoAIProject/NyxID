@@ -4301,7 +4301,13 @@ async fn begin_owner_turn_with_handoff(
         // New group messages addressed to this member; its reply
         // is posted to the group.
         TurnOrigin::Group => ("group", start.text.clone()),
-        TurnOrigin::Trigger => ("event", start.text.clone()),
+        TurnOrigin::Trigger => (
+            "event",
+            worker
+                .and_then(|claim| claim.recorded_input.as_ref())
+                .unwrap_or(&start.text)
+                .clone(),
+        ),
         TurnOrigin::User | TurnOrigin::Channel => {
             // An owner's message resets the event-turn guard; a guest's does not.
             if !start.guest {

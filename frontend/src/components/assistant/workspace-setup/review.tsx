@@ -99,13 +99,18 @@ function Grants({ access, title, selectedSkillIds }: {
   </>;
 }
 
-function AgentDetails({ agent }: { agent: ResolvedAgent }) {
+function AgentDetails({ agent, instructions }: { agent: ResolvedAgent; instructions?: string }) {
   const { sharing, organization } = agent;
   return <>
     <p dir="auto" className="whitespace-pre-wrap type-body text-foreground">{sharing?.description ?? agent.job}</p>
     {(agent.kind === "connected" || (sharing && !sharing.show_model && !sharing.show_skills)) && <p className="type-secondary text-muted-foreground">
       {t("Workspace members will see this description. The model and skill names stay private.")}
     </p>}
+    {instructions && <>
+      <h4 className="type-secondary-emphasis text-foreground">{t("Private instructions for this workspace")}</h4>
+      <p dir="auto" className="whitespace-pre-wrap type-body text-foreground [overflow-wrap:anywhere]">{instructions}</p>
+    </>}
+    {agent.instructions_too_long && <p className="type-secondary text-ask">{t("Template instructions are too long. Shorten them to 8,000 characters to use them.")}</p>}
     {organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
     {!!organization?.unavailable_skills?.length && <p>{t("Skills unavailable in workspaces")} · {organization.unavailable_skills.join(", ")}</p>}
     {agent.kind === "connected" && agent.id && <p className="type-secondary">{t("Agent key ID")} · <bdi>{agent.id}</bdi></p>}
@@ -145,7 +150,14 @@ export function HireTools({ value, choose }: { value: HireToolChoice; choose?: (
   </div>;
 }
 
-export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
+function confirmation(agent: ResolvedAgent, planned: PlanAgent): Change {
+  return { agent_ref: agent.ref, ...(planned.instructions && { confirm_instructions: true }),
+    ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) };
+}
+
+export function TeamAccess({ card, owner, confirm, pending, review }: {
+  card: Proposal; owner: string; confirm?: (change: Change) => void; pending?: boolean; review?: boolean;
+}) {
   const agents = new Map(card.agents.map(agent => [agent.ref, agent]));
   return <ol aria-label={t("Access by agent")} className="divide-y divide-line border-y border-line [overflow-wrap:anywhere]">
     {card.plan.agents.map(planned => {
@@ -164,7 +176,7 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
             : agent.owner.type === "workspace" ? t("The workspace")
             : agent.owner.name ? t("Another member ({{name}})", { name: agent.owner.name }) : t("Another member")}
         </p>}
-        <AgentDetails agent={agent} />
+        <AgentDetails agent={agent} instructions={planned.instructions} />
         {agent.appointment && <>
           <p className="type-body-strong text-foreground">{agent.appointment.replaces
             ? t("{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.", {
@@ -201,6 +213,11 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
           <div className="min-w-0 grow basis-64"><Grants title={t("Existing access")} access={agent.existing} /></div>
           <div className="min-w-0 grow basis-64"><Grants title={t("Requested access")} access={agent.added} selectedSkillIds={planned.skill_ids} /></div>
         </div>}
+        {confirm && agent.ready && (card.confirmed_agents.includes(agent.ref)
+          ? <p className="type-secondary text-done">{t("Confirmed")}</p>
+          : <DecisionButton review={review} disabled={pending} onClick={() => confirm(confirmation(agent, planned))}>
+            <ShieldCheck />{t("Confirm access")}
+          </DecisionButton>)}
       </li>;
     })}
   </ol>;
@@ -214,6 +231,7 @@ export function Review({ scope, card, agent, submit, edit, pending, error }: {
   const mode = form.watch("mode");
   const access = form.watch("access");
   const changed = (!!mode && mode !== agent.mode) || access !== (agent.access ?? "owner");
+  const planned = card.plan.agents.find(a => a.ref === agent.ref)!;
   const confirmed = card.confirmed_agents.includes(agent.ref);
   const role = card.open_roles?.find(r => r.ref === agent.ref);
   if (role) return <>
@@ -228,7 +246,7 @@ export function Review({ scope, card, agent, submit, edit, pending, error }: {
       <span>{agent.name}<span className="block type-secondary text-muted-foreground">{kindName(agent.kind)}</span></span>
     </SheetTitle>
     {agent.sharing && <h3 className="mt-3 type-secondary-emphasis">{t("Workspace description")}</h3>}
-    <div className="my-3 space-y-2"><AgentDetails agent={agent} /></div>
+    <div className="my-3 space-y-2"><AgentDetails agent={agent} instructions={planned.instructions} /></div>
     {!agent.ready && <Blocked agent={agent} />}
     {agent.kind === "cma" ? <div className="space-y-3 type-body">
       {agent.cma_preset && <CmaTerms preset={agent.cma_preset} />}
@@ -242,7 +260,7 @@ export function Review({ scope, card, agent, submit, edit, pending, error }: {
       <h3 className="type-section-heading">{t("Requested access")}</h3>
       {submit && edit && <Button variant="text" onClick={edit} disabled={pending || changed}><Pencil />{t("Edit")}</Button>}
     </div>
-    <Grants access={agent.added} selectedSkillIds={card.plan.agents.find(a => a.ref === agent.ref)?.skill_ids} />
+    <Grants access={agent.added} selectedSkillIds={planned.skill_ids} />
     {agent.sharing?.tools === "read_and_create" && <Fact icon={Users} label={t("Work in this workspace")}>
       {t("This agent will be able to create work for others in this workspace.")}
     </Fact>}
@@ -266,7 +284,7 @@ export function Review({ scope, card, agent, submit, edit, pending, error }: {
         {changed ? <Button disabled={pending} onClick={() => submit({ plan: { ...card.plan,
           agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, ...(mode && { mode }), ...(card.can_choose_access && { access }) } : a),
         } })}>{t("Save new draft")}</Button>
-          : !confirmed && agent.ready && <DecisionButton review={scope.review} disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
+          : !confirmed && agent.ready && <DecisionButton review={scope.review} disabled={pending} onClick={() => submit(confirmation(agent, planned))}>
             <ShieldCheck />{agent.kind === "cma" ? t("Confirm team choice") : agent.organization ? t("Approve publication") : t("Confirm access")}
           </DecisionButton>}
       </div>
