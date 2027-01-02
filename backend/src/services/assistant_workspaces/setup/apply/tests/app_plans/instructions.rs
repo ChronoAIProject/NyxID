@@ -500,6 +500,46 @@ async fn hire_revision_offers_a_new_vacancy_match_and_respects_owner_edits() {
 }
 
 #[tokio::test]
+async fn template_revisions_report_the_saved_offer_without_repeating_its_text() {
+    use crate::services::assistant_workspaces::setup::tests::flag;
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let content = json!({"plan":{"name":"Studio","key_prefix":"ST","coordinator":"chief",
+        "agents":[{"ref":"chief","kind":"nyxbot","title":"Lead","job":"Coordinate"},
+            {"ref":"writer","kind":"specialist","title":"Writer","job":"Write","instructions":SAVED}],
+        "departments":[]}});
+    let preview = template(&f, person, json!({"action":"preview","content":content}))
+        .await
+        .unwrap();
+    let saved = template(&f, person, save_template(&preview)).await.unwrap();
+    let draft = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"template_id":saved["template_id"],"version":1}),
+    ))
+    .await
+    .unwrap();
+    let id = proposal_id(&draft);
+    let mut card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let mut plan = card["plan"].clone();
+    plan.as_object_mut().unwrap().remove("goal");
+    plan["agents"][1]["kind"] = json!("new_specialist");
+    plan["agents"][1]["name"] = json!("Writer");
+    for _ in 0..2 {
+        let args = json!({"proposal_id":id,"version":card["version"],
+            "digest":card["digest"],"plan":plan});
+        let reply = Box::pin(propose(&f.state, &f.chat, "revise_workspace", &args))
+            .await
+            .unwrap();
+        assert_eq!(reply["saved_instructions_offered"], json!(["writer"]));
+        assert!(!reply.to_string().contains("checklist"));
+        card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+        assert_eq!(card["plan"]["agents"][1]["instructions"], SAVED);
+    }
+}
+
+#[tokio::test]
 async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
     use crate::models::{guild_share, workspace_template};
     use crate::services::{assistant_nyxagent, assistant_workspaces::setup::tests::flag};
@@ -555,6 +595,10 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
     assert_eq!(card["agents"][2]["instructions_too_long"], true);
     let mut plan = card["plan"].clone();
     plan["agents"][2]["instructions"] = json!("Read each heading.");
+    plan["agents"][1]["ref"] = json!("author");
+    plan["agents"][2]["ref"] = json!("proofreader");
+    plan["agents"][2]["name"] = json!("Proofreader");
+    plan["agents"].as_array_mut().unwrap().swap(1, 2);
     let card = signed(&f, person, id, edit(&card, plan)).await.unwrap();
     for agent in card["plan"]["agents"].as_array().unwrap() {
         signed(&f, person, id, confirm_agent(&card, agent))
@@ -666,7 +710,8 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
             text
         );
         if version > 1 {
-            assert_eq!(payload["plan"]["agents"][1]["instructions"], text);
+            let index = if version == head.generation { 2 } else { 1 };
+            assert_eq!(payload["plan"]["agents"][index]["instructions"], text);
         }
     }
     guild::registration::withdraw(
@@ -686,7 +731,7 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
     }
     let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
     assert_eq!(
-        card["plan"]["agents"][2]["instructions"],
+        card["plan"]["agents"][1]["instructions"],
         "Read each heading."
     );
     guild::registration::departed(db, &f.owner, &share.workspace_id.try_into().unwrap())
@@ -696,6 +741,8 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
     for version in 1..=head.generation {
         let (_, payload) = store::open(&f.state, &head, version).await.unwrap();
         assert_eq!(payload["template"]["plan"]["agents"][2]["instructions"], "");
-        assert!(payload["plan"]["agents"][2].get("instructions").is_none());
+        for agent in payload["plan"]["agents"].as_array().unwrap() {
+            assert!(agent.get("instructions").is_none());
+        }
     }
 }
