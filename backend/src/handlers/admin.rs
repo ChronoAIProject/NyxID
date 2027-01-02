@@ -1906,6 +1906,8 @@ pub struct CreateOAuthClientRequest {
 pub struct UpdateOAuthClientRequest {
     pub organization_directory_enabled: Option<bool>,
     pub client_key_renewal_enabled: Option<bool>,
+    pub caller_service_id: Option<String>,
+    pub binding_idle_days: Option<i32>,
     pub identity_event_url: Option<String>,
     #[serde(
         default,
@@ -1962,6 +1964,8 @@ impl OAuthClientListQuery {
 pub struct OAuthClientResponse {
     pub organization_directory_enabled: bool,
     pub client_key_renewal_enabled: bool,
+    pub caller_service_id: Option<String>,
+    pub binding_idle_days: i32,
     pub identity_event_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_event_secret: Option<zeroize::Zeroizing<String>>,
@@ -2134,6 +2138,8 @@ fn oauth_client_response(
         delegation_scopes: client.delegation_scopes,
         organization_directory_enabled: client.organization_directory_enabled,
         client_key_renewal_enabled: client.client_key_renewal_enabled,
+        caller_service_id: client.caller_service_id.clone(),
+        binding_idle_days: client.binding_idle_days,
         identity_event_url: client.identity_event_url,
         identity_event_secret: None,
         first_party_management: client.first_party_management,
@@ -2524,6 +2530,8 @@ pub async fn update_oauth_client(
     let privileged = body.first_party_management.is_some()
         || body.organization_directory_enabled.is_some()
         || body.client_key_renewal_enabled.is_some()
+        || body.caller_service_id.is_some()
+        || body.binding_idle_days.is_some()
         || body.identity_event_url.is_some();
     let identity_event_secret = body
         .identity_event_url
@@ -2532,6 +2540,13 @@ pub async fn update_oauth_client(
         .map(|_| zeroize::Zeroizing::new(crate::crypto::token::generate_random_token()));
     let settings = if privileged {
         super::login_client_context::require_first_party_human(&auth_user)?;
+        if (body.caller_service_id.is_some() || body.binding_idle_days.is_some())
+            && auth_user.session_id.is_none()
+        {
+            return Err(AppError::Forbidden(
+                "A first-party admin session is required".into(),
+            ));
+        }
         let actor = audit_service::AuditActor::from_auth_user(&auth_user);
         let intent = audit_service::required::intent(
             Some(&actor),
@@ -2542,6 +2557,8 @@ pub async fn update_oauth_client(
                 "first_party_management": body.first_party_management,
                 "organization_directory_enabled": body.organization_directory_enabled,
                 "client_key_renewal_enabled": body.client_key_renewal_enabled,
+                "caller_service_id": body.caller_service_id,
+                "binding_idle_days": body.binding_idle_days,
                 "identity_events_enabled": body.identity_event_url.as_ref().map(|url|!url.is_empty()),
                 "changed_fields": changed_fields,
             })),
@@ -2550,6 +2567,8 @@ pub async fn update_oauth_client(
             first_party_management: body.first_party_management,
             organization_directory_enabled: body.organization_directory_enabled,
             client_key_renewal_enabled: body.client_key_renewal_enabled,
+            caller_service_id: body.caller_service_id.as_deref(),
+            binding_idle_days: body.binding_idle_days,
             receiver: body.identity_event_url.as_deref().map(|url| {
                 oauth_client_service::ReceiverUpdate {
                     url,
@@ -2611,6 +2630,12 @@ fn oauth_client_update_changed_fields(body: &UpdateOAuthClientRequest) -> Vec<&'
     }
     if body.client_key_renewal_enabled.is_some() {
         changed.push("client_key_renewal_enabled");
+    }
+    if body.caller_service_id.is_some() {
+        changed.push("caller_service_id");
+    }
+    if body.binding_idle_days.is_some() {
+        changed.push("binding_idle_days");
     }
     if body.identity_event_url.is_some() {
         changed.push("identity_event_url");
@@ -2679,6 +2704,8 @@ pub struct ClientConsentItem {
 
 #[derive(Debug, Serialize)]
 pub struct ClientConsentListResponse {
+    pub live_caller_bindings: u64,
+    pub active_app_keys: u64,
     pub consents: Vec<ClientConsentItem>,
 }
 
@@ -2713,7 +2740,33 @@ pub async fn list_client_consents(
         });
     }
 
-    Ok(Json(ClientConsentListResponse { consents: items }))
+    // One snapshot for the two rollback counts. An unavailable read is
+    // never presented to the operator as an empty inventory.
+    let db = &state.db;
+    let mut tx = db.client().start_session().await?;
+    tx.start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
+        .await?;
+    let app = db
+        .collection::<crate::models::oauth_client::OauthClient>(
+            crate::models::oauth_client::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&client_id})
+        .session(&mut tx)
+        .await?;
+    let live_caller_bindings = if let Some(app) = app {
+        crate::services::oauth_broker_service::caller::live_count(db, &mut tx, &app).await?
+    } else {
+        0
+    };
+    let active_app_keys =
+        crate::services::key_service::client_keys::active_count(db, &mut tx, &client_id).await?;
+    tx.abort_transaction().await?;
+    Ok(Json(ClientConsentListResponse {
+        consents: items,
+        live_caller_bindings,
+        active_app_keys,
+    }))
 }
 
 #[cfg(test)]
@@ -4082,6 +4135,8 @@ mod operator_route_tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -4289,6 +4344,8 @@ mod operator_route_tests {
                 first_party_management: None,
                 organization_directory_enabled: None,
                 client_key_renewal_enabled: None,
+                caller_service_id: None,
+                binding_idle_days: None,
                 identity_event_url: None,
                 org_ids: None,
                 broker_capability_enabled: Some(true),
@@ -4369,6 +4426,8 @@ mod operator_route_tests {
                     first_party_management: None,
                     organization_directory_enabled: None,
                     client_key_renewal_enabled: None,
+                    caller_service_id: None,
+                    binding_idle_days: None,
                     identity_event_url: None,
                     org_ids: None,
                     broker_capability_enabled: Some(true),
@@ -4410,6 +4469,8 @@ mod operator_route_tests {
                 first_party_management: None,
                 organization_directory_enabled: None,
                 client_key_renewal_enabled: None,
+                caller_service_id: None,
+                binding_idle_days: None,
                 identity_event_url: None,
                 org_ids: None,
                 broker_capability_enabled: None,
@@ -4432,6 +4493,8 @@ mod operator_route_tests {
                 first_party_management: None,
                 organization_directory_enabled: None,
                 client_key_renewal_enabled: None,
+                caller_service_id: None,
+                binding_idle_days: None,
                 identity_event_url: None,
                 org_ids: None,
                 broker_capability_enabled: None,

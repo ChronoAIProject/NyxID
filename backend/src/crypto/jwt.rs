@@ -568,6 +568,7 @@ pub fn generate_access_token(
         restrictions,
         None,
         None,
+        None,
     )
 }
 
@@ -599,6 +600,7 @@ pub fn generate_oauth_access_token(
         restrictions,
         Some(client_id),
         None,
+        None,
     )
 }
 
@@ -628,11 +630,12 @@ pub fn generate_oauth_access_token_with_consent<'a>(
         restrictions,
         Some(client_id),
         protected_consent,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_access_token_for_client<'a>(
+pub(crate) fn generate_access_token_for_client<'a>(
     keys: &JwtKeys,
     config: impl Into<TokenIssuer<'a>>,
     user_id: &Uuid,
@@ -644,6 +647,7 @@ fn generate_access_token_for_client<'a>(
     restrictions: Option<AccessTokenRestrictions<'_>>,
     client_id: Option<&str>,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
+    caller_binding: Option<&str>,
 ) -> Result<String, AppError> {
     if let Some(id) = client_id {
         crate::services::assistant_workspaces::ordinary_client(id)?;
@@ -668,7 +672,12 @@ fn generate_access_token_for_client<'a>(
         aud: selected.audience().to_owned(),
         exp: now + ttl_override_secs.unwrap_or(config.jwt_access_ttl_secs),
         iat: now,
-        jti: Uuid::new_v4().to_string(),
+        // The signed identifier carries the server-side binding reference
+        // through ordinary AuthUser extraction, including key issuance.
+        jti: match caller_binding {
+            Some(hash) => format!("caller.{hash}.{}", Uuid::new_v4()),
+            None => Uuid::new_v4().to_string(),
+        },
         scope: scope.to_string(),
         token_type: "access".to_string(),
         client_id: client_id.map(String::from),
