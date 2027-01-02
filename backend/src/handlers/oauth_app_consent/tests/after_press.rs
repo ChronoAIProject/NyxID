@@ -58,6 +58,30 @@ impl Fixture {
         }
         assert!(rows.try_next().await.unwrap().is_none());
     }
+
+    async fn failed_access(&self, decision: Value) -> (MockServer, Value) {
+        let peer = MockServer::start().await;
+        self.destination(&peer.uri()).await;
+        Mock::given(method("POST"))
+            .and(path(PATH))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&peer)
+            .await;
+        let id = self.hint(ALLOW, decision, StatusCode::NO_CONTENT).await;
+        assert!(Uuid::parse_str(&id).is_ok());
+        assert_eq!(peer.received_requests().await.unwrap().len(), 1);
+        (peer, json!({"retry_id":id}))
+    }
+
+    async fn assert_repeat_refused(&self, peer: &MockServer, retry: Value) {
+        assert_eq!(
+            self.hint(RETRY, retry, StatusCode::ACCEPTED).await,
+            "pending"
+        );
+        assert_eq!(peer.received_requests().await.unwrap().len(), 1);
+        self.assert_access_events(&[(false, "sent"), (false, "pending"), (true, "skipped")])
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -309,6 +333,62 @@ async fn repeats_require_the_same_live_session_grant_destination_and_original_de
     assert!(f.grant().await.is_none());
     assert_eq!(peer.received_requests().await.unwrap().len(), 3);
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_repeat_is_refused_after_narrowing_or_widening_the_live_grant() {
+    for widen in [false, true] {
+        let f = Fixture::new().await;
+        let mut decision = f.decision().await;
+        if widen {
+            decision["service_ids"] = json!([]);
+        }
+        let (peer, retry) = f.failed_access(decision).await;
+        let before = f.grant().await.unwrap();
+        let ids = if widen {
+            vec![f.service.clone()]
+        } else {
+            vec![]
+        };
+        let after =
+            consent_service::replace_incremental_consent(&f.state.db, &before, &before.scopes, ids)
+                .await
+                .unwrap();
+        assert_ne!(before.allowed_service_ids, after.allowed_service_ids);
+        // Widening preserves the revision, so checking that alone would miss the change.
+        assert_eq!(before.revision == after.revision, widen);
+        f.assert_repeat_refused(&peer, retry).await;
+        assert_eq!(f.grant().await.unwrap().write_version, after.write_version);
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_is_refused_when_the_app_names_another_service_at_the_same_address() {
+    let f = Fixture::new().await;
+    let (peer, retry) = f.failed_access(f.decision().await).await;
+    let db = &f.state.db;
+    let catalog =
+        db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME);
+    let mut other = catalog
+        .find_one(doc! {"slug":"autoplatform"})
+        .await
+        .unwrap()
+        .unwrap();
+    other.id = Uuid::new_v4().to_string();
+    other.slug = "another-caller".into();
+    catalog.insert_one(&other).await.unwrap();
+    let update = db
+        .collection::<Document>(oauth_client::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.client},
+            doc! {"$set":{"caller_service_id":other.id}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(update.modified_count, 1);
+    f.assert_repeat_refused(&peer, retry).await;
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]
