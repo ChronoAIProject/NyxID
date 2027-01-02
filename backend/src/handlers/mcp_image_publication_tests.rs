@@ -750,6 +750,37 @@ async fn image_publication_negative_provider_paths_stop_before_post() {
 }
 
 #[tokio::test]
+async fn failed_reply_unconfirmed_image_publish_keeps_the_wire_refusal_uncertain() {
+    for status in [402, 409, 412, 423] {
+        let t = setup("image_uncertain", false, status, None).await;
+        let draft = call(&t, t.input.clone(), false).await;
+        let mut input = publish_input(&t, &draft);
+        let card = call(&t, input.clone(), false).await;
+        input["acknowledgement_id"] = json!(approve(&t, &card).await);
+        let result = call(&t, input, false).await;
+        assert_eq!(result["state"], "unknown", "{result}");
+        let turn = crate::services::assistant_nyxagent::get(&t.f.state.db, &t.f.owner, &t.f.row.id)
+            .await
+            .unwrap()
+            .active_turn
+            .unwrap();
+        let outcome = turn
+            .activities
+            .last()
+            .unwrap()
+            .service_outcome
+            .as_ref()
+            .unwrap();
+        assert_eq!(outcome.downstream_status, Some(status));
+        assert_eq!(outcome.stage, "response_body");
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("response_validation_failed")
+        );
+    }
+}
+
+#[tokio::test]
 async fn image_publication_receipt_failures_never_resubmit_or_derive_error_links() {
     for (scenario, status, id, state, verification) in [
         ("happy", 201, None, "created", "receipt_missing"),
@@ -825,6 +856,7 @@ async fn image_publication_receipt_failures_never_resubmit_or_derive_error_links
                 &turn.turn_id,
                 &call.id,
                 engine::ActivityResult::Tool {
+                    action_class: None,
                     ok: false,
                     outcome: Some(outcome),
                 },
@@ -911,6 +943,15 @@ async fn image_publication_revisions_cancel_edit_back_retries_and_exact_identity
     )
     .await;
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let turn = crate::services::assistant_nyxagent::get(&t.f.state.db, &t.f.owner, &t.f.row.id)
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap();
+    assert_eq!(
+        turn.activities.last().unwrap().action_class,
+        Some(ActivityClass::Change)
+    );
     let retry = call(&t, back.clone(), false).await;
     assert_eq!(retry["draft_id"], again["draft_id"]);
     assert_eq!(retry["state"], "cancelled");

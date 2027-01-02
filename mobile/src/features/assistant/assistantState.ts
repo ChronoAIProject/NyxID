@@ -1,6 +1,7 @@
 import { findTurnReply } from "../../../../shared/assistantReplyIdentity";
 import allowedCardContinuation from "../../../../shared/allowed-card-continuation.json";
 import { translateApp } from "../../i18n/appTranslation";
+import { modelFailureMessage } from "./assistantTurnPresentation";
 import type {
   AssistantAcknowledgement,
   AssistantHistory,
@@ -111,14 +112,14 @@ export function retryInput(
   if (
     reply.role !== "assistant" ||
     reply.status !== "failed" ||
-    reply.error_code === "cancelled" ||
-    reply.error_code === "outcome_unknown"
+    reply.error_code === "cancelled"
   )
     return undefined;
   if (reply.recovery)
     return reply.recovery.status === "available"
       ? (reply.recovery.text ?? undefined)
       : undefined;
+  if (reply.error_code === "outcome_unknown") return undefined;
   return history?.messages.find(
     (message) =>
       message.turn_id === reply.turn_id &&
@@ -191,6 +192,8 @@ function continuationInstruction(row: AssistantAcknowledgement): string {
 }
 
 export function storedAssistantError(code: string | null): string {
+  const modelFailure = modelFailureMessage(code);
+  if (modelFailure) return modelFailure;
   switch (code) {
     case "cancelled":
       return translateApp(

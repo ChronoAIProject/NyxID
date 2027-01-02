@@ -19,7 +19,7 @@ use crate::{
             AssistantCheckpoint, COLLECTION_NAME as CHECKPOINTS, CheckpointAction,
         },
         assistant_conversation::{
-            AccessMode, ActiveTurn, AgentEvent, AgentRole, AssistantConversation,
+            AccessMode, ActiveTurn, ActivityClass, AgentEvent, AgentRole, AssistantConversation,
             COLLECTION_NAME as CONVERSATIONS, ChannelOrigin, TurnActivity, TurnOrigin,
         },
         assistant_message::{AssistantMessage, COLLECTION_NAME as MESSAGES},
@@ -4620,7 +4620,6 @@ async fn begin_owner_turn_with_handoff(
                 .map(|mut activity| {
                     if activity.status.as_str() == "running" {
                         activity.status = "error".into();
-                        activity.ended_at = Some(now);
                     }
                     activity
                 })
@@ -7137,8 +7136,8 @@ artifact_recovery_target: None,
                 Box::pin(super::assistant_turn_observability::run_metadata_in_session(
                     &db, session, &current, turn, &turn_metadata,
                 )).await?;
-                // Retain the turn's tool activity on the reply; a call still in
-                // flight at settlement shares the turn's outcome.
+                // Turn failure can race a tool still in flight. Only the tool
+                // can supply an end time in that case.
                 let activities: Vec<TurnActivity> = current
                     .active_turn
                     .as_ref()
@@ -7150,13 +7149,12 @@ artifact_recovery_target: None,
                             &mut activity, error.as_ref().map(|e| e.code),
                         );
                         if activity.status == "running" {
-                            activity.status = if error.is_some() {
-                                "error"
+                            if error.is_some() {
+                                activity.status = "error".into();
                             } else {
-                                "completed"
+                                activity.status = "completed".into();
+                                activity.ended_at = Some(Utc::now());
                             }
-                            .into();
-                            activity.ended_at = Some(Utc::now());
                         }
                         activity
                     })
@@ -8691,7 +8689,7 @@ pub async fn activity_started_with_digest(
         digest,
         None,
         None,
-        false,
+        None,
     )
     .await
 }
@@ -8706,7 +8704,7 @@ pub async fn activity_started_with_identity(
     digest: Option<&str>,
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
-    read_only: bool,
+    action_class: Option<ActivityClass>,
 ) -> AppResult<Option<String>> {
     let id = Uuid::new_v4().to_string();
     let label = if label
@@ -8718,7 +8716,7 @@ pub async fn activity_started_with_identity(
         label
     };
     let label: String = label.chars().take(MAX_ACTIVITY_LABEL_CHARS).collect();
-    let entry = doc! {
+    let mut entry = doc! {
         "id": &id,
         "label": label,
         "digest": digest,
@@ -8728,6 +8726,12 @@ pub async fn activity_started_with_identity(
         "started_at": bson::DateTime::now(),
         "ended_at": bson::Bson::Null,
     };
+    if let Some(class) = action_class {
+        entry.insert(
+            "action_class",
+            bson::to_bson(&class).expect("activity class"),
+        );
+    }
     let result = db
         .collection::<AssistantConversation>(CONVERSATIONS)
         .update_one(
@@ -8737,7 +8741,7 @@ pub async fn activity_started_with_identity(
                 "active_turn.turn_id": turn_id,
                 "active_turn.stop_requested":{"$ne":true},
             },
-            append_activity(entry, read_only),
+            append_activity(entry, action_class == Some(ActivityClass::Read)),
         )
         .await?;
     Ok((result.matched_count == 1).then_some(id))
@@ -8793,15 +8797,52 @@ pub struct RecoveryPreview {
     pub attachments: Vec<crate::models::assistant_conversation::TurnAttachment>,
 }
 
-#[derive(Clone, Deserialize)]
-struct RetryActivityEvidence {
-    label: String,
-    digest: Option<String>,
-    #[serde(default)]
-    retry_identity: Option<String>,
-    #[serde(default)]
-    business_identity: Option<String>,
-    status: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionEffect {
+    NoEffect,
+    Changed,
+    Uncertain,
+}
+
+pub(crate) fn action_effect(activity: &TurnActivity) -> ActionEffect {
+    use ActionEffect::*;
+    if let Some(decision) = &activity.decision {
+        match decision.state.as_str() {
+            "completed" => {}
+            "failed" | "unavailable" if decision.executing => {}
+            _ => return Uncertain,
+        }
+    }
+    if activity.action_class == Some(ActivityClass::Read) {
+        return NoEffect;
+    }
+    if activity.completed() {
+        return Changed;
+    }
+    if !activity.unfinished()
+        && let Some(outcome) = activity.service_outcome.as_ref()
+        && (activity.action_class.is_some() || outcome.stage != "downstream")
+        && super::service_tool_outcome::workspace_action_settled(false, Some(outcome))
+    {
+        return NoEffect;
+    }
+    Uncertain
+}
+
+pub(crate) fn check_activity_record(
+    code: Option<&str>,
+    count: Option<i64>,
+    total: i64,
+    activities: &[TurnActivity],
+) -> Result<(), &'static str> {
+    if code == Some("outcome_unknown") && activities.iter().any(TurnActivity::unfinished) {
+        return Err("activity_outcome_uncertain");
+    }
+    let recorded = activities.len() as i64;
+    if count != Some(recorded) || total > recorded || recorded >= MAX_TURN_ACTIVITIES {
+        return Err("activity_evidence_incomplete");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Deserialize)]
@@ -8818,7 +8859,9 @@ struct RetryEvidence {
     retry_claimed_by: Option<String>,
     activity_count: Option<i64>,
     #[serde(default)]
-    activities: Vec<RetryActivityEvidence>,
+    activity_total: i64,
+    #[serde(default)]
+    activities: Vec<TurnActivity>,
 }
 
 impl From<&AssistantMessage> for RetryEvidence {
@@ -8834,17 +8877,8 @@ impl From<&AssistantMessage> for RetryEvidence {
             retry_of: row.retry_of.clone(),
             retry_claimed_by: row.retry_claimed_by.clone(),
             activity_count: row.activity_count,
-            activities: row
-                .activities
-                .iter()
-                .map(|a| RetryActivityEvidence {
-                    label: a.label.clone(),
-                    digest: a.digest.clone(),
-                    retry_identity: a.retry_identity.clone(),
-                    business_identity: a.business_identity.clone(),
-                    status: a.status.clone(),
-                })
-                .collect(),
+            activity_total: row.activity_total,
+            activities: row.activities.clone(),
         }
     }
 }
@@ -8853,7 +8887,10 @@ fn retry_evidence_projection() -> bson::Document {
     doc! {
         "turn_id": 1, "seq": 1, "role": 1, "status": 1, "error_code": 1,
         "origin": 1, "retry_of": 1, "retry_claimed_by": 1,
-        "activity_count": 1, "activities.label": 1,
+        "activity_count": 1, "activity_total": 1, "activities.label": 1, "activities.id": 1,
+        "activities.started_at": 1, "activities.ended_at": 1, "activities.action_class": 1,
+        "activities.decision": 1, "activities.service_outcome.stage": 1,
+        "activities.service_outcome.downstream_status": 1,
         "activities.digest": 1, "activities.retry_identity": 1, "activities.business_identity": 1, "activities.status": 1,
     }
 }
@@ -8908,16 +8945,17 @@ fn retry_evidence(
     let mut completed_labels = Vec::new();
     let mut completed_keys = std::collections::HashSet::new();
     for turn in &chain {
-        if turn.error_code.as_deref() == Some("outcome_unknown") {
-            return Err("activity_outcome_uncertain");
-        }
-        if turn.activity_count != Some(turn.activities.len() as i64)
-            || turn.activities.len() as i64 >= MAX_TURN_ACTIVITIES
-        {
-            return Err("activity_evidence_incomplete");
-        }
+        check_activity_record(
+            turn.error_code.as_deref(),
+            turn.activity_count,
+            turn.activity_total,
+            &turn.activities,
+        )?;
         for activity in &turn.activities {
             if activity.status != "completed" {
+                if action_effect(activity) == ActionEffect::NoEffect {
+                    continue;
+                }
                 return Err("activity_outcome_uncertain");
             }
             let digest = activity
@@ -8945,7 +8983,14 @@ fn retry_evidence(
                     digests.push(business.to_owned());
                 }
                 matches.identities.push(business.to_owned());
+                if activity.action_class == Some(ActivityClass::Read) {
+                    matches.reads.push(business.to_owned());
+                }
             } else {
+                if activity.action_class == Some(ActivityClass::Read) {
+                    matches.reads.push(digest.to_owned());
+                    matches.reads.extend(identity.map(str::to_owned));
+                }
                 matches.historical_digests.push(digest.to_owned());
                 if let Some(identity) = identity {
                     matches.historical_digests.push(identity.to_owned());
@@ -9058,6 +9103,17 @@ pub async fn recovery_previews(
         }
     }
     let ids: Vec<_> = failed.iter().map(|m| m.turn_id.clone()).collect();
+    super::assistant_activity_decision::refresh_open(
+        db,
+        user_id,
+        conversation_id,
+        ancestors
+            .values_mut()
+            .filter(|a| !ids.contains(&a.turn_id))
+            .flat_map(|a| &mut a.activities)
+            .collect(),
+    )
+    .await?;
     let inputs: Vec<AssistantMessage> = messages
         .find(doc! {
             "conversation_id": conversation_id, "user_id": user_id,
@@ -9144,7 +9200,7 @@ pub async fn recovery_for_message(
     message_id: &str,
 ) -> AppResult<RecoveryPreview> {
     let (row, _) = get_public_authorized(db, user_id, conversation_id).await?;
-    let reply = db
+    let mut reply = db
         .collection::<AssistantMessage>(MESSAGES)
         .find_one(doc! {
             "_id": message_id, "conversation_id": conversation_id, "user_id": user_id,
@@ -9152,6 +9208,13 @@ pub async fn recovery_for_message(
         })
         .await?
         .ok_or_else(|| AppError::NotFound("Failed reply not found".into()))?;
+    super::assistant_activity_decision::refresh_open(
+        db,
+        user_id,
+        conversation_id,
+        reply.activities.iter_mut().collect(),
+    )
+    .await?;
     let agents = super::assistant_team_service::agents(db, user_id, true).await?;
     let agent_available = agents.iter().any(|agent| {
         row.agent_id
@@ -9185,7 +9248,7 @@ pub async fn retry_context_in_session(
     eligibility_revision: i64,
 ) -> AppResult<RetryContext> {
     let messages = db.collection::<AssistantMessage>(MESSAGES);
-    let failed = db
+    let mut failed = db
         .collection::<RetryEvidence>(MESSAGES)
         .find_one(doc! {
             "conversation_id": conversation_id, "user_id": user_id,
@@ -9259,6 +9322,17 @@ pub async fn retry_context_in_session(
             "Retry lineage is incomplete; review the request".into(),
         ));
     }
+    super::assistant_activity_decision::refresh_open(
+        db,
+        user_id,
+        conversation_id,
+        failed
+            .activities
+            .iter_mut()
+            .chain(ancestors.values_mut().flat_map(|a| &mut a.activities))
+            .collect(),
+    )
+    .await?;
     let context = retry_evidence(&failed, input.as_ref(), &ancestors).map_err(|reason| {
         if reason == "input_unavailable" || reason == "not_owner_turn" {
             AppError::BadRequest(RETRY_INVALID.into())
@@ -9298,6 +9372,7 @@ pub async fn retry_duplicate(
         }
     })
     .await
+    .map(|check| matches!(check, RetryCheck::Duplicate(_)))
 }
 
 /// Runtime derivations, never persisted as proof of a completed effect.
@@ -9308,6 +9383,11 @@ pub struct RetryDigestCandidates {
     pub lossy: Vec<String>,
 }
 
+pub enum RetryCheck {
+    Proceed,
+    Duplicate(Option<ActivityClass>),
+}
+
 pub async fn retry_duplicate_any(
     db: &Database,
     user_id: &str,
@@ -9316,7 +9396,7 @@ pub async fn retry_duplicate_any(
     identity: &str,
     review_tool: Option<&str>,
     historical: impl FnOnce() -> RetryDigestCandidates,
-) -> AppResult<bool> {
+) -> AppResult<RetryCheck> {
     let row = db
         .collection::<bson::Document>(CONVERSATIONS)
         .find_one(doc! {
@@ -9329,9 +9409,9 @@ pub async fn retry_duplicate_any(
         .as_ref()
         .and_then(|row| row.get_document("active_turn").ok())
     else {
-        return Ok(false);
+        return Ok(RetryCheck::Proceed);
     };
-    let (identities, old, review) = match turn.get("retry_match") {
+    let (identities, old, reads, review) = match turn.get("retry_match") {
         Some(bson::Bson::Document(value)) => {
             let value: crate::models::assistant_conversation::RetryMatch =
                 bson::from_document(value.clone())
@@ -9348,7 +9428,12 @@ pub async fn retry_duplicate_any(
                                     && name.starts_with(label))
                         })
                 });
-            (value.identities, value.historical_digests, review)
+            (
+                value.identities,
+                value.historical_digests,
+                value.reads,
+                review,
+            )
         }
         None | Some(bson::Bson::Null) => {
             let old = turn
@@ -9359,29 +9444,37 @@ pub async fn retry_duplicate_any(
                 .filter_map(|value| value.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             let review = !old.is_empty();
-            (vec![], old, review)
+            (vec![], old, vec![], review)
         }
         _ => return Err(AppError::Internal("Invalid retry evidence".into())),
     };
+    let duplicate = |key: &str| {
+        RetryCheck::Duplicate(
+            reads
+                .iter()
+                .any(|read| read == key)
+                .then_some(ActivityClass::Read),
+        )
+    };
     if identities.iter().any(|value| value == identity) {
-        return Ok(true);
+        return Ok(duplicate(identity));
     }
     let mut lossy_match = false;
     if !old.is_empty() {
         let candidates = historical();
-        if candidates
+        if let Some(digest) = candidates
             .conclusive
             .iter()
-            .any(|value| old.contains(value))
+            .find(|value| old.contains(value))
         {
-            return Ok(true);
+            return Ok(duplicate(digest));
         }
         lossy_match = candidates.lossy.iter().any(|value| old.contains(value));
     }
     if lossy_match || (review_tool.is_some() && review) {
         return Err(AppError::Conflict("Historical completed effects cannot be distinguished from this request. Review completed actions before starting new work; no call was dispatched.".into()));
     }
-    Ok(false)
+    Ok(RetryCheck::Proceed)
 }
 
 /// Record a refused duplicate on the live turn. It is listed as completed:
@@ -9409,6 +9502,7 @@ pub async fn record_retry_duplicate(
         retry_identity,
         business_identity,
         None,
+        None,
     )
     .await
 }
@@ -9423,6 +9517,7 @@ pub async fn record_retry_duplicate_with_outcome(
     digest: &str,
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
+    action_class: Option<ActivityClass>,
     service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
 ) -> AppResult<()> {
     let now = bson::DateTime::now();
@@ -9440,6 +9535,12 @@ pub async fn record_retry_duplicate_with_outcome(
         "started_at": now,
         "ended_at": now,
     };
+    if let Some(class) = action_class {
+        entry.insert(
+            "action_class",
+            bson::to_bson(&class).expect("activity class"),
+        );
+    }
     if let Some(outcome) = service_outcome {
         entry.insert(
             "service_outcome",
@@ -9477,7 +9578,11 @@ pub async fn activity_finished_for_turn(
         conversation_id,
         turn_id,
         activity_id,
-        ActivityResult::Tool { ok, outcome: None },
+        ActivityResult::Tool {
+            ok,
+            outcome: None,
+            action_class: None,
+        },
         failure,
     )
     .await
@@ -9485,6 +9590,7 @@ pub async fn activity_finished_for_turn(
 
 pub(crate) enum ActivityResult<'a> {
     Tool {
+        action_class: Option<ActivityClass>,
         ok: bool,
         outcome: Option<&'a crate::models::assistant_conversation::ServiceToolOutcome>,
     },
@@ -9503,12 +9609,20 @@ pub(crate) async fn activity_finished_for_turn_with_outcome(
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
 ) -> AppResult<()> {
     use super::service_tool_outcome::{workspace_action_settled, workspace_response_settled};
-    let (ok, service_outcome, settled) = match result {
-        ActivityResult::Tool { ok, outcome } => {
-            (ok, outcome, workspace_action_settled(ok, outcome))
-        }
+    let (ok, action_class, service_outcome, settled) = match result {
+        ActivityResult::Tool {
+            ok,
+            action_class,
+            outcome,
+        } => (
+            ok,
+            action_class,
+            outcome,
+            workspace_action_settled(ok, outcome),
+        ),
         ActivityResult::ProxyResponse(status) => (
             status.is_success(),
+            None,
             None,
             workspace_response_settled(status.is_success(), status.as_u16()),
         ),
@@ -9522,6 +9636,14 @@ pub(crate) async fn activity_finished_for_turn_with_outcome(
                 .unwrap_or(bson::Bson::Null),
         },
     };
+    if let Some(class) = action_class {
+        merged.insert(
+            "action_class",
+            bson::to_bson(&class).expect("activity class"),
+        );
+    } else if service_outcome.is_some_and(|o| o.stage == "invalid_request") {
+        merged.insert("action_class", bson::Bson::Null);
+    }
     if let Some(outcome) = service_outcome {
         merged.insert(
             "service_outcome",
@@ -10980,6 +11102,11 @@ impl TurnError {
             "model_approval_required" => (
                 "model_approval_required",
                 "This model request requires approval that this thread cannot present. Review Approval settings before retrying.",
+            ),
+            "model_silent" => ("model_silent", "The AI model stopped answering."),
+            "model_connection_lost" => (
+                "model_connection_lost",
+                "The connection to the AI model was lost.",
             ),
             "model_interrupted" => (
                 "model_interrupted",

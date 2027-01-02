@@ -278,6 +278,17 @@ pub enum OwnerActionClass {
     Destructive,
 }
 
+impl From<OwnerActionClass> for crate::models::assistant_conversation::ActivityClass {
+    fn from(class: OwnerActionClass) -> Self {
+        match class {
+            OwnerActionClass::Read => Self::Read,
+            OwnerActionClass::Change
+            | OwnerActionClass::Sensitive
+            | OwnerActionClass::Destructive => Self::Change,
+        }
+    }
+}
+
 impl OwnerActionClass {
     pub fn as_str(self) -> &'static str {
         match self {

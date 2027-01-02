@@ -263,6 +263,150 @@ async fn last_active_activity_json(f: &Fixture) -> Value {
         .expect("expected active_turn activity")
 }
 
+async fn failed_reply(f: &Fixture, code: &str) -> Value {
+    let id = Uuid::new_v4().to_string();
+    engine::finish_turn(
+        &f.state.db,
+        &f.row,
+        &f.row.credential_api_key_id,
+        &id,
+        &engine::TurnResult {
+            text: String::new(),
+            session_id: None,
+            response_id: None,
+            error: Some(engine::TurnError::new(code)),
+        },
+    )
+    .await
+    .unwrap();
+    let row = engine::messages(&f.state.db, &f.owner, &f.row.id, 1, None)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(row.id, id);
+    json!(crate::handlers::assistant_nyxagent::MessageResponse::from(
+        row
+    ))
+}
+
+#[tokio::test]
+async fn failed_reply_native_argument_refusals_never_dispatched() {
+    let f = Box::pin(orchestrator_fixture("invalid_native")).await;
+    let auth = chat_auth(&f).await;
+    for (name, args) in [
+        (
+            "nyx__call_tool",
+            json!({"tool_name":"nyxid__list_schedules","arguments_json":"{"}),
+        ),
+        ("nyxid__list_schedules", json!({"unexpected":true})),
+    ] {
+        let (_, body) = invoke_mcp(&f, &auth, name, args).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        let activity = last_active_activity_json(&f).await;
+        assert_eq!(
+            activity["service_outcome"]["stage"], "invalid_request",
+            "{activity}"
+        );
+        assert_ne!(activity["action_class"], "read");
+    }
+}
+
+#[tokio::test]
+async fn failed_reply_native_read_needs_no_review_and_retry_is_admitted() {
+    let f = Box::pin(orchestrator_fixture("failed_read")).await;
+    let auth = chat_auth(&f).await;
+    let (_, body) = invoke_mcp(&f, &auth, "nyxid__read_tool_result", json!({})).await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let reply = failed_reply(&f, "outcome_unknown").await;
+    let outcome = &reply["action_outcome"];
+    assert_eq!(outcome["actions"][0]["status"], "failed");
+    assert_eq!(
+        outcome["actions"][0]["summary"],
+        "Failed: nyxid__read_tool_result"
+    );
+    assert_eq!(
+        outcome["summary"],
+        "Nothing was changed. You can try again."
+    );
+    assert_eq!(outcome["retry_warning"], Value::Null);
+    let preview = engine::recovery_for_message(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        reply["id"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.status, "available", "{}", preview.reason);
+    let retry: engine::TurnRequest = serde_json::from_value(json!({
+        "conversation_id":f.row.id, "text":preview.text, "retry_of":reply["turn_id"],
+    }))
+    .unwrap();
+    engine::begin_turn(&f.state.db, &f.owner, &retry, &f.state.encryption_keys)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_reply_connected_read_is_failed_even_after_a_server_error() {
+    let fx = setup_cma_fixture("failed_connected_read", false).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&fx.server)
+        .await;
+    let auth = chat_auth(&fx.f).await;
+    invoke_via_call_tool(&fx.f, &auth, "cma__get_api_v1_agents", json!({})).await;
+    let activity = last_active_activity_json(&fx.f).await;
+    assert_eq!(activity["service_outcome"]["downstream_status"], 503);
+    assert_eq!(activity["action_class"], "read");
+    let reply = failed_reply(&fx.f, "model_interrupted").await;
+    let outcome = &reply["action_outcome"];
+    assert_eq!(outcome["actions"][0]["status"], "failed");
+    assert_eq!(outcome["retry_warning"], Value::Null);
+}
+
+#[tokio::test]
+async fn failed_reply_wrapped_change_uses_decoded_arguments() {
+    let f = Box::pin(orchestrator_fixture("wrapped_change")).await;
+    let auth = chat_auth(&f).await;
+    invoke_via_call_tool(
+        &f,
+        &auth,
+        "nyxid__settings_link",
+        json!({"area":"triggers","instruction":"test"}),
+    )
+    .await;
+    assert_eq!(
+        last_active_activity_json(&f).await["action_class"],
+        "change"
+    );
+}
+
+#[tokio::test]
+async fn failed_reply_silent_model_does_not_end_a_running_change() {
+    let f = Box::pin(orchestrator_fixture("running_change")).await;
+    engine::activity_started_with_identity(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        f.chat.turn_id.as_deref().unwrap(),
+        "send",
+        None,
+        None,
+        None,
+        Some(ActivityClass::Change),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let reply = failed_reply(&f, "model_silent").await;
+    assert_eq!(reply["error_code"], "model_silent");
+    assert!(reply["activities"][0]["ended_at"].is_null());
+    assert_eq!(reply["action_outcome"]["actions"][0]["status"], "uncertain");
+    assert!(reply["action_outcome"]["retry_warning"].is_string());
+}
+
 #[tokio::test]
 async fn cma_200_empty_inventory_preserves_outcome_across_direct_universal_and_generic_proxy() {
     let fx = setup_cma_fixture("outcome_cma_200_empty", false).await;
@@ -762,7 +906,7 @@ async fn distinguishes_stopped_turn_when_call_observes_stop() {
         None,
         None,
         None,
-        false,
+        None,
     )
     .await
     .unwrap()
@@ -1215,6 +1359,7 @@ async fn digest_coexistence_and_retry_duplicate_invariants() {
             &request,
             &params,
             &digest,
+            None,
         )
         .await;
         let body: Value =
@@ -1605,7 +1750,7 @@ async fn rolling_upgrade_bson_compat_and_settlement_does_not_invent_running_outc
         None,
         None,
         None,
-        false,
+        None,
     )
     .await
     .unwrap()
@@ -2733,6 +2878,51 @@ pub(crate) mod programs_tests {
     }
 
     #[tokio::test]
+    async fn failed_reply_program_uses_changes_on_error() {
+        let fx = setup_cma_fixture("program_effect", false).await;
+        let f = &fx.f;
+        connect_generic_proxy(&f.state, &f.owner, "orders", &fx.server.uri()).await;
+        let key = autopilot(f).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+            .mount(&fx.server)
+            .await;
+        for (code, changes) in [
+            ("throw new Error('failed')", 0),
+            (
+                "await nyx.orders.request({method:'POST',path:'/orders'}); throw new Error('failed')",
+                1,
+            ),
+        ] {
+            let out = run(f, &key, json!({"code":code}), changes == 1).await;
+            assert_eq!(out["status"], "error", "{out}");
+            assert_eq!(out["changes"], changes, "{out}");
+            let turn = engine::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap();
+            let program = turn
+                .activities
+                .iter()
+                .rev()
+                .find(|a| a.label == "nyx__run_code")
+                .unwrap();
+            assert_eq!(
+                program.action_class,
+                (changes == 0).then_some(ActivityClass::Read)
+            );
+        }
+        let reply = failed_reply(f, "model_silent").await;
+        let actions = &reply["action_outcome"]["actions"];
+        assert_eq!(actions[0]["summary"], "Failed: nyx__run_code");
+        assert_eq!(actions[0]["status"], "failed");
+        assert_eq!(actions[1]["summary"], "Outcome uncertain: nyx__run_code");
+        assert_eq!(actions[1]["status"], "uncertain");
+        assert_eq!(actions[2]["status"], "completed");
+    }
+
+    #[tokio::test]
     async fn program_omits_undefined_fields_in_requests_results_and_logs() {
         let fx = setup_cma_fixture("programs_undefined", false).await;
         let f = &fx.f;
@@ -3495,6 +3685,17 @@ pub(crate) mod programs_tests {
             let wait = run(f, &key, args.clone(), false).await;
             assert_eq!(wait["status"], "waiting", "{wait}");
             assert_eq!(wait["changes"], 0);
+            let turn = engine::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap();
+            let program = turn
+                .activities
+                .iter()
+                .find(|a| a.label == "nyx__run_code")
+                .unwrap();
+            assert_eq!(program.action_class, None);
             args["run"] = wait["run"].clone();
             assert_eq!(run(f, &key, args.clone(), true).await, wait);
             let rows = f.state.db.collection::<bson::Document>(COLLECTION_NAME);

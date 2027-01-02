@@ -760,6 +760,8 @@ pub struct ActionOutcomeResponse {
 
 #[derive(Serialize)]
 struct ActionOutcomeItem {
+    #[serde(skip)]
+    effect: engine::ActionEffect,
     activity_id: String,
     label: String,
     status: &'static str,
@@ -776,20 +778,37 @@ impl ActionOutcomeResponse {
         if row.activity_count.is_none() && row.activities.is_empty() {
             return None;
         }
-        let complete = row.error_code.as_deref() != Some("outcome_unknown")
-            && row.activity_count == Some(row.activities.len() as i64)
-            && row.activity_total <= row.activities.len() as i64;
+        use engine::ActionEffect;
+        let complete = engine::check_activity_record(
+            row.error_code.as_deref(),
+            row.activity_count,
+            row.activity_total,
+            &row.activities,
+        )
+        .is_ok();
         let actions: Vec<_> = row
             .activities
             .iter()
             .map(|activity| {
+                let effect = engine::action_effect(activity);
                 let decision = activity.decision.as_ref().map(|d| d.state.as_str());
-                let completed =
-                    decision.map_or(activity.status == "completed", |state| state == "completed");
+                let completed = activity.completed();
                 let duplicate = activity
                     .failure
                     .as_ref()
                     .is_some_and(|failure| failure.kind == engine::RETRY_DUPLICATE_ACTION);
+                let (status, prefix) = if completed {
+                    ("completed", "Completed tool call")
+                } else if effect == ActionEffect::Uncertain {
+                    ("uncertain", "Outcome uncertain")
+                } else if matches!(
+                    activity.service_outcome.as_ref().map(|o| o.stage.as_str()),
+                    Some("policy_refusal" | "invalid_request" | "connection_unavailable")
+                ) {
+                    ("refused", "Refused")
+                } else {
+                    ("failed", "Failed")
+                };
                 let summary = if let Some(
                     state @ ("waiting" | "allowed" | "denied" | "expired" | "cancelled"),
                 ) = decision
@@ -806,49 +825,49 @@ impl ActionOutcomeResponse {
                     format!("Previously completed; not repeated: {}", activity.label)
                 } else if completed && activity.label == "nyxid__create_schedule" {
                     "Created a scheduled automation".into()
-                } else if completed {
-                    format!("Completed tool call: {}", activity.label)
                 } else {
-                    format!("Outcome uncertain: {}", activity.label)
+                    format!("{prefix}: {}", activity.label)
                 };
                 ActionOutcomeItem {
                     activity_id: activity.id.clone(),
                     label: activity.label.clone(),
-                    status: if completed { "completed" } else { "uncertain" },
+                    effect,
+                    status,
                     summary,
                 }
             })
             .collect();
-        let none = complete && actions.is_empty();
-        let uncertain = !complete || actions.iter().any(|a| a.status == "uncertain");
-        let summary = if none {
-            "No actions were taken."
-        } else if uncertain {
-            "Some actions may have taken effect. Review their results before trying again."
+        let uncertain = !complete || actions.iter().any(|a| a.effect == ActionEffect::Uncertain);
+        let changes: Vec<_> = actions
+            .iter()
+            .filter(|a| a.effect == ActionEffect::Changed)
+            .map(|a| a.summary.as_str())
+            .collect();
+        let (summary, retry_warning) = if uncertain {
+            (
+                "Some actions may have taken effect. Review their results before trying again.",
+                Some(
+                    "Some actions may already have taken effect. Retrying may repeat them.".into(),
+                ),
+            )
+        } else if actions.is_empty() {
+            ("No actions were taken.", None)
+        } else if changes.is_empty() {
+            ("Nothing was changed. You can try again.", None)
         } else {
-            "These actions completed before the reply failed."
-        }
-        .into();
-        let retry_warning = if none {
-            None
-        } else if uncertain {
-            Some("Some actions may already have taken effect. Retrying may repeat them.".into())
-        } else {
-            let mut completed = actions
-                .iter()
-                .take(3)
-                .map(|a| a.summary.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            if actions.len() > 3 {
+            let mut completed = changes[..changes.len().min(3)].join("; ");
+            if changes.len() > 3 {
                 completed.push_str("; and other recorded calls");
             }
-            Some(format!(
-                "This request already did the following: {completed}. Retrying may repeat it."
-            ))
+            (
+                "These actions completed before the reply failed.",
+                Some(format!(
+                    "This request already did the following: {completed}. Retrying may repeat it."
+                )),
+            )
         };
         Some(Self {
-            summary,
+            summary: summary.into(),
             complete,
             actions,
             retry_warning,
@@ -1590,7 +1609,7 @@ async fn history_page(
     if let Some(turn) = conversation.active_turn.as_mut() {
         linked_activities.extend(turn.activities.iter_mut());
     }
-    crate::services::assistant_activity_decision::refresh(
+    crate::services::assistant_activity_decision::refresh_open(
         &state.db,
         &user_id,
         &id,

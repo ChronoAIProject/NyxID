@@ -185,6 +185,19 @@ test("retry requires a failed assistant reply and its persisted input, excluding
   );
 });
 
+test("an unknown outcome respects the server retry decision", () => {
+  const failed = {
+    ...message(2, "assistant"),
+    status: "failed" as const,
+    error_code: "outcome_unknown",
+    recovery: { status: "available" as const, reason: "available", text: "Original", attachments: [] },
+  };
+  assert.equal(retryInput(undefined, failed), "Original");
+  assert.equal(retryInput(history([1]), {
+    ...failed, recovery: { ...failed.recovery, status: "review" },
+  }), undefined);
+});
+
 test("server-owned specialist, automation, and trigger confirmations never duplicate a continuation", () => {
   assert.equal(needsClientContinuation(acknowledgement), true);
   assert.equal(

@@ -600,6 +600,16 @@ async fn legacy_history_without_links_needs_no_database_read() {
         .await
         .unwrap();
     assert!(activity.decision.is_none());
+    activity.decision = Some(ActivityDecision {
+        kind: "approval".into(),
+        id: "card".into(),
+        state: "completed".into(),
+        executing: true,
+    });
+    refresh_open(&state.db, "owner", "thread", vec![&mut activity])
+        .await
+        .unwrap();
+    assert!(activity.completed());
 }
 
 #[tokio::test]

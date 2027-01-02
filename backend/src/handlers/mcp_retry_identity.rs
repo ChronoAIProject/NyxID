@@ -1,4 +1,5 @@
 //! Semantic Retry identity, separate from legacy exact-call/progress digests.
+use crate::models::assistant_conversation::ActivityClass;
 use serde_json::{Value, json};
 
 /// This is also the dispatch decoder. A malformed preferred JSON string refuses
@@ -116,28 +117,25 @@ pub(super) fn legacy_writer_digest(params: &Value) -> String {
 
 /// Only a resolved native call has a known class before catalog lookup.
 /// Never use the wrapper's own class or the displayed activity label.
-pub(super) fn workspace_read(params: &Value) -> bool {
+pub(super) fn native_class(params: &Value) -> Option<ActivityClass> {
     use crate::services::assistant_continuation;
-    let Some(name) = business_name(params) else {
-        return false;
-    };
+    let name = business_name(params)?;
     if params["name"] == "nyx__call_tool"
         && !assistant_continuation::wrapped_native_activity_names().contains(name)
     {
-        return false;
+        return None;
     }
-    native_read(name, params)
+    class_for_target(name, params)
 }
 
-fn native_read(name: &str, params: &Value) -> bool {
+fn class_for_target(name: &str, params: &Value) -> Option<ActivityClass> {
     use crate::services::assistant_acknowledgement_service as acks;
-    let read =
-        |args: &Value| acks::known_action_class(name, args) == Some(acks::OwnerActionClass::Read);
-    if params["name"] == "nyx__call_tool" {
-        decode_arguments(&params["arguments"]).is_ok_and(|args| read(&args))
+    let class = if params["name"] == "nyx__call_tool" {
+        acks::known_action_class(name, &decode_arguments(&params["arguments"]).ok()?)
     } else {
-        read(&params["arguments"])
-    }
+        acks::known_action_class(name, &params["arguments"])
+    };
+    class.map(Into::into)
 }
 
 /// Historical generic labels cannot distinguish native writes either. Only
@@ -148,7 +146,7 @@ pub(super) fn review_tool(params: &Value) -> Option<&str> {
         return Some(name);
     }
     let name = business_name(params)?;
-    (!native_read(name, params)).then_some(name)
+    (class_for_target(name, params) != Some(ActivityClass::Read)).then_some(name)
 }
 
 /// Can the legacy hash prove the decoded business identity? Its parser replaces
@@ -329,6 +327,7 @@ mod tests {
 
     #[test]
     fn workspace_read_uses_the_actual_native_target_and_arguments() {
+        let workspace_read = |params: &Value| native_class(params) == Some(ActivityClass::Read);
         let wrap = |name: &str, args: &str| {
             json!({"name":"nyx__call_tool", "arguments":{
             "tool_name":name,"arguments_json":args}})

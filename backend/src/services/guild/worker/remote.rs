@@ -558,12 +558,17 @@ fn turn_failure(reply: Option<&engine::PostTurnReply>) -> &'static str {
     }
     match reply.error_code.as_deref() {
         Some("cancelled") => STOPPED,
-        Some("turn_lost" | "invalid_stream" | "model_interrupted" | "connection_lost") => {
-            DISCONNECTED
-        }
+        Some(
+            "turn_lost"
+            | "invalid_stream"
+            | "model_interrupted"
+            | "model_connection_lost"
+            | "connection_lost",
+        ) => DISCONNECTED,
         Some("first_byte_timeout" | "idle_timeout" | "turn_timeout" | "queue_timeout") => TIMEOUT,
         Some(
             "assistant_unavailable"
+            | "model_silent"
             | "model_unavailable"
             | "model_not_configured"
             | "turn_failed"
