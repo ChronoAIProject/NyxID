@@ -1089,6 +1089,34 @@ fn approved_example_does_not_shorten_the_default_period() {
     );
 }
 
+async fn accept_runtime(c: &Case) {
+    Mock::given(method("POST"))
+        .and(path("/v1/runtimes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+}
+
+async fn blocked(c: &Case, list: Value) -> Value {
+    accept_runtime(c).await;
+    let id = c.start(list).await;
+    let view = c.review(&id).await;
+    assert!(view.get("digest").is_none());
+    assert!(matches!(
+        page(
+            &c.state,
+            c.person,
+            &id,
+            Some(Decision::Approve { digest: "".into() })
+        )
+        .await,
+        Err(Error::Changed)
+    ));
+    sweep(&c.state).await.unwrap();
+    assert!(c.writes().await.is_empty());
+    view["requests"].clone()
+}
+
 #[tokio::test]
 async fn missing_template_requirements_block_the_list_before_approval() {
     for (stored, replacement, missing) in [
@@ -1122,21 +1150,8 @@ async fn missing_template_requirements_block_the_list_before_approval() {
             .respond_with(refusal(403, "person_required"))
             .mount(&c.server)
             .await;
-        let id = c.start(json!([create(), edit])).await;
-        let view = c.review(&id).await;
-        assert!(view.get("digest").is_none(), "{view}");
-        assert_eq!(view["requests"][1]["missing_template_fields"], missing);
-        assert!(matches!(
-            page(
-                &c.state,
-                c.person,
-                &id,
-                Some(Decision::Approve { digest: "".into() })
-            )
-            .await,
-            Err(Error::Changed)
-        ));
-        assert!(c.writes().await.is_empty());
+        let items = blocked(&c, json!([create(), edit])).await;
+        assert_eq!(items[1]["missing_template_fields"], missing);
     }
 }
 
@@ -1151,4 +1166,357 @@ async fn lower_limits_and_no_required_review_allow_template_replacement() {
     edit["body"]["template"] = json!({"title":"New","goal":"Check","limits":{"max_depth":1}});
     let id = c.start(json!([edit])).await;
     assert!(c.review(&id).await["digest"].is_string());
+}
+
+#[tokio::test]
+async fn raised_schedule_limits_block_the_list_with_both_values() {
+    let c = ready().await;
+    c.names().await;
+    let old = json!({"title":"Old","goal":"Check","limits":{
+        "max_depth":0,"max_children":3,"max_spend_micros_per_root":4294967296_u64}});
+    stored_trigger(&c, 3, old, false, None).await;
+    let mut edit = change();
+    edit["body"]["template"] = json!({"title":"Next","goal":"Check","limits":{
+        "max_depth":2,"max_children":2,"max_spend_micros_per_root":4294967297_u64}});
+    Mock::given(method("PATCH"))
+        .respond_with(refusal(403, "person_required"))
+        .mount(&c.server)
+        .await;
+    let items = blocked(&c, json!([create(), edit])).await;
+    assert_eq!(
+        items[1]["raised_template_limits"],
+        json!([
+            {"key":"max_depth","before":0,"after":2},
+            {"key":"max_spend_micros_per_root","before":4294967296_u64,"after":4294967297_u64}
+        ])
+    );
+    assert!(items[1].get("missing_template_fields").is_none());
+}
+
+#[tokio::test]
+async fn changing_required_review_blocks_only_when_the_effective_policy_changes() {
+    let leader = json!({"type":"leader","role":"Editor"});
+    let named = json!({"type":"reviewer","reviewer":{"type":"member","id":MEMBER}});
+    let other = json!({"type":"reviewer","reviewer":{"type":"agent","id":AGENT}});
+    let another = "dep_00000000000000000000000001";
+    for (old, new, dept, allowed) in [
+        (
+            leader.clone(),
+            json!({"type":"leader","role":"Writer"}),
+            DEPT,
+            false,
+        ),
+        (leader.clone(), json!({"type":"leader"}), another, false),
+        (leader.clone(), named.clone(), DEPT, false),
+        (named.clone(), other, DEPT, false),
+        (leader, json!({"type":"leader"}), DEPT, true),
+        (named.clone(), named, DEPT, true),
+        (json!({"type":"none"}), json!({"type":"leader"}), DEPT, true),
+    ] {
+        let c = ready().await;
+        c.names().await;
+        for id in [DEPT, another] {
+            c.target(
+                format!("/v1/workspaces/{WS}/departments/{id}"),
+                json!({"id":id,"name":"Desk","state":"active"}),
+            )
+            .await;
+        }
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":"active"}),
+        )
+        .await;
+        let stored = json!({"title":"Old","goal":"Check","limits":{"max_depth":2},
+            "assignee":{"type":"department","id":DEPT},"review":old});
+        stored_trigger(&c, 3, stored, false, None).await;
+        let mut edit = change();
+        edit["body"]["template"] = json!({"title":"New","goal":"Check","department_id":dept,
+            "limits":{"max_depth":2,"max_children":4},"review":new});
+        Mock::given(method("PATCH"))
+            .respond_with(if allowed {
+                ResponseTemplate::new(200).set_body_json(json!({"id":TRIGGER}))
+            } else {
+                refusal(403, "person_required")
+            })
+            .mount(&c.server)
+            .await;
+        if allowed {
+            let id = c.start(json!([edit])).await;
+            c.approve_pending(&id).await;
+            sweep(&c.state).await.unwrap();
+            assert_eq!(c.result(&id).await["status"], "sent");
+            assert_eq!(
+                c.writes().await[0].body_json::<Value>().unwrap(),
+                edit["body"]
+            );
+        } else {
+            let items = blocked(&c, json!([create(), edit])).await;
+            assert_eq!(items[1]["template_review_changed"], true);
+            assert!(items[1].get("missing_template_fields").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn restoring_a_department_only_allows_later_schedules() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for (restore_first, assigned) in [(false, true), (true, true), (false, false), (true, false)] {
+        let c = ready().await;
+        c.names().await;
+        let route = format!("/v1/workspaces/{WS}/departments/{DEPT}");
+        c.target(
+            route.clone(),
+            json!({"id":DEPT,"name":"Desk","revision":3,"state":"archived"}),
+        )
+        .await;
+        let active = Arc::new(AtomicBool::new(false));
+        let restored = active.clone();
+        Mock::given(method("PATCH"))
+            .and(path(route))
+            .respond_with(move |request: &wiremock::Request| {
+                if request.body_json::<Value>().unwrap()["state"] != "active" {
+                    return refusal(409, "invalid_state");
+                }
+                restored.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({"id":DEPT,"state":"active"}))
+            })
+            .mount(&c.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/workspaces/{WS}/triggers")))
+            .respond_with(move |_: &wiremock::Request| {
+                if active.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(201).set_body_json(json!({"trigger":{"id":TRIGGER}}))
+                } else {
+                    refusal(400, "invalid_request")
+                }
+            })
+            .mount(&c.server)
+            .await;
+        let mut restore = update();
+        restore["body"] = json!({"state":"active"});
+        let mut job = schedule();
+        if assigned {
+            job["body"]["template"]["assignee"] = json!({"type":"department","id":DEPT});
+        } else {
+            job["body"]["template"] = json!({"title":"Report","goal":"Check","department_id":DEPT});
+        }
+        job["body"]["template"]["review"] = json!({"type":"leader"});
+        if restore_first {
+            let id = c.start(json!([restore, job])).await;
+            let view = c.review(&id).await;
+            assert!(view["digest"].is_string());
+            let field = if assigned {
+                "assignee_name"
+            } else {
+                "department_name"
+            };
+            assert_eq!(view["requests"][1][field], "Desk");
+            c.approve_pending(&id).await;
+            sweep(&c.state).await.unwrap();
+            let writes = c.writes().await;
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0].body_json::<Value>().unwrap(), restore["body"]);
+            assert_eq!(writes[1].body_json::<Value>().unwrap(), job["body"]);
+            assert_eq!(c.result(&id).await["status"], "sent");
+        } else {
+            let items = blocked(&c, json!([job, restore])).await;
+            assert_eq!(
+                items[0]["inactive"],
+                json!([{"name":"Desk","reason":"archived"}])
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn contradictory_schedule_reviews_fail_at_submission() {
+    let c = ready().await;
+    accept_runtime(&c).await;
+    for mut entry in [schedule(), change()] {
+        let (verb, route) = if entry["operation"] == "createTrigger" {
+            ("POST", format!("/v1/workspaces/{WS}/triggers"))
+        } else {
+            ("PATCH", format!("/v1/workspaces/{WS}/triggers/{TRIGGER}"))
+        };
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(|request: &wiremock::Request| {
+                let body = request.body_json::<Value>().unwrap();
+                let template = &body["template"];
+                if template["review"]["type"] == "leader"
+                    && template["department_id"].is_null()
+                    && template["assignee"]["type"] != "department"
+                {
+                    return refusal(400, "invalid_request");
+                }
+                if template["review"]["type"] == "reviewer"
+                    && template["review"]["reviewer"] == template["assignee"]
+                {
+                    return refusal(409, "not_independent");
+                }
+                ResponseTemplate::new(201).set_body_json(json!({"trigger":{"id":TRIGGER}}))
+            })
+            .mount(&c.server)
+            .await;
+        for party in [
+            json!({"type":"member","id":MEMBER}),
+            json!({"type":"agent","id":AGENT}),
+        ] {
+            entry["body"]["template"] = json!({"title":"Report","goal":"Check","assignee":party,
+                "review":{"type":"reviewer","reviewer":party}});
+            let reply = c
+                .reject(
+                    json!([create(), entry]),
+                    "requests[1].body.template.review.reviewer.id",
+                )
+                .await;
+            assert!(reply.get("digest").is_none());
+        }
+        entry["body"]["template"]["review"] = json!({"type":"leader"});
+        let reply = c
+            .reject(
+                json!([create(), entry]),
+                "requests[1].body.template.review.type",
+            )
+            .await;
+        assert!(reply.get("digest").is_none());
+    }
+    assert!(c.writes().await.is_empty());
+    let mut job = schedule();
+    job["body"]["template"]["department_id"] = json!(DEPT);
+    job["body"]["template"]["review"] = json!({"type":"leader"});
+    let mut another = schedule();
+    another["body"]["template"]["review"] =
+        json!({"type":"reviewer","reviewer":{"type":"member","id":MEMBER}});
+    c.start(json!([job, another])).await;
+}
+
+#[tokio::test]
+async fn the_same_key_can_register_only_one_agent_per_workspace() {
+    let c = ready().await;
+    accept_runtime(&c).await;
+    let route = format!("/v1/workspaces/{WS}/agents");
+    Mock::given(method("POST"))
+        .and(path(route.clone()))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":AGENT})))
+        .up_to_n_times(1)
+        .mount(&c.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(route))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"key_id":c.app.api_key_id}),
+        ))
+        .respond_with(refusal(409, "already_exists"))
+        .mount(&c.server)
+        .await;
+    let mut second = agent(&c);
+    second["body"]["agent"]["name"] = json!("Editor");
+    let reply = c
+        .reject(
+            json!([agent(&c), create(), second]),
+            "requests[2].body.key_id",
+        )
+        .await;
+    assert!(reply.get("digest").is_none());
+    assert!(c.writes().await.is_empty());
+    second["workspace_id"] = json!("wsp_00000000000000000000000001");
+    let mut third = agent(&c);
+    third["body"]["key_id"] = json!("another-key");
+    c.start(json!([agent(&c), second, third])).await;
+}
+
+#[tokio::test]
+async fn a_new_assignment_requires_an_agent_that_takes_work() {
+    for (state, takes_work, kept) in [
+        ("active", false, false),
+        ("active", false, true),
+        ("paused", true, false),
+    ] {
+        let c = ready().await;
+        c.names().await;
+        c.target(
+            format!("/v1/workspaces/{WS}/agents/{AGENT}"),
+            json!({"id":AGENT,"name":"Reporter","state":state,"takes_work":takes_work}),
+        )
+        .await;
+        let mut job = schedule();
+        if kept {
+            stored_trigger(&c, 3, job["body"]["template"].clone(), true, None).await;
+            job = change();
+            job["body"]["template"] = schedule()["body"]["template"].clone();
+            job["body"]["template"]["title"] = json!("Updated");
+        }
+        Mock::given(method(if kept { "PATCH" } else { "POST" }))
+            .and(path(if kept {
+                format!("/v1/workspaces/{WS}/triggers/{TRIGGER}")
+            } else {
+                format!("/v1/workspaces/{WS}/triggers")
+            }))
+            .respond_with(if kept {
+                ResponseTemplate::new(200).set_body_json(json!({"id":TRIGGER}))
+            } else if takes_work {
+                ResponseTemplate::new(201).set_body_json(json!({"trigger":{"id":TRIGGER}}))
+            } else {
+                refusal(400, "invalid_request")
+            })
+            .mount(&c.server)
+            .await;
+        if takes_work || kept {
+            let id = c.start(json!([job])).await;
+            c.approve_pending(&id).await;
+            sweep(&c.state).await.unwrap();
+            assert_eq!(c.result(&id).await["status"], "sent");
+        } else {
+            let mut check = schedule();
+            check["body"]["template"] = json!({"title":"Draft","goal":"Check",
+                "review":{"type":"reviewer","reviewer":{"type":"agent","id":AGENT}}});
+            let items = blocked(&c, json!([create(), job, check])).await;
+            for i in [1, 2] {
+                assert_eq!(
+                    items[i]["inactive"],
+                    json!([{"name":"Reporter","reason":"takes_no_work"}])
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_schedule_requiring_a_person_is_identified_after_delivery_stops() {
+    let c = ready().await;
+    let mut edit = change();
+    edit["body"]["template"] = json!({"title":"Report","goal":"Check","limits":{"max_depth":4}});
+    let id = c.start(json!([edit, schedule()])).await;
+    // Delivery can resume with a list already approved by another replica.
+    let mut row = stored(&c, &id).await;
+    let mut data = open(&c.state, &row).await.unwrap();
+    data.entries[0].review = json!({"current":{"enabled":true,"source":schedule()["body"]["source"],
+        "template":{"title":"Report","goal":"Check","limits":{"max_depth":2}}}});
+    data.start_until = Some(row.expires_at.timestamp_millis());
+    row.state = super::super::State::Sending;
+    row.due_at = Some(bson::DateTime::now());
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    Mock::given(method("PATCH"))
+        .and(path(format!("/v1/workspaces/{WS}/triggers/{TRIGGER}")))
+        .and(wiremock::matchers::body_json(edit["body"].clone()))
+        .respond_with(refusal(403, "person_required"))
+        .mount(&c.server)
+        .await;
+    sweep(&c.state).await.unwrap();
+    let view = c.review(&id).await;
+    assert_eq!(view["reason_code"], "request_refused");
+    assert_eq!(view["requests"][0]["schedule_refused"], true);
+    assert!(view["requests"][0].get("limit_refused").is_none());
+    assert_eq!(view["requests"][1]["status"], "not_sent");
+    assert_eq!(
+        c.result(&id).await["results"][0]["error"],
+        "person_required"
+    );
+    assert_eq!(c.writes().await.len(), 1);
 }

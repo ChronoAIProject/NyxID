@@ -1,11 +1,12 @@
 use super::*;
 use guild_client::contract::{
-    common::{Extensions, HIGHEST, name_problem},
+    common::{Assignee, Extensions, HIGHEST, Party, name_problem},
     org::{CreateDepartment, Lifecycle, Routing, UpdateDepartment, UpdateWorkspace},
     runtime::{
         CreateAgent, CreateRuntime, Delivery, PutConnection, RotateSecret, RuntimeVisibility, Scope,
     },
     trigger::{CreateTrigger, UpdateTrigger, WorkTemplate},
+    work::ReviewPolicy,
 };
 
 #[derive(Deserialize)]
@@ -128,9 +129,38 @@ pub(super) fn validate_schedule(source: &Value) -> std::result::Result<(), &'sta
     Ok(())
 }
 
+pub(super) fn template_department(template: &WorkTemplate) -> Option<&DepartmentId> {
+    match &template.assignee {
+        Some(Assignee::Department { id, .. }) => Some(id),
+        _ => template.department_id.as_ref(),
+    }
+}
+
+pub(super) fn review_target(template: &WorkTemplate) -> Option<Assignee> {
+    match &template.review {
+        ReviewPolicy::Reviewer {
+            reviewer: Party::Agent(id),
+        } => Some(Assignee::Agent(id.clone())),
+        ReviewPolicy::Reviewer {
+            reviewer: Party::Member(id),
+        } => Some(Assignee::Member(id.clone())),
+        _ => None,
+    }
+}
+
 fn validate_template(template: &WorkTemplate) -> std::result::Result<(), &'static str> {
     if !schema::visible_name(&template.title, 200) {
         return Err("body.template.title");
+    }
+    if matches!(template.review, ReviewPolicy::Leader { .. })
+        && template_department(template).is_none()
+    {
+        return Err("body.template.review.type");
+    }
+    if let Some(target) = review_target(template)
+        && template.assignee.as_ref() == Some(&target)
+    {
+        return Err("body.template.review.reviewer.id");
     }
     if template
         .labels
@@ -598,6 +628,7 @@ pub(super) async fn entries(
     let mut departments = std::collections::HashSet::new();
     let mut workspaces = std::collections::HashSet::new();
     let mut triggers = std::collections::HashSet::new();
+    let mut agent_keys = std::collections::HashSet::new();
     requests
         .into_iter()
         .enumerate()
@@ -641,6 +672,12 @@ pub(super) async fn entries(
                     invalid(field)
                 }
             })?;
+            if let Target::CreateAgent { workspace_id } = &target
+                && let Some(key) = body["key_id"].as_str()
+                && !agent_keys.insert((workspace_id.clone(), key.to_owned()))
+            {
+                return Err(target.body_problem(i, &body, "body.key_id"));
+            }
             let mut review = json!({});
             if let Target::PutConnection {
                 runtime_id: RuntimeRef::External { external_id },

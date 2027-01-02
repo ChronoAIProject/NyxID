@@ -6,7 +6,7 @@ import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { isWorkspaceReturnTo } from "@/lib/oauth";
 import { formatDateTime } from "@/lib/utils";
-import { isSpecialistRequest, type SetupEntry, type WorkspaceRequest } from "@/schemas/workspace-request";
+import { hasTemplateProblem, isSpecialistRequest, type SetupEntry, type WorkspaceRequest } from "@/schemas/workspace-request";
 import { remainingLabel, URGENT_THRESHOLD_MS } from "./blocks/approval-card";
 import { AssistantButton as Button } from "./ui/button";
 import { ASSISTANT_PAGE_WIDTH } from "./ui/surfaces";
@@ -27,6 +27,7 @@ function reviewWarning(entry: SetupEntry, number: number) {
     if (reason === "will_archive") return t("This list archives {{name}}, so it can’t receive scheduled work.", { name });
     if (reason === "left") return t("{{name}} left the workspace.", { name });
     if (reason === "paused") return t("{{name}} is paused.", { name });
+    if (reason === "takes_no_work") return t("{{name}} doesn’t accept work.", { name });
     return t("{{name}} is archived.", { name });
   });
   if (unreadable?.includes("workspace")) {
@@ -60,9 +61,11 @@ function failure({ reason_code, requests }: WorkspaceRequest) {
     case "request_refused": {
       const refused = requests.find(e => !isSpecialistRequest(e) && e.status === "refused");
       const limit = refused?.operation === "updateWorkspace" && refused.limit_refused;
+      const schedule = (refused?.operation === "createTrigger" || refused?.operation === "updateTrigger") && refused.schedule_refused;
       const completed = requests.some(e => !isSpecialistRequest(e) && e.status === "sent");
       return [
         limit ? t("This page can’t raise or remove a limit. Use workspace settings to change it.")
+          : schedule ? t("This page can’t approve that change, but you can edit the schedule on the workspace page.")
           : t("The workspace refused a request."),
         completed ? t("Earlier requests took effect. The refused request made no changes.")
           : t("No changes took effect."),
@@ -129,8 +132,8 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const waiting = status === "waiting";
   const pending = decision.isPending || review.isFetching;
   const warnings = waiting ? requests.map((entry, i) => isSpecialistRequest(entry) ? "" : reviewWarning(entry, i + 1)) : [];
-  const missingSettings = requests.some(entry => !isSpecialistRequest(entry) && entry.missing_template_fields);
-  const blocked = missingSettings || warnings.some(Boolean);
+  const templateProblem = requests.some(entry => !isSpecialistRequest(entry) && hasTemplateProblem(entry));
+  const blocked = templateProblem || warnings.some(Boolean);
   const changed = data.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
     || (decision.error && decision.variables?.decision === "approve"
     && decision.variables.digest !== digest && (!sharing || !!digest));
@@ -187,7 +190,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       </p>}
       <p className="type-body text-muted-foreground">
         {sharing ? t("The app can see the result. Your choice of specialist stays private.")
-          : missingSettings ? t("The app needs to send a new list with the missing settings.")
+          : templateProblem ? t("The app needs to send a new list with the required settings.")
           : blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
           : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
       </p>

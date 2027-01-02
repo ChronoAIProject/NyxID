@@ -10917,7 +10917,7 @@ For body fields, [`expected`](chat/14-guild.md#workspace-setup-requests)
 lists the type, choices or limits from the operation's contract.
 
 Each entry takes an `operation`, the fields below and a `body` object that
-matches the corresponding Guild contract. Text, including external IDs, push
+matches the corresponding Workspaces contract. Text, including external IDs, push
 URLs and nested extension keys and values, must pass the
 [workspace text checks](chat/14-guild.md#workspace-setup-requests).
 Integers anywhere in the body, including nested extension values, must
@@ -11024,18 +11024,23 @@ same format and readiness checks.
   If either day field starts with `*`, both must match. Otherwise
   either can match. Skipped times run at the end of the clock gap.
   Repeated times run only at the first occurrence.
-  A replacement template must include every stored limit and any required
-  review. The review page lists omissions and blocks the whole list.
-  The app sends a new list with the missing settings. A review of type
-  `none` imposes no requirement. The service also refuses the entire edit
-  if it raises a limit or changes a required review. Omitted
-  `on_failure` and `blocker_failed` stay in force. A department assignment
-  keeps its role for the same department. Leader review keeps its role
-  when the department and review type stay the same.
+  In a new or replacement template, a person or agent cannot review
+  their own assigned work (400 at the ID in `body.template.review`).
+  Leader review needs a department, either as the assignee or in
+  `department_id` (400 at `body.template.review.type`).
+  A replacement must keep or lower each stored limit and keep the same
+  required review. A review of type `none` imposes no requirement.
+  Omitted `on_failure` and `blocker_failed` stay in force. A department
+  assignment keeps an omitted role for the same department. Leader review
+  keeps an omitted role when the department and review type stay the same.
+  The review page blocks the whole list if any requirement is missing,
+  a limit rises or a required review changes. The app sends a corrected list.
 * `createAgent` registers an agent that signs in by itself. Supply a
   single-line `key_id` for the person's own agent key and an `agent` whose
   `owner` is exactly `{"type":"person","id":"<your user ID>"}`. Send
-  the key ID only. Unknown fields and unsupported enum values are invalid.
+  the key ID only. Reusing the same key in the same workspace returns
+  400 at the later `requests[i].body.key_id`. Different workspaces can
+  use the same key. Unknown fields and unsupported enum values are invalid.
 
 #### Example setup list
 
@@ -11175,17 +11180,26 @@ Only a first-party human session can use these private, uncached routes.
   the whole list, while `current.has_coordinator` describes the workspace
   before the changes. A replacement that drops a stored limit or required
   review lists each missing field in `missing_template_fields` as
-  `limits.<key>` or `review`. The digest covers the stored template,
-  including fields the client does not recognize. For enabled schedules, `next_start`
+  `limits.<key>` or `review`. Each increase appears in `raised_template_limits`
+  with its `key`, `before` and `after` values. A change to a different
+  required review sets `template_review_changed` to true. Each of these
+  findings blocks approval and leaves the list without a digest.
+  The digest covers the stored template, including fields the client
+  does not recognize. For enabled schedules, `next_start`
   is recalculated in UTC after the digest. A restart that could leave
   another stop in force has no predicted start. After delivery,
   `delivered_enabled` is present only if the service confirms the state.
   A workspace limit refusal sets `limit_refused` on the refused entry.
+  A schedule refusal with `person_required` sets `schedule_refused` to true.
   Agent creation includes `key_name`.
   `inactive` names each destination that blocks approval. Reasons include
   `archived`, `paused` and `left`, plus `workspace_archived` for an archived
   workspace and `will_archive` for a department the list archives in any
-  position. A new or replacement template needs available targets.
+  position. Restoring an archived department with `state: "active"`
+  makes it available to later schedules in that workspace only.
+  A new or replacement template needs available targets. Choosing an
+  agent with `takes_work: false` for work or review adds `takes_no_work`.
+  Keeping the same agent in the same role does not trigger this check.
   Switching a schedule on without replacing its template checks the stored
   targets. Switching it off, renaming it or changing only the time does
   not require those targets. The schedule owner must still be a member.

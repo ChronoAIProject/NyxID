@@ -1,9 +1,7 @@
 use super::*;
 use futures::future::try_join_all;
 use guild_client::contract::{
-    common::{
-        Assignee, ExternalIdQuery, HIGHEST, Page, PageQuery, Party, SwitchedOff, WorkspaceLimits,
-    },
+    common::{Assignee, ExternalIdQuery, HIGHEST, Page, PageQuery, SwitchedOff, WorkspaceLimits},
     ids::MemberId,
     trigger::{TriggerSource, WorkTemplate},
     work::ReviewPolicy,
@@ -36,6 +34,7 @@ async fn read<T: serde::de::DeserializeOwned>(
 struct Destination {
     name: String,
     inactive: Option<&'static str>,
+    takes_work: bool,
 }
 
 impl Destination {
@@ -60,12 +59,14 @@ async fn name(
         id: String,
         name: String,
         state: Option<String>,
+        takes_work: Option<bool>,
     }
     Ok(read::<Named>(state, person, call)
         .await?
         .filter(|r| r.id == expected && schema::visible_name(&r.name, 100))
         .map(|r| Destination {
             name: r.name,
+            takes_work: r.takes_work.unwrap_or(true),
             inactive: match r.state.as_deref() {
                 Some("archived") => Some("archived"),
                 Some("paused") => Some("paused"),
@@ -91,7 +92,12 @@ struct WorkspaceReview {
     id: WorkspaceId,
     current: Option<Value>,
     has_coordinator: bool,
-    archived_departments: HashSet<DepartmentId>,
+    departments: HashMap<DepartmentId, DepartmentChange>,
+}
+
+enum DepartmentChange {
+    Archive,
+    Restore(usize),
 }
 
 // A slow workspace service must not hold back Decline once per target. Read
@@ -115,14 +121,14 @@ async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) ->
                 id,
                 current,
                 has_coordinator,
-                archived_departments: HashSet::new(),
+                departments: HashMap::new(),
             },
         ))
     }))
     .await?
     .into_iter()
     .collect();
-    for entry in entries.iter() {
+    for (index, entry) in entries.iter().enumerate() {
         let Some(ws) = workspace(entry).and_then(|id| workspaces.get_mut(id)) else {
             continue;
         };
@@ -137,9 +143,12 @@ async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) ->
             Target::UpdateDepartment { department_id, .. } => {
                 let body: Value =
                     serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
-                if body["state"] == "archived" {
-                    ws.archived_departments.insert(department_id.clone());
-                }
+                let change = match body["state"].as_str() {
+                    Some("archived") => DepartmentChange::Archive,
+                    Some("active") => DepartmentChange::Restore(index),
+                    _ => continue,
+                };
+                ws.departments.insert(department_id.clone(), change);
             }
             _ => {}
         }
@@ -147,7 +156,8 @@ async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) ->
     try_join_all(
         entries
             .iter_mut()
-            .map(|entry| resolve(state, person, entry, &workspaces)),
+            .enumerate()
+            .map(|(index, entry)| resolve(state, person, index, entry, &workspaces)),
     )
     .await?;
     Ok(())
@@ -190,6 +200,7 @@ async fn member_name(
                 schema::visible_name(&m.display_name, 100).then_some(Destination {
                     name: m.display_name,
                     inactive: (!m.active).then_some("left"),
+                    takes_work: true,
                 }),
             );
         }
@@ -205,30 +216,40 @@ async fn member_name(
     Ok(None)
 }
 
+struct ScheduleTargets<'a> {
+    workspace: &'a WorkspaceReview,
+    index: usize,
+    stored: Option<&'a WorkTemplate>,
+}
+
 async fn template_names(
     state: &AppState,
     person: Person,
-    workspace: &WorkspaceReview,
+    targets: ScheduleTargets<'_>,
     template: &WorkTemplate,
     review: &mut Value,
     unreadable: &mut Vec<&'static str>,
     inactive: &mut Vec<Value>,
 ) -> Result<()> {
-    let ws = &workspace.id;
+    let ws = &targets.workspace.id;
     let department = template.department_id.clone().map(Assignee::from);
-    let reviewer = match &template.review {
-        ReviewPolicy::Reviewer {
-            reviewer: Party::Agent(id),
-        } => Some(Assignee::Agent(id.clone())),
-        ReviewPolicy::Reviewer {
-            reviewer: Party::Member(id),
-        } => Some(Assignee::Member(id.clone())),
-        _ => None,
-    };
-    for (field, target) in [
-        ("assignee_name", template.assignee.as_ref()),
-        ("department_name", department.as_ref()),
-        ("reviewer_name", reviewer.as_ref()),
+    let reviewer = input::review_target(template);
+    for (field, target, kept) in [
+        (
+            "assignee_name",
+            template.assignee.as_ref(),
+            targets
+                .stored
+                .is_some_and(|old| old.assignee == template.assignee),
+        ),
+        ("department_name", department.as_ref(), false),
+        (
+            "reviewer_name",
+            reviewer.as_ref(),
+            targets
+                .stored
+                .is_some_and(|old| old.review == template.review),
+        ),
     ] {
         let (kind, found) = match target {
             None => continue,
@@ -251,10 +272,14 @@ async fn template_names(
             Some(Assignee::Member(id)) => ("member", member_name(state, person, ws, id).await?),
         };
         if let Some(mut n) = found {
-            if let Some(Assignee::Department { id, .. }) = target
-                && workspace.archived_departments.contains(id)
-            {
-                n.inactive = Some("will_archive");
+            if let Some(Assignee::Department { id, .. }) = target {
+                match targets.workspace.departments.get(id) {
+                    Some(DepartmentChange::Archive) => n.inactive = Some("will_archive"),
+                    Some(DepartmentChange::Restore(at)) if *at < targets.index => n.inactive = None,
+                    _ => {}
+                }
+            } else if !kept && !n.takes_work && n.inactive != Some("archived") {
+                n.inactive = Some("takes_no_work");
             }
             n.show(review, field, inactive);
         } else {
@@ -264,29 +289,50 @@ async fn template_names(
     Ok(())
 }
 
-fn missing_template_fields(stored: &Value, replacement: &Value) -> Vec<String> {
+fn template_changes(
+    review: &mut Value,
+    stored: &Value,
+    replacement: &Value,
+    old: &WorkTemplate,
+    new: &WorkTemplate,
+) {
     let mut missing = Vec::new();
+    let mut raised = Vec::new();
     if let Some(limits) = stored["limits"].as_object() {
         for (key, value) in limits {
-            if !value.is_null() && replacement["limits"][key].is_null() {
+            let proposed = &replacement["limits"][key];
+            if !value.is_null() && proposed.is_null() {
                 missing.push(format!("limits.{key}"));
+            } else if let (Some(before), Some(after)) = (value.as_u64(), proposed.as_u64())
+                && after > before
+            {
+                raised.push(json!({"key":key,"before":before,"after":after}));
             }
         }
     }
-    let requires_review = |template: &Value| {
-        template["review"]["type"]
-            .as_str()
-            .is_some_and(|kind| kind != "none")
-    };
-    if requires_review(stored) && !requires_review(replacement) {
-        missing.push("review".to_owned());
+    if old.review != ReviewPolicy::None && old.review != new.review {
+        let keeps_role = matches!(old.review, ReviewPolicy::Leader { .. })
+            && matches!(new.review, ReviewPolicy::Leader { .. })
+            && replacement["review"].get("role").is_none()
+            && input::template_department(old) == input::template_department(new);
+        if new.review == ReviewPolicy::None {
+            missing.push("review".to_owned());
+        } else if !keeps_role {
+            review["template_review_changed"] = json!(true);
+        }
     }
-    missing
+    if !missing.is_empty() {
+        review["missing_template_fields"] = json!(missing);
+    }
+    if !raised.is_empty() {
+        review["raised_template_limits"] = json!(raised);
+    }
 }
 
 async fn resolve(
     state: &AppState,
     person: Person,
+    index: usize,
     entry: &mut Entry,
     workspaces: &HashMap<WorkspaceId, WorkspaceReview>,
 ) -> Result<()> {
@@ -379,6 +425,13 @@ async fn resolve(
         Target::CreateTrigger { workspace_id } | Target::UpdateTrigger { workspace_id, .. } => {
             let body: Value = serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
             let ws = &workspaces[workspace_id];
+            let proposed = body
+                .get("template")
+                .cloned()
+                .map(serde_json::from_value::<WorkTemplate>)
+                .transpose()
+                .map_err(|_| Error::Unavailable)?;
+            let mut stored = None;
             if current.is_some() {
                 entry.review["has_coordinator"] = json!(ws.has_coordinator);
             }
@@ -435,19 +488,26 @@ async fn resolve(
                         template_names(
                             state,
                             person,
-                            ws,
+                            ScheduleTargets {
+                                workspace: ws,
+                                index,
+                                stored: Some(&template),
+                            },
                             &template,
                             &mut previous,
                             &mut old_unreadable,
                             &mut old_inactive,
                         )
                         .await?;
-                        if let Some(replacement) = body.get("template") {
-                            let missing =
-                                missing_template_fields(&previous["template"], replacement);
-                            if !missing.is_empty() {
-                                entry.review["missing_template_fields"] = json!(missing);
-                            }
+                        if let Some(new) = &proposed {
+                            template_changes(
+                                &mut entry.review,
+                                &previous["template"],
+                                &body["template"],
+                                &template,
+                                new,
+                            );
+                            stored = Some(template);
                         } else if body["enabled"] == true {
                             unreadable.extend(old_unreadable);
                             inactive.extend(old_inactive);
@@ -460,14 +520,16 @@ async fn resolve(
                     unreadable.push("trigger");
                 }
             }
-            if let Some(template) = body.get("template") {
-                let template: WorkTemplate =
-                    serde_json::from_value(template.clone()).map_err(|_| Error::Unavailable)?;
+            if let Some(template) = &proposed {
                 template_names(
                     state,
                     person,
-                    ws,
-                    &template,
+                    ScheduleTargets {
+                        workspace: ws,
+                        index,
+                        stored: stored.as_ref(),
+                    },
+                    template,
                     &mut entry.review,
                     &mut unreadable,
                     &mut inactive,
@@ -587,6 +649,8 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             "unreadable",
             "inactive",
             "missing_template_fields",
+            "raised_template_limits",
+            "template_review_changed",
             "reviewer_name",
             "has_coordinator",
             "coordinator_name",
@@ -616,6 +680,15 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
             }
             Outcome::Refused { error }
                 if error == "person_required"
+                    && matches!(
+                        entry.target,
+                        Target::CreateTrigger { .. } | Target::UpdateTrigger { .. }
+                    ) =>
+            {
+                item["schedule_refused"] = json!(true);
+            }
+            Outcome::Refused { error }
+                if error == "person_required"
                     && matches!(entry.target, Target::UpdateWorkspace { .. })
                     && item["body"].get("limits").is_some() =>
             {
@@ -635,9 +708,15 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
     }
     if row.state == State::Waiting
         && !data.entries.iter().any(|e| {
-            ["unreadable", "inactive", "missing_template_fields"]
-                .iter()
-                .any(|field| e.review.get(field).is_some())
+            [
+                "unreadable",
+                "inactive",
+                "missing_template_fields",
+                "raised_template_limits",
+                "template_review_changed",
+            ]
+            .iter()
+            .any(|field| e.review.get(field).is_some())
         })
     {
         view["digest"] = json!(canonical_digest(&view));

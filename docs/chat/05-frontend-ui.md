@@ -1531,10 +1531,14 @@ service confirms the schedule is on. Show retained failure settings,
 roles and unfamiliar fields under **Stays as it is**. Show defaults for
 omitted fields. Without an assignee, explain whether a coordinator will
 assign the work after all changes in this list. Distinguish an archived
-workspace from a department this list archives. A stored target does
-not prevent switching the schedule off, renaming it or changing its time.
-If a replacement drops a limit or required review, name each missing
-setting and explain that the app needs to send a new list.
+workspace from a department this list archives. An earlier restore
+makes an archived department available for the schedule. Name any
+agent chosen for work or review that takes no work. A stored target
+does not prevent switching the schedule off, renaming it or changing
+its time. If a replacement drops a limit or required review, name each
+missing setting. Show the name and both values of each raised limit
+and say when the required review changes. In each case, explain that
+the app needs to send a corrected list.
 For an agent that signs in by itself, show its name, description, key
 name, access and permissions. Department access includes the owner,
 direct members and people who own an agent in the same department.
@@ -1561,7 +1565,9 @@ shows the status of each entry. A failure distinguishes a refusal, a changed
 revision, an unknown outcome and an expired approval. Explain which
 requests took effect, which were refused or left unsent and that the app
 can send a new list. Direct people to workspace settings for a raised
-or removed workspace limit. If approval expires,
+or removed workspace limit. When Workspaces refuses a schedule with
+`person_required`, explain that this page cannot approve the change
+and the person can edit the schedule on the workspace page. If approval expires,
 the page says whether anything was sent and asks for a new request only
 for the unsent entries. After a decision, a valid `return_to` offers
 **Return to the connected app**. Only a press leaves the page.

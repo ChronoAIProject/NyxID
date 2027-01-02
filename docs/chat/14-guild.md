@@ -1371,7 +1371,7 @@ A routing answer names an individual agent. No assignment accepts a person ID.
 ### Workspace setup requests
 
 The personal `assistant:workspace-requests` flag follows `assistant:guild`.
-Require Workspaces, setup, NyxAgent, Guild, the
+Require Workspaces, setup, NyxAgent, the workspace service, the
 [request client](../ENV.md#workspaces) and
 [fleet readiness](../SECURITY_ROLLOUT_READINESS.md). The
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
@@ -1379,7 +1379,7 @@ one person. No conversation, model turn or agent decision is involved.
 
 Only new submissions that include `updateWorkspace`, `createTrigger`,
 `updateTrigger` or `createAgent` require the expanded serving capability
-and compatible Guild contract 1.1.0 or later. If either is missing, reject
+and a compatible Workspaces contract at version 1.1.0 or later. If either is missing, reject
 the first new operation as unknown. A workspace update with limits also
 requires contract 1.2.0 or later. Otherwise reject `requests[i].body.limits`.
 The five original operations retain their sealed form, page fields and
@@ -1394,8 +1394,12 @@ Reject null even though a direct workspace edit can remove a ceiling.
 Allow only schedules with five cron fields, a known time zone, at least
 five minutes between starts and a future start. Apply the [workspace day
 and clock rules](../API.md#workspace-setup-requests) to submissions and
-previews. A schedule edit needs at least one field. A self-calling agent needs the
-approving person's user ID as its person owner and a single-line key ID.
+previews. A schedule edit needs at least one field. Reject a template
+that assigns work and its review to the same person or agent. Leader
+review needs a department assignment or an explicit department ID.
+A self-calling agent needs the approving person's user ID as its person
+owner and a single-line key ID. Reject a second registration with the
+same key in the same workspace at the second key ID.
 Check nested fields and enum values against the contract. Every submitted
 field must survive a typed round trip unchanged. Keep omitted defaults out
 of the sealed body.
@@ -1415,7 +1419,7 @@ field alongside it still points to `requests[i].body`. For
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns
 and newlines in reviewed text. Check nested extension keys and values,
-external IDs, URLs before parsing and names returned by Guild. Keep the
+external IDs, URLs before parsing and names returned by Workspaces. Keep the
 stricter single-line checks for names. The shared check also covers setup
 plan department descriptions and instructions, direct instruction edits
 and template attribution.
@@ -1427,14 +1431,22 @@ Render the review from the sealed bytes. Resolve external IDs only from a
 preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
 Read each workspace once and resolve the entries concurrently.
-Resolve both coordinators, schedule originators, assignees, reviewers
-and departments with that sign-in. Block changes to archived workspaces.
-Check proposed targets against the whole list, including departments it
-archives before or after the schedule. Keep current names visible when
-available. Only a request to switch a schedule on without a new template
-requires the stored targets. Always check the schedule originator.
-Block a replacement that drops a stored limit or required review and
-name the missing settings so the app can submit a corrected list.
+Use that sign-in to resolve both coordinators, schedule originators,
+departments and anyone named to do or review the work. Block changes
+to archived workspaces.
+An archive anywhere in the list blocks scheduled work for that department.
+A restore makes the department available only to later schedules in
+the same workspace. Keep current names visible when available. Only a
+request to switch a schedule on without a new template requires the
+stored targets. Always check the schedule originator. When choosing a
+new agent for work or review, block an agent that takes no work. A pause
+alone allows the assignment. Keeping the same agent in the same role
+does not require a fresh check of whether it takes work.
+Block a replacement that drops or raises a stored limit or removes or
+changes a required review. Name each omission and show both values for
+each increase. Compare leader reviews after retaining an omitted role
+when the department stays the same. Use the department assigned the
+work or, if there is none, the template's department ID.
 Bind the full stored template and the originator, including settings
 unknown to the pinned client. For unassigned work, use the coordinator
 in place after all changes to that workspace. Verify the key against
@@ -1506,7 +1518,7 @@ with a 4xx status other than 401 or 429 ends delivery with entry error
 `unknown`. A revision mismatch ends the list with `revision_changed`.
 Other definite refusals end it with `request_refused`.
 Reserve the final hour of the seven-day replay window to avoid sending
-a repeat after Guild forgets the key.
+a repeat after Workspaces forgets the key.
 Keep the entry in progress until the full seven days from its first
 token have elapsed, then stop with an unknown outcome. If the cutoff
 passes before the next entry starts, keep all completed answers and
@@ -1516,16 +1528,18 @@ without the original deployment or an active owner. Set the TTL deadline
 seven days after the active deadline, completion or an owner stop. An
 answer that arrives after the cutoff counts as completion.
 Late cleanup never restarts retention. Never dispatch later entries after
-a refusal or an unknown outcome. Guild checks access at each attempt.
+a refusal or an unknown outcome. Workspaces checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,
-and creation with more than ten concurrent runs. Guild compares each
+and creation with more than ten concurrent runs. Workspaces compares each
 workspace limit with the stored value or its default at delivery. A first
 ceiling above the default or a shorter `period_seconds` counts as a raise.
-NyxID displays the values and leaves that decision to Guild. Raising or
+NyxID displays the values and leaves that decision to Workspaces. Raising or
 removing a limit returns 403 `person_required` for the entire update,
-including any coordinator change. A replacement schedule template that
-omits a stored limit or review also causes the entire edit to fail.
-Guild does not retain that refusal under the delivery key. NyxID leaves
+including any coordinator change. Workspaces also refuses the entire
+schedule edit if a replacement omits or raises a stored limit or removes
+or changes a required review. A `person_required` refusal on a schedule
+directs the person to the workspace page. Workspaces does not retain
+that refusal under the delivery key. NyxID leaves
 later entries `not_sent` and keeps the failure in the receipt.
 Account erasure removes the document even during delivery. A late
 response cannot recreate it.

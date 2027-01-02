@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { SetupEntry as Entry } from "@/schemas/workspace-request";
+import { hasTemplateProblem, type SetupEntry as Entry } from "@/schemas/workspace-request";
 import { assignmentLabels } from "@/lib/assistant/nyxbot-labels";
 import { describeSchedule, localStart } from "./workspace-recurrence";
 import { ASSISTANT_BOX } from "./ui/surfaces";
@@ -326,10 +326,14 @@ export function RequestEntry({ entry, number, warning, compact, preview = true }
         entry.status === "outcome_unknown" ? "text-ask" : undefined}>{status[entry.status]}</span>
     </div>
     <h2 className={compact ? "mt-2 type-assistant-request-title-compact" : "mt-2 type-assistant-request-title"}>{operation(entry)}</h2>
-    {entry.missing_template_fields && <div role="alert" className="mt-3 type-body text-ask">
-      {entry.missing_template_fields.map(field => <p key={field}>{field === "review"
+    {hasTemplateProblem(entry) && <div role="alert" className="mt-3 type-body text-ask">
+      {entry.missing_template_fields?.map(field => <p key={field}>{field === "review"
         ? t("The new work is missing the required review.")
         : t("The new work is missing the limit for {{limit}}.", { limit: limitLabel(field.slice("limits.".length)) })}</p>)}
+      {entry.raised_template_limits?.map(({ key, before, after }) => <p key={key}>
+        {t("The limit for {{limit}} would rise from {{before}} to {{after}}.", { limit: limitLabel(key), before, after })}
+      </p>)}
+      {entry.template_review_changed && <p>{t("The required review would change.")}</p>}
     </div>}
     {warning && <p role="alert" className="mt-3 whitespace-pre-wrap type-body text-ask">{warning}</p>}
     <dl className={compact ? "mt-2 divide-y divide-line [&>div]:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] [&>div]:gap-3" : "mt-3 divide-y divide-line"}>

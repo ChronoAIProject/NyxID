@@ -33,10 +33,15 @@ const entry = z.strictObject({
   delivered_enabled: z.boolean().optional(),
   reviewer_name: z.string().optional(),
   inactive: z.array(z.strictObject({
-    name: z.string(), reason: z.enum(["archived", "left", "paused", "will_archive", "workspace_archived"]),
+    name: z.string(), reason: z.enum(["archived", "left", "paused", "takes_no_work", "will_archive", "workspace_archived"]),
   })).optional(),
   missing_template_fields: z.array(z.union([z.literal("review"), z.string().startsWith("limits.")])).min(1).optional(),
+  raised_template_limits: z.array(z.strictObject({
+    key: z.string().min(1), before: z.number().int().nonnegative(), after: z.number().int().nonnegative(),
+  })).min(1).optional(),
+  template_review_changed: z.literal(true).optional(),
   limit_refused: z.literal(true).optional(),
+  schedule_refused: z.literal(true).optional(),
   current: z.strictObject({
     enabled: z.boolean(),
     originator: z.string().optional(),
@@ -86,6 +91,10 @@ const sharing = z.discriminatedUnion("operation", [
 ]);
 export type SpecialistRequest = z.infer<typeof sharing>;
 export type SetupEntry = z.infer<typeof entry>;
+
+export function hasTemplateProblem(entry: SetupEntry) {
+  return !!(entry.missing_template_fields || entry.raised_template_limits || entry.template_review_changed);
+}
 
 export function isSpecialistRequest(item: SpecialistRequest | SetupEntry): item is SpecialistRequest {
   return item.operation === "shareSpecialist" || item.operation === "changeSpecialistTools";

@@ -983,6 +983,62 @@ describe("workspace setup requests", () => {
     expect(decline()).toBeVisible();
   });
 
+  it("names raised schedule limits and a change to the required review", async () => {
+    delete review.digest;
+    const template = { title: "Report", goal: "Check", department_id: "desk" };
+    review = workspaceRequest.parse({ ...review, requests: [computer, {
+      operation: "updateTrigger", status: "not_sent",
+      current: { enabled: true, source: { type: "schedule", cron: "0 9 * * *", time_zone: "UTC" },
+        template: { ...template, limits: { max_depth: 0, max_children: 3 }, review: { type: "leader" } } },
+      body: { template: { ...template, limits: { max_depth: 2, max_children: 5 },
+        review: { type: "leader", role: "Editor" } } },
+      raised_template_limits: [{ key: "max_depth", before: 0, after: 2 }, { key: "max_children", before: 3, after: 5 }],
+      template_review_changed: true,
+    }] });
+    await open(path);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent(/levels below the goal.*from 0 to 2/i);
+    expect(warning).toHaveTextContent(/direct subtasks per work item.*from 3 to 5/i);
+    expect(warning).toHaveTextContent(/required review would change/i);
+    expect(warning).not.toHaveTextContent(/missing/i);
+    expect(screen.getByText(/send a new list/i)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+    expect(writes).toEqual([]);
+  });
+
+  it("explains when a scheduled agent takes no work", async () => {
+    delete review.digest;
+    review = workspaceRequest.parse({ ...review, requests: [{
+      operation: "createTrigger", status: "not_sent", body: {},
+      inactive: [{ name: "Reporter", reason: "takes_no_work" }],
+    }] });
+    await open(path);
+    expect(await screen.findByText("Reporter doesn’t accept work.")).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeVisible();
+    expect(writes).toEqual([]);
+  });
+
+  it.each([true, false])("directs only schedule changes that need a person to the workspace page (%s)", async required => {
+    delete review.digest;
+    review = workspaceRequest.parse({ ...review, status: "failed", reason_code: "request_refused", requests: [
+      { ...computer, status: "sent" },
+      { operation: "updateTrigger", status: "refused", body: { enabled: true }, ...(required && { schedule_refused: true }) },
+      update,
+    ] });
+    await open(path);
+    const notice = await screen.findByText(/earlier requests took effect/i);
+    expect(notice).toHaveTextContent(/later requests were not sent/i);
+    if (required) {
+      expect(notice).toHaveTextContent(/this page can’t approve.*edit the schedule on the workspace page/i);
+      expect(notice).not.toHaveTextContent(/workspace refused a request/i);
+    } else {
+      expect(notice).toHaveTextContent(/workspace refused a request/i);
+      expect(notice).not.toHaveTextContent(/workspace page/i);
+    }
+  });
+
   it.each([true, false])("explains a refusal after partial delivery (limit %s)", async limit => {
     delete review.digest;
     review.status = "failed";
