@@ -4596,7 +4596,7 @@ mod tests {
             )
         };
         let ssh = json!({"name":"SSH","service_type":"ssh","visibility":"private","ssh_config":{
-            "host":"host.example.test","port":22,"certificate_auth_enabled":true,"certificate_ttl_minutes":30,"allowed_principals":[]
+            "host":"host.example.test","port":22,"certificate_auth_enabled":false,"certificate_ttl_minutes":30,"allowed_principals":[]
         }});
         let gateway = json!({"name":"Provider","base_url":url,"visibility":"private","auth_type":"none","slug":"llm-fixture","provider_config_id":"provider"});
         for plain in [ssh, gateway.clone()] {
