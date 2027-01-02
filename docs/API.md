@@ -10562,8 +10562,9 @@ A changed selection or expired proof requires a fresh review.
 
 When creation waits for the owner's access, including an expired CMA sign-in,
 show the approval and **Sign in to CMA** together. Signing in keeps the
-existing grant. If the required services change or the owner withdraws
-permission, the owner must review the list again to continue.
+existing grant. Until CMA accepts a creation request approved for named
+services, the owner must review the list again if the required services
+change or permission is withdrawn.
 
 If a connection required by CMA is unavailable, the chat card route
 returns HTTP 403 (`missing_access`) with `details.reason` set to

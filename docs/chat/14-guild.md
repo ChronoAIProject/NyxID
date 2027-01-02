@@ -831,10 +831,10 @@ The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
 deadline, operation and creation key. Continue polling accepted operations.
 Show the [sign-in link](12-cma-sessions.md#owner-approval-for-cma-creation)
 below the access decision on every such wait, including an expired CMA
-sign-in. Signing in preserves the grant. If the required list changed or
-permission was withdrawn, the owner must review the list again before
-creation can continue. With caller bindings or key renewal off, only the
-sign-in link remains.
+sign-in. Signing in preserves the grant. Until CMA accepts a creation request
+approved for named services, the owner must review the list again if the
+required services change or permission is withdrawn. With caller bindings
+or key renewal off, only the sign-in link remains.
 
 The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,

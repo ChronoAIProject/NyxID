@@ -550,8 +550,10 @@ Show the five permissions, the app grant's duration even if creation fails,
 and the **Access & Authorizations** destination at `/settings/consents`. Use the
 card language for the full explanation. Whenever creation waits for the
 owner's access, including an expired CMA sign-in, show the verified sign-in
-link below the review. Signing in preserves all-services access. A changed
-service list or withdrawn permission requires another review to continue.
+link below the review. Signing in preserves all-services access. Until CMA
+accepts a creation request approved for named services, the owner must
+review the list again if the required services change or permission is
+withdrawn.
 With caller bindings off, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.
