@@ -284,6 +284,10 @@ impl<'a> Request<'a> {
         let ids: Vec<_> = selected.iter().map(String::as_str).collect();
         let connections =
             crate::services::service_display::load_in_session(db, user, &ids, true, tx).await?;
+        let mut routes =
+            crate::services::api_key_scope_service::available_caller_routes(db, user, &selected)
+                .await?;
+        let mut nodes = std::collections::BTreeSet::new();
         let mut services = Vec::new();
         let mut resources = Vec::new();
         for id in selected {
@@ -291,7 +295,9 @@ impl<'a> Request<'a> {
                 .get(&id)
                 .filter(|v| !v.disabled)
                 .and_then(|v| v.slug.as_deref())
+                && let Some(route) = routes.remove(&id)
             {
+                nodes.extend(route);
                 resources.push(user_service_resource_uri(config, slug));
                 services.push(id);
             }
@@ -369,12 +375,7 @@ impl<'a> Request<'a> {
             security_effect_service::enqueue_in_session(db, tx, &[issue]).await?;
         }
         tokens.insert_one(&backing).session(&mut *tx).await?;
-        // Carry only nodes configured for the exact consent. A key request
-        // with nodes must also match a fresh plan for its chosen subset.
-        let plan = crate::services::api_key_scope_service::build_scope_plan(
-            db, user, None, &services, false,
-        )
-        .await?;
+        let allowed_node_ids: Vec<_> = nodes.into_iter().collect();
         let access_token = jwt::generate_access_token_for_client(
             &self.state.jwt_keys,
             jwt::TokenIssuer::for_client(config, &client),
@@ -387,7 +388,7 @@ impl<'a> Request<'a> {
             Some(jwt::AccessTokenRestrictions {
                 resources: &backing.resource_uris,
                 allowed_service_ids: &services,
-                allowed_node_ids: &plan.allowed_node_ids,
+                allowed_node_ids: &allowed_node_ids,
                 allow_all_nodes: false,
             }),
             Some(app),

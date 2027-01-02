@@ -1248,9 +1248,20 @@ async fn exchanges_track_available_personal_and_organization_connections() {
         &read(t.rotate(handle, Some(&t.key)).await, 200).await,
         std::slice::from_ref(&t.f.service),
     );
+    connections
+        .update_one(
+            doc! {"_id":&extra},
+            doc! {"$set":{"is_active":true,"node_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    t.check(
+        &read(t.rotate(handle, Some(&t.key)).await, 200).await,
+        std::slice::from_ref(&t.f.service),
+    );
     members.insert_one(&member).await.unwrap();
     connections
-        .update_one(doc! {"_id":&extra}, doc! {"$set":{"is_active":true}})
+        .update_one(doc! {"_id":&extra}, doc! {"$unset":{"node_id":""}})
         .await
         .unwrap();
     let restored = read(t.rotate(handle, Some(&t.key)).await, 200).await;

@@ -525,7 +525,8 @@ Agent Key or a service account.
 The client and the person's existing consent must cover
 `openid profile email roles proxy`. Each issuance uses those five scopes
 and only the active connections on the explicit list that the person can
-still use. Each exchange rechecks this list, so restored connections return
+still use. A connection with an unresolved node route is omitted along
+with its node grants. Each exchange rechecks this list, so restored connections return
 automatically. An empty list grants no service resources. A missing list
 requires consent. The app
 cannot select additional resources or request offline access. The exchange
