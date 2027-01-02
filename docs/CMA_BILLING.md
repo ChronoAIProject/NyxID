@@ -212,8 +212,9 @@ scope, capture and interval times use whole-second boundaries.
 An event's `produced_at_ms` may be up to five seconds ahead of the NyxID
 clock. This covers small clock differences and times rounded up to the next
 second. `accepted_at_ms` in the receipt is never earlier than `produced_at_ms`.
-A later time returns 400 with `{"error":"invalid_request"}`, and the
-same bytes are accepted once the clock has caught up.
+A later time returns 400 with `{"error":"produced_at_in_future"}`. It is the
+only 400 worth repeating: the same bytes are accepted once the clock has caught
+up.
 
 A completeness statement that names an event NyxID does not hold yet stays
 `pending`. The first checks are five seconds apart. The interval grows with the

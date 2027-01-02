@@ -44,6 +44,8 @@ impl IntoResponse for HttpError {
         };
         let (status, reason) = match self.0 {
             Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_request"),
+            // The only refusal that the same bytes can outlive.
+            Error::ProducedInFuture => (StatusCode::BAD_REQUEST, "produced_at_in_future"),
             Error::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_schema"),
             Error::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request"),
             Error::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),

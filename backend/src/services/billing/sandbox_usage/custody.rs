@@ -164,7 +164,7 @@ async fn accept_in_session(
 
     let now = super::now().timestamp_millis();
     if event.produced_at_ms.bson() > now.saturating_add(CLOCK_TOLERANCE_MS) {
-        return Err(Error::Invalid);
+        return Err(Error::ProducedInFuture);
     }
     let row = EventRecord {
         receipt_id: Uuid::new_v4().to_string(),

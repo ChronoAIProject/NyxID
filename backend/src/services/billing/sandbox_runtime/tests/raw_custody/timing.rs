@@ -60,7 +60,7 @@ async fn an_event_from_a_clock_slightly_ahead_is_kept() {
 
             CLOCK.with(|clock| clock.set(9_999));
             let early = event();
-            assert!(matches!(accept(&early).await, Err(Error::Invalid)));
+            assert!(matches!(accept(&early).await, Err(Error::ProducedInFuture)));
             CLOCK.with(|clock| clock.set(10_000));
             assert!(accept(&early).await.unwrap().0);
         })

@@ -83,6 +83,8 @@ impl Config {
 pub(crate) enum Error {
     #[error("invalid Sandbox usage request")]
     Invalid,
+    #[error("Sandbox usage event is dated ahead of the clock")]
+    ProducedInFuture,
     #[error("unsupported Sandbox usage schema")]
     Unsupported,
     #[error("Sandbox usage request exceeds the size limit")]
