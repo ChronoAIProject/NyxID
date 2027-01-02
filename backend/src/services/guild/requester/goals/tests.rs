@@ -228,7 +228,9 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
         );
         assert!(!tools::description(name).contains("Guild"));
     }
-    assert!(tools::description(CREATE).contains("For review, set reviewer on the same item."));
+    let description = tools::description(CREATE);
+    assert!(description.contains("reviewer is asked automatically"));
+    assert!(description.contains("set checks to the part it reviews"));
     let base = json!({"workspace":"a".repeat(64),"title":"One","goal":"A goal"});
     tools::validate(CREATE, &base).unwrap();
     let mut ask = json!({"workspace":base["workspace"],"text":"Which branch?"});
@@ -477,6 +479,7 @@ async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
         let mut args = c.goal().await;
         for (field, value) in [
             ("department_id", json!(id("dep"))),
+            ("checks", json!("T-1")),
             ("predecessor", json!("T-1")),
             ("predecessors", json!(["T-1"])),
             ("copy_input", json!(true)),
