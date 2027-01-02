@@ -995,7 +995,7 @@ async fn both_issue_the_exact_selection_in_separate_thirty_day_slots() {
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(row.allowed_service_ids, [t.f.service.clone()]);
+        assert_eq!(row.allowed_service_ids, std::slice::from_ref(&t.f.service));
         assert!(row.allowed_node_ids.is_empty());
         assert!(
             !row.allow_all_nodes && !row.allow_all_services && !row.allow_auto_connected_services
