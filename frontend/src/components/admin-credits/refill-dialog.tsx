@@ -97,7 +97,8 @@ export function RefillDialog({
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !busy.current) onClose();
+        // Leaving is refused only while a write runs, not during the delay after it.
+        if (!open && (!busy.current || cooldown)) onClose();
       }}
     >
       <DialogContent scrollMode="body">

@@ -110,6 +110,30 @@ it("uses the frozen amount in the schedule picker and refill list", async () => 
   );
 });
 
+it("can be left right after a write, but not while it runs", async () => {
+  const onClose = vi.fn();
+  let answer!: (job: typeof refill) => void;
+  api.post.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  open(
+    <RefillDialog
+      start={{ choices: { schedule_id: schedule.id } }}
+      onClose={onClose}
+    />,
+  );
+  await preview();
+  await waitFor(() => expect(api.post).toHaveBeenCalledOnce());
+  // The corner button comes last, after the one in the footer.
+  const leave = () =>
+    fireEvent.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+  leave();
+  expect(onClose).not.toHaveBeenCalled();
+  await act(async () => answer(refill));
+  await screen.findByText("Ready to confirm");
+  expect(screen.getByRole("button", { name: "Confirm" })).toBeDisabled();
+  leave();
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
 it("explains the per-person limit in a fill preview", async () => {
   open();
   await preview();
