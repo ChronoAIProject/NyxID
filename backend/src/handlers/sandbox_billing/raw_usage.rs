@@ -339,3 +339,22 @@ mod standing_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_event_dated_ahead_has_a_code_of_its_own() {
+        for (error, code) in [
+            (Error::ProducedInFuture, "produced_at_in_future"),
+            (Error::Invalid, "invalid_request"),
+        ] {
+            let answer = HttpError(error).into_response();
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(answer.into_body(), 128).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body, serde_json::json!({"error":code}));
+        }
+    }
+}
