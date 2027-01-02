@@ -1,5 +1,5 @@
 //! Measure the escaped MCP result, preserving the interpreter's compact value.
-use crate::{Answer, Failure, Reply, limits, rules};
+use crate::{Answer, Failure, Limits, Reply, rules};
 use program_engine::{Data, Entry, Fault, Outcome, Replay};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -39,10 +39,10 @@ pub enum Audience {
     External,
 }
 impl Audience {
-    pub fn budget(self) -> usize {
+    pub fn budget(self, limits: &Limits) -> usize {
         match self {
-            Self::Chat => limits::CHAT,
-            Self::External => limits::EXTERNAL,
+            Self::Chat => limits.chat,
+            Self::External => limits.external,
         }
     }
 }
@@ -75,7 +75,7 @@ impl Output {
     pub fn result(&self) -> Value {
         json!({"content":[{"type":"text","text":self.text}],"isError":self.error})
     }
-    pub fn from_stored(text: String, audience: Audience) -> Self {
+    pub fn from_stored(text: String, audience: Audience, limits: &Limits) -> Self {
         let Ok(meta) = serde_json::from_str::<Metadata>(&text) else {
             return Self::error("storage_unavailable");
         };
@@ -83,7 +83,7 @@ impl Output {
         let out = Self { text, error };
         if rules::fits(
             out.result().to_string().len() as u64,
-            audience.budget() as u64,
+            audience.budget(limits) as u64,
             0,
             0,
             false,
@@ -128,18 +128,18 @@ pub fn failed(message: Option<&str>) -> Data {
 
 /// A complete receipt settles the operation even if an older writer
 /// retained only the card text. Never give a partial value to JavaScript.
-pub fn unavailable(success: bool) -> Reply {
+pub fn unavailable(limits: &Limits, success: bool) -> Reply {
     let message = if success {
         "The operation completed. Any requested change was made. Its full answer is unavailable. Do not repeat the change."
     } else {
         "The operation failed. Its full answer is unavailable."
     };
     Reply::Known(Err(data(&json!({
-        "code":"answer_too_large", "max_bytes":crate::limits::ANSWER, "message":message
+        "code":"answer_too_large", "max_bytes":limits.answer, "message":message
     }))))
 }
 
-pub fn business(blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
+pub fn business(limits: &Limits, blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
     let text = match blocks {
         [one] if one["type"] == "text" => one["text"].as_str(),
         _ => None,
@@ -156,8 +156,8 @@ pub fn business(blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
     }
     .unwrap_or_else(|_| data(&raw()));
     if !error {
-        return if value.len() > limits::ANSWER {
-            unavailable(true)
+        return if value.len() > limits.answer {
+            unavailable(limits, true)
         } else {
             Reply::Known(Ok(value))
         };
@@ -171,8 +171,8 @@ pub fn business(blocks: &[Value], error: bool, message: Option<&str>) -> Reply {
         envelope["value"] = raw();
         data(&envelope)
     });
-    if rejection.len() > limits::ANSWER {
-        unavailable(false)
+    if rejection.len() > limits.answer {
+        unavailable(limits, false)
     } else {
         Reply::Known(Err(rejection))
     }
@@ -208,26 +208,26 @@ fn encode(meta: &Value, value: Option<&str>) -> Output {
     }
 }
 
-fn fits(out: &Output, audience: Audience, kept: usize, full: u64, marked: bool) -> bool {
+fn fits(out: &Output, budget: usize, kept: usize, full: u64, marked: bool) -> bool {
     rules::fits(
         out.result().to_string().len() as u64,
-        audience.budget() as u64,
+        budget as u64,
         kept as u64,
         full,
         marked,
     )
 }
 
-fn preview(mut meta: Value, key: &str, text: &str, bytes: u64, audience: Audience) -> Output {
+fn preview(mut meta: Value, key: &str, text: &str, bytes: u64, budget: usize) -> Output {
     meta["truncated"] = json!(true);
     meta["full_bytes"] = json!(bytes);
     let mut lo = 0;
-    let mut hi = text.len().min(audience.budget());
+    let mut hi = text.len().min(budget);
     while lo < hi {
         let mid = (hi + lo).div_ceil(2);
         let prefix = &text[..text.floor_char_boundary(mid)];
         meta[key] = json!(prefix);
-        if fits(&encode(&meta, None), audience, prefix.len(), bytes, true) {
+        if fits(&encode(&meta, None), budget, prefix.len(), bytes, true) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -277,40 +277,42 @@ fn set_failure(body: &mut Value, code: &str) {
     body["message"] = json!(message);
 }
 
-pub fn failure(id: &str, counts: Counts, f: Failure, call: Option<u32>) -> Output {
+pub fn failure(limits: &Limits, id: &str, counts: Counts, f: Failure, call: Option<u32>) -> Output {
     let mut m = base(id, counts, "error");
     set_failure(&mut m, f.0);
     if let Some(n) = call {
         m["call"] = json!(n);
     }
     match f.0 {
-        "answer_too_large" => m["max_bytes"] = json!(limits::ANSWER),
-        "answers_too_large" => m["max_bytes"] = json!(limits::ANSWERS),
+        "answer_too_large" => m["max_bytes"] = json!(limits.answer),
+        "answers_too_large" => m["max_bytes"] = json!(limits.answers),
         _ => {}
     }
     encode(&m, None)
 }
 
 pub(crate) fn terminal(
+    limits: &Limits,
     id: &str,
     c: Counts,
     replay: &Replay,
     history: &[Entry],
     audience: Audience,
 ) -> Output {
+    let budget = audience.budget(limits);
     let (s, bytes, cut) = match &replay.outcome {
         Outcome::Done(v) => (v.as_str(), v.len() as u64, false),
         Outcome::Cut { prefix, full_bytes } => (prefix.as_str(), *full_bytes, true),
-        Outcome::Failed(f) => return fault(id, c, f, history, audience),
+        Outcome::Failed(f) => return fault(limits, id, c, f, history, budget),
         Outcome::Waiting(_) => unreachable!(),
     };
     let mut m = base(id, c, "done");
     let mut log = replay.log.clone();
     loop {
         m["log"] = json!(log);
-        if !cut && s.len() <= audience.budget() {
+        if !cut && s.len() <= budget {
             let out = encode(&m, Some(s));
-            if fits(&out, audience, s.len(), bytes, false) {
+            if fits(&out, budget, s.len(), bytes, false) {
                 return out;
             }
         }
@@ -323,10 +325,17 @@ pub(crate) fn terminal(
         log.pop();
         log.push("[truncated]".into());
     }
-    preview(m, "value", s, bytes, audience)
+    preview(m, "value", s, bytes, budget)
 }
 
-fn fault(id: &str, c: Counts, f: &Fault, history: &[Entry], audience: Audience) -> Output {
+fn fault(
+    limits: &Limits,
+    id: &str,
+    c: Counts,
+    f: &Fault,
+    history: &[Entry],
+    budget: usize,
+) -> Output {
     let mut m = base(id, c, "error");
     let code = match f {
         Fault::Syntax {
@@ -340,7 +349,7 @@ fn fault(id: &str, c: Counts, f: &Fault, history: &[Entry], audience: Audience) 
             column,
             ..
         } => {
-            m["message"] = json!(&message[..message.floor_char_boundary(limits::DIAGNOSTIC)]);
+            m["message"] = json!(&message[..message.floor_char_boundary(limits.diagnostic)]);
             m["line"] = json!(*line);
             m["column"] = json!(*column);
             if let Fault::Uncaught {
@@ -354,19 +363,19 @@ fn fault(id: &str, c: Counts, f: &Fault, history: &[Entry], audience: Audience) 
                 m["call"] = json!(n);
                 m["error"] = reason["code"].clone();
                 if reason["code"] == "answer_too_large" {
-                    m["max_bytes"] = json!(limits::ANSWER);
+                    m["max_bytes"] = json!(limits.answer);
                 }
                 m.as_object_mut().unwrap().remove("message");
                 if let Some(msg) = reason["message"].as_str() {
                     m["message"] = json!(msg);
                     if !fits(
                         &encode(&m, None),
-                        audience,
+                        budget,
                         msg.len(),
                         msg.len() as u64,
                         false,
                     ) {
-                        return preview(m, "message", msg, msg.len() as u64, audience);
+                        return preview(m, "message", msg, msg.len() as u64, budget);
                     }
                 }
                 return encode(&m, None);
@@ -385,7 +394,13 @@ fn fault(id: &str, c: Counts, f: &Fault, history: &[Entry], audience: Audience) 
         Fault::Memory | Fault::Depth => "memory_limit",
     };
     set_failure(&mut m, code);
-    encode(&m, None)
+    let out = encode(&m, None);
+    if !fits(&out, budget, 0, 0, false)
+        && let Some(message) = m["message"].as_str().map(str::to_owned)
+    {
+        return preview(m, "message", &message, message.len() as u64, budget);
+    }
+    out
 }
 
 impl Serialize for Output {

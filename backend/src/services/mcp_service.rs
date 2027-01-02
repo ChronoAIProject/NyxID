@@ -406,6 +406,8 @@ pub struct McpToolEndpoint {
     pub request_content_type: Option<String>,
     pub request_body_required: bool,
     pub response_description: Option<String>,
+    /// Display only. Excluded from storage, operation digests and execution.
+    pub result_type: Option<nyxid_programs::signatures::ResultType>,
     pub response: OperationResponseContract,
 }
 
@@ -2077,6 +2079,7 @@ pub(super) fn service_endpoints_to_mcp(eps: &[&ServiceEndpoint]) -> Vec<McpToolE
             request_body_schema: ep.request_body_schema.clone(),
             request_content_type: ep.request_content_type.clone(),
             request_body_required: ep.effective_request_body_required(),
+            result_type: None,
             response_description: ep.response_description.clone(),
             response: ep.response.clone(),
         })
@@ -2092,6 +2095,11 @@ fn stored_service_endpoints_to_mcp(
     catalog: Option<&DownstreamService>,
 ) -> Vec<McpToolEndpoint> {
     let mut endpoints = service_endpoints_to_mcp(eps);
+    if let Some(spec) = catalog.and_then(|c| super::catalog_spec_registry::spec_for_slug(&c.slug)) {
+        for endpoint in &mut endpoints {
+            endpoint.result_type = super::mcp_signatures::catalog_result_type(&spec, endpoint);
+        }
+    }
     super::lark_attachment_tool::stored_projections(catalog, &mut endpoints);
     super::image_publication::mark_catalog_operations(catalog, &mut endpoints);
     endpoints
@@ -2255,6 +2263,11 @@ fn parse_user_spec(
         });
     }
     let mut endpoints = parsed_endpoints_to_mcp(parsed);
+    for endpoint in &mut endpoints.endpoints {
+        let operation = &spec["paths"][&endpoint.path][endpoint.method.to_ascii_lowercase()];
+        endpoint.result_type =
+            super::mcp_signatures::result_type(spec, operation, &endpoint.response);
+    }
     // Async contracts come only from the exact compiled overlay; a different
     // document at a lookalike hosted URL never supplies NyxID extensions.
     if let Some(hosted) = hosted {
@@ -2351,6 +2364,7 @@ fn parsed_endpoints_to_mcp(parsed: Vec<openapi_parser::ParsedEndpoint>) -> Parse
             request_body_schema: parsed_endpoint.request_body_schema,
             request_content_type: parsed_endpoint.request_content_type,
             request_body_required: parsed_endpoint.request_body_required,
+            result_type: None,
             response_description: None,
             response: parsed_endpoint.response,
         });
@@ -2983,6 +2997,7 @@ fn build_generic_proxy_endpoint(service_label: &str) -> McpToolEndpoint {
         request_body_schema: None,
         request_content_type: Some("application/json".to_string()),
         request_body_required: false,
+        result_type: None,
         response_description: None,
         response: OperationResponseContract::default(),
     }
@@ -3499,6 +3514,7 @@ pub async fn load_public_tools(db: &mongodb::Database) -> AppResult<Vec<McpToolS
                 request_body_schema: Some(public_request_body_schema()),
                 request_content_type: Some("application/json".to_string()),
                 request_body_required: false,
+                result_type: None,
                 response_description: None,
                 response: OperationResponseContract::default(),
             })
@@ -11567,6 +11583,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         }
@@ -15840,6 +15857,7 @@ mod tests {
             })),
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -15881,6 +15899,7 @@ mod tests {
             })),
             request_content_type: Some("application/xml".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -15910,6 +15929,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -15939,6 +15959,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/x-tar".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -15987,6 +16008,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16023,6 +16045,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16081,6 +16104,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16127,6 +16151,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16167,6 +16192,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16205,6 +16231,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16237,6 +16264,7 @@ mod tests {
             })),
             request_content_type: None,
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16267,6 +16295,7 @@ mod tests {
             })),
             request_content_type: Some("*/*".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16302,6 +16331,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("text/plain".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16384,6 +16414,7 @@ mod tests {
             })),
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16419,6 +16450,7 @@ mod tests {
             })),
             request_content_type: None,
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16451,6 +16483,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/x-tar".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16487,6 +16520,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16525,6 +16559,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16577,6 +16612,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16636,6 +16672,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16683,6 +16720,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16717,6 +16755,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16775,6 +16814,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16840,6 +16880,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16895,6 +16936,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16940,6 +16982,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -16974,6 +17017,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("text/plain".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17014,6 +17058,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("text/plain".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17055,6 +17100,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("text/plain".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17096,6 +17142,7 @@ mod tests {
             })),
             request_content_type: Some("application/json".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17129,6 +17176,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/x-www-form-urlencoded".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17169,6 +17217,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17205,6 +17254,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17247,6 +17297,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17284,6 +17335,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17333,6 +17385,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17396,6 +17449,7 @@ mod tests {
             })),
             request_content_type: Some("multipart/form-data".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17433,6 +17487,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("text/plain".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17469,6 +17524,7 @@ mod tests {
             })),
             request_content_type: None,
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17497,6 +17553,7 @@ mod tests {
             })),
             request_content_type: Some("*/*".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17525,6 +17582,7 @@ mod tests {
             })),
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17550,6 +17608,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: Some("application/zip".to_string()),
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17579,6 +17638,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17604,6 +17664,7 @@ mod tests {
             })),
             request_content_type: Some("application/zip".to_string()),
             request_body_required: true,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };
@@ -17738,6 +17799,7 @@ mod tests {
             request_body_schema: None,
             request_content_type: None,
             request_body_required: false,
+            result_type: None,
             response_description: None,
             response: OperationResponseContract::default(),
         };

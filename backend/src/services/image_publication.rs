@@ -96,10 +96,12 @@ pub(crate) fn mark_catalog_operations(
 
 fn mark_publisher(endpoint: &mut McpToolEndpoint, connector: &Connector) {
     endpoint.attachment_input = Some(super::lark_attachment_tool::Projection::ImagePublication);
-    if let Some(spec) = super::catalog_spec_registry::spec_for_key(connector.managed_spec_key)
-        && let Some(description) = spec["paths"][PATH]["post"]["x-nyxid-chat-description"].as_str()
-    {
-        endpoint.description = Some(description.to_owned());
+    if let Some(spec) = super::catalog_spec_registry::spec_for_key(connector.managed_spec_key) {
+        let operation = &spec["paths"][PATH]["post"];
+        endpoint.result_type = super::mcp_signatures::catalog_result_type(&spec, endpoint);
+        if let Some(description) = operation["x-nyxid-chat-description"].as_str() {
+            endpoint.description = Some(description.to_owned());
+        }
     }
 }
 
