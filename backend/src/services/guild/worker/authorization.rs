@@ -721,6 +721,7 @@ pub(super) async fn admit(
             .update_many(
                 doc! {"parent.run":&prior.id,"user_id":&row.user_id,"workspace_id":&row.workspace_id,"conversation_id":thread},
                 vec![doc! {"$set":{"parent.run":&row.id,
+                "lease_until":{"$cond":[{"$eq":["$phase","linked"]},null,"$lease_until"]},
                 "due_at":{"$cond":[{"$eq":["$check_answer",true]},"$$NOW","$due_at"]}}}],
             )
             .session(&mut *tx)

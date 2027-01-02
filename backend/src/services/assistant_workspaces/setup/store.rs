@@ -386,11 +386,6 @@ pub(super) async fn save(
                     return Err(Error::Missing);
                 }
                 next.from_template = Some(true);
-            } else if payload["plan"]["departments"]
-                .as_array()
-                .is_some_and(|d| d.len() > 12)
-            {
-                security_readiness_service::require_serving(&state.db, templates::READY).await?;
             }
             if next.generation >= MAX_VERSIONS {
                 return Err(schema::issue("version", "version_limit"));
@@ -406,32 +401,9 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
-            if payload["plan"]["workspace_id"].is_string()
-                && payload["plan"]["coordinator"].is_string()
-                || payload["plan"]["agents"].as_array().is_some_and(|rows| {
-                    rows.iter().any(|a| {
-                        a["job"]
-                            .as_str()
-                            .is_some_and(|job| job.chars().count() > 240)
-                    })
-                })
-            {
-                security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY)
-                    .await?;
-            }
-            let agents = payload["plan"]["agents"].as_array().ok_or(Error::Invalid)?;
-            let mut required = Vec::new();
-            if agents.iter().any(|a| a.get("instructions").is_some()) {
-                required.push(plans::INSTRUCTIONS_READY);
-            }
-            if payload["plan"]["workspace_id"].is_string() {
-                if agents.iter().any(|a| a.get("tools").is_some()) {
-                    required.push(plans::HIRE_ACCESS_READY);
-                }
-                plans::hire_ready_with(state, &old.user_id, required).await?;
-            } else if !required.is_empty() {
-                security_readiness_service::require_serving_all(&state.db, &required).await?;
-            }
+            let plan: Plan =
+                serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Invalid)?;
+            templates::review_ready(state, &plan, &old.user_id).await?;
             if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.
                 next.app_plan = None;
@@ -765,7 +737,7 @@ pub(super) async fn draft_share(
                 path: field.into(),
                 reason: "organization_agents_only",
                 hint: Some(
-                    "Leave this out for a personal agent. Its owner chooses it in the sharing dialog. A coordinator gets the right to create work when it is appointed."
+                    "Leave this out for a personal agent. Its owner chooses it in the sharing dialog."
                         .into(),
                 ),
             });

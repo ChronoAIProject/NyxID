@@ -111,6 +111,9 @@ pub struct Link {
     pub waits: i32,
     #[serde(default)]
     pub terminal: bool,
+    /// Highest end admitted to synthesis or applied to the held turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presented_revision: Option<i64>,
     #[serde(default)]
     pub pending: Vec<Delivery>,
     #[serde(default)]

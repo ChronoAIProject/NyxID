@@ -43,6 +43,7 @@ pub(in crate::services::assistant_workspaces) enum Kind {
     Nyxbot,
     Specialist,
     NewSpecialist,
+    WorkspaceAgent,
     Connected,
     Cma,
 }
@@ -299,6 +300,26 @@ pub(in crate::services::assistant_workspaces) fn issue(
     }
 }
 
+pub(super) const WORKSPACE_AGENT_FIELDS: [&str; 4] = ["ref", "kind", "id", "job"];
+
+fn workspace_agent_fields(row: &Value) -> bool {
+    row["kind"] == "workspace_agent"
+        && row.as_object().is_some_and(|fields| {
+            fields.len() == WORKSPACE_AGENT_FIELDS.len()
+                && WORKSPACE_AGENT_FIELDS
+                    .iter()
+                    .all(|key| fields.contains_key(*key))
+        })
+}
+
+fn invalid_workspace_agent_fields(plan: &Value) -> Option<String> {
+    let i = plan["agents"]
+        .as_array()?
+        .iter()
+        .position(|row| row["kind"] == "workspace_agent" && !workspace_agent_fields(row))?;
+    Some(format!("agents[{i}]"))
+}
+
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
     if name == "draft_workspace" && args.get("template_id").is_some() && args.get("plan").is_some()
@@ -310,28 +331,51 @@ pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
         });
     }
     let spec = if matches!(name, "draft_workspace" | "revise_workspace") {
-        plan_spec(name, args["plan"].get("workspace_id").is_some())
+        let hire = args["plan"].get("workspace_id").is_some();
+        if hire && let Some(path) = invalid_workspace_agent_fields(&args["plan"]) {
+            return diagnostic(name, &path, "workspace_agent_fields");
+        }
+        plan_spec(name, hire)
     } else {
         tool_schema(name)
     };
     let (path, reason) = shape_error(args, &spec);
-    diagnostic(name, &path, reason)
+    describe_issue(name, &path, reason, Some(spec))
 }
 
 // Return only server-owned paths and schema constraints. In particular
 // never put a rejected value or an unexpected property name in the reply.
 pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
+    describe_issue(name, path, reason, None)
+}
+
+fn describe_issue(name: &str, path: &str, reason: &str, spec: Option<Value>) -> Value {
     let mut reply = json!({"error":"invalid","path":path,"reason":reason});
-    if !matches!(name, "draft_workspace" | "revise_workspace") {
+    let workspace_agent = matches!(
+        reason,
+        "existing_workspace_agent"
+            | "workspace_agent_id"
+            | "workspace_agent_fields"
+            | "already_coordinator"
+    );
+    if !workspace_agent && !matches!(name, "draft_workspace" | "revise_workspace") {
         return reply;
     }
-    let hire = path.contains("department_id") || path == "workspace_id" || path.ends_with(".tools");
-    let schema = plan_spec(name, hire);
+    let schema = spec.unwrap_or_else(|| {
+        let hire = workspace_agent
+            || path.contains("department_id")
+            || path == "workspace_id"
+            || path.ends_with(".tools");
+        plan_spec(name, hire)
+    });
     let mut item = &schema;
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
     }
     reply["expected"] = expectation(item, path, &Value::Null);
+    if reason == "workspace_agent_fields" {
+        reply["expected"] = json!({"type":"object","allowed_fields":WORKSPACE_AGENT_FIELDS,"required":WORKSPACE_AGENT_FIELDS});
+    }
     if path.ends_with(".access") {
         reply["expected"]["description"] = json!(
             "Who can assign work. Defaults to workspace for new department specialists in an existing workspace. In a new workspace the default is owner for personal agents and workspace for organization agents."
@@ -366,6 +410,13 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
         "unsupported_settings" | "unexpected_field" | "person_only" => {
             "Omit this field for this agent and preserve its existing settings."
         }
+        "existing_workspace_agent" => {
+            "Use new_specialist for a department. Only a plan with workspace_id can appoint a workspace_agent. Set coordinator to its ref and use the exact id from nyxid__guild_list_agents."
+        }
+        "workspace_agent_fields" => "For workspace_agent send only ref, kind, id and job.",
+        "workspace_agent_id" => {
+            "Copy the exact id of an active, enabled agent from nyxid__guild_list_agents for this workspace."
+        }
         "agent_kind" => "Copy the kind that matches the exact agent ID in the inventory.",
         "invalid_name" if path.starts_with("agents[") => {
             "Use a distinct name. For a new specialist use 1–32 ASCII letters, digits or hyphens, starting with a letter or digit. For a computer use a visible single line."
@@ -393,6 +444,9 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
         }
         "computer_unavailable" => {
             "Computer setup is unavailable. Keep this computer in the plan and tell the owner setup must wait."
+        }
+        "already_coordinator" => {
+            "This agent already coordinates this workspace. Choose a different agent or omit the appointment."
         }
         "already_granted" => "Omit this existing permission. Request additions only.",
         "name_taken" => "Choose an unused handle or use the existing specialist ID.",
@@ -516,13 +570,20 @@ pub(super) fn expectation(mut item: &Value, path: &str, mut value: &Value) -> Va
     expected
 }
 
-// Parse the typed request first (including duplicate field rejection). Only
-// inspect a rejected document to locate a schema-owned label, never the
-// decoder message, an unknown key, or any supplied text.
 impl Edit {
     pub(crate) fn parse(raw: &serde_json::value::RawValue) -> Result<Self> {
-        serde_json::from_str(raw.get()).map_err(|_| {
-            let value: Value = serde_json::from_str(raw.get()).unwrap_or_default();
+        // Keep duplicate-field rejection. Typed defaults hide explicit nulls and empty arrays.
+        let edit = serde_json::from_str::<Self>(raw.get());
+        let value = match edit {
+            Ok(edit) if edit.plan.workspace_agent().is_none() => return Ok(edit),
+            _ => serde_json::from_str::<Value>(raw.get()).unwrap_or_default(),
+        };
+        if let Ok(edit) = &edit {
+            edit.plan.check_workspace_agent_fields(&value["plan"])?;
+        } else if let Some(path) = invalid_workspace_agent_fields(&value["plan"]) {
+            return Err(issue(path, "workspace_agent_fields"));
+        }
+        edit.map_err(|_| {
             let mut spec = plan_spec("revise_workspace", false);
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
@@ -632,6 +693,19 @@ impl Plan {
         self.workspace_id.is_some() && !self.coordinator.is_empty()
     }
 
+    pub(in crate::services::assistant_workspaces) fn workspace_agent(&self) -> Option<&Agent> {
+        self.agents.iter().find(|a| a.kind == Kind::WorkspaceAgent)
+    }
+
+    pub(super) fn check_workspace_agent_fields(&self, raw: &Value) -> Result<()> {
+        for (i, agent) in self.agents.iter().enumerate() {
+            if agent.kind == Kind::WorkspaceAgent && !workspace_agent_fields(&raw["agents"][i]) {
+                return Err(issue(format!("agents[{i}]"), "workspace_agent_fields"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn has_hire_access(&self) -> bool {
         self.agents.iter().any(|a| a.tools.is_some())
     }
@@ -640,6 +714,9 @@ impl Plan {
         if self.workspace_id.is_some() {
             for a in &mut self.agents {
                 use crate::models::guild_share::Assignment;
+                if a.kind == Kind::WorkspaceAgent {
+                    continue;
+                }
                 if a.reference == self.coordinator {
                     a.access = Some(Assignment::Owner);
                 } else {
@@ -725,7 +802,22 @@ impl Plan {
             {
                 return Err(bad("tools", "unexpected_field"));
             }
-            if self.appoints() && a.reference == self.coordinator {
+            if a.kind == Kind::WorkspaceAgent {
+                if !self.appoints() || a.reference != self.coordinator || a.open {
+                    return Err(bad("kind", "existing_workspace_agent"));
+                }
+                if a.department_id.is_some() {
+                    return Err(bad("department_id", "is_coordinator"));
+                }
+                if a.access.is_some() {
+                    return Err(bad("access", "unexpected_field"));
+                }
+                if a.id.as_ref().is_none_or(|id| {
+                    guild_client::contract::ids::AgentId::try_from(id.clone()).is_err()
+                }) {
+                    return Err(bad("id", "workspace_agent_id"));
+                }
+            } else if self.appoints() && a.reference == self.coordinator {
                 if !matches!(a.kind, Kind::NewSpecialist | Kind::Specialist) || a.open {
                     return Err(bad("kind", "existing_workspace_agent"));
                 }
@@ -861,7 +953,7 @@ impl Plan {
             {
                 return Err(bad("repository_access", "invalid_value"));
             }
-            let external = matches!(a.kind, Kind::Connected | Kind::Cma);
+            let external = matches!(a.kind, Kind::Connected | Kind::Cma | Kind::WorkspaceAgent);
             for (field, present) in [
                 ("mode", external && a.mode.is_some()),
                 ("model", external && a.model.is_some()),
@@ -1101,10 +1193,10 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let mut hire = object(
         json!({
             "workspace_id":string(30),
-            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Personal specialist ref without department_id. The owner reviews replacement and access to all work."},
+            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Optional ref of one agent in this plan. Omit department_id for this agent. The person reviews replacing the current coordinator and access to all work."},
             "agents":{"type":"array","minItems":1,"maxItems":32,"items":object(json!({
                 "ref":plan["properties"]["agents"]["items"]["properties"]["ref"],
-                "kind":{"type":"string","enum":["new_specialist","specialist"],"description":"Supply name for new_specialist or the personal inventory id for specialist (coordinator only)."},
+                "kind":{"type":"string","enum":["new_specialist","specialist","workspace_agent"],"description":"Supply name for new_specialist. For the coordinator only, use specialist with a personal inventory id or workspace_agent with only ref, kind, job and the exact id from nyxid__guild_list_agents."},
                 "id":string(256),"name":string(32),"job":string(MAX_JOB),"instructions":instructions,
                 "department_id":{"type":"string","minLength":1,"maxLength":30,"description":"Required except for the coordinator."}
             }),json!(["ref","kind","job"]))}

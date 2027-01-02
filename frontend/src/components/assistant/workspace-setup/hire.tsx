@@ -24,6 +24,7 @@ function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) 
   if (inventory.error) return <Problem error={inventory.error} retry={() => void inventory.refetch()} />;
   return <form className="space-y-3" onSubmit={form.handleSubmit(data => change.mutate({ plan: { ...card.plan, agents: data.agents } }))}>
     {agents.map((agent, i) => {
+      if (agent.kind === "workspace_agent") return null;
       const update = (next: PlanAgent) => form.setValue(`agents.${i}`, next);
       return <fieldset className="min-w-0 space-y-2" key={agent.ref} disabled={change.isPending}>
         <Label asChild><legend>{agent.name ?? card.agents[i]?.name}</legend></Label>
@@ -50,6 +51,7 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
   const pending = change.isPending;
   const individual = card.plan.agents.some(agent => agent.instructions);
   const canCreate = individual ? card.create_ready && card.can_approve : card.confirm_team;
+  const appointOnly = card.plan.agents.every(a => a.kind === "workspace_agent");
   const title = card.plan.coordinator ? t("Appoint coordinator") : t("Add specialists");
   const retry = scope.review && reviewRetry(change.error, change.variables);
   if (scope.review && change.error && !retry) return <Problem error={change.error} retry={refresh} />;
@@ -71,7 +73,7 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
       {card.needs_review && <p role="alert" className="text-ask">{t("The reviewed settings or access changed. Check them before finishing this step.")}</p>}
       {retry && <p role="alert" className="text-ask">{retry}</p>}
       <div data-review-actions className="flex flex-wrap items-center gap-2">
-        <p className="w-full">{t("NyxID will connect to this workspace if needed to manage agents and run and create work.")}</p>
+        {!appointOnly && <p className="w-full">{t("NyxID will connect to this workspace if needed to manage agents and run and create work.")}</p>}
         {card.needs_review || card.refresh_required
           ? <Button disabled={pending} onClick={() => change.mutate({ plan: card.plan })}>{t("Refresh review")}</Button>
           : <DecisionButton review={scope.review} disabled={pending || !canCreate || card.payer !== scope.owner}
@@ -79,11 +81,11 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
                 confirm_coordinator: true, ...(!individual && { confirm_team: true }), start_goal: false,
                 ...(card.plan.agents.some(a => a.tools) && { confirm_hire_access: true }),
               })}>
-              <ShieldCheck />{card.plan.coordinator ? t("Share and appoint") : t("Create and share")}
+              <ShieldCheck />{appointOnly ? t("Appoint coordinator") : card.plan.coordinator ? t("Share and appoint") : t("Create and share")}
             </DecisionButton>}
-        <Button variant="quiet" disabled={pending} onClick={() => edit(true)}>
+        {!appointOnly && <Button variant="quiet" disabled={pending} onClick={() => edit(true)}>
           {card.plan.agents.some(a => a.kind === "new_specialist") ? t("Edit access") : t("Edit instructions")}
-        </Button>
+        </Button>}
         <DecisionButton review={scope.review} variant={scope.review ? "deny" : "text"} disabled={pending} onClick={() => change.mutate({ stop: true })}>{t("Decline")}</DecisionButton>
       </div>
     </>}

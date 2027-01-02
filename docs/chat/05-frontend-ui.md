@@ -1572,11 +1572,16 @@ Both views show agents only. Below the diagram, the draft shows the audience,
 payers and what the coordinator can read. A create-ready draft also shows
 costs, daily starts and spending limits before the first confirmation.
 
-Each filled role has a row in proposal order. The row shows who can
-assign work, whether the specialist can create work for others, the
-payer, permission mode and model. The card and individual review show
-the public description from the sharing proposal. For connected agents,
-the job is the public description. Existing and requested access stay
+Each filled role has a row in proposal order. For an existing workspace
+agent the row shows its ID next to its name, its owner and payer, and
+the coordinator's authority to read, give out, move and stop work. Use
+the member name when the server supplies it. If the plan only appoints
+a coordinator, the final step shows that setup is checking the appointment.
+For a specialist the row shows who can assign work, whether the specialist
+can create work for others, the payer, permission mode and model. The card
+and individual review show the public description from the sharing
+proposal. For connected agents, the job is the public description.
+Existing and requested access stay
 visible without expanding the row. Existing access includes the current
 model and permission mode when available. An empty section says **None**.
 The review distinguishes selected skills from those a new specialist

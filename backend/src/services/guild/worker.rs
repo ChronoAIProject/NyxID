@@ -448,22 +448,34 @@ fn completed_organization_turn(row: &Run) -> bool {
         && !values::pending(row)
 }
 
+fn delivery_limit_reached(row: &Run) -> bool {
+    row.delivery_deadline
+        .is_some_and(|at| at <= DateTime::now())
+}
+
 fn delivery_expired(row: &Run) -> bool {
-    row.delivery_wait_at
-        .is_some_and(|at| Utc::now() - at.to_chrono() >= chrono::TimeDelta::hours(24))
+    delivery_limit_reached(row)
+        || row
+            .delivery_wait_at
+            .is_some_and(|at| Utc::now() - at.to_chrono() >= chrono::TimeDelta::hours(24))
 }
 
 // Keep the lease and parent-return checks in step with expired(). Both
 // callers already require a run with no stop reason.
 pub(super) fn before_deadline() -> Document {
-    doc! {"$gt":[{"$cond":[{"$and":[{"$eq":["$phase","settled"]},"$has_children","$deadline"]},
+    doc! {"$and":[
+    {"$or":[{"$not":["$delivery_deadline"]},{"$gt":["$delivery_deadline","$$NOW"]}]},
+    {"$gt":[{"$cond":[{"$and":[{"$eq":["$phase","settled"]},"$has_children","$deadline"]},
     {"$max":["$deadline",{"$add":["$sent_at",limits::CHILD_WAIT.num_milliseconds()]}]},
-    "$deadline"]},"$$NOW"]}
+    "$deadline"]},"$$NOW"]}]}
 }
 
 fn expired(row: &Run) -> Option<&'static str> {
     if completed_organization_turn(row) {
         return delivery_expired(row).then_some("delivery_timeout");
+    }
+    if delivery_limit_reached(row) {
+        return Some("delivery_timeout");
     }
     let Some(at) = row.deadline else {
         return Some("timeout");
@@ -698,6 +710,7 @@ async fn execute(
                 // deliberately hide a thread that no longer has authority.
                 let latest = store::owned(db, &row).await?;
                 if latest.phase != row.phase
+                    || latest.has_children != row.has_children
                     || latest.reason.is_some()
                     || latest.stop_check.is_some()
                     || store::revoked(db, &latest).await?

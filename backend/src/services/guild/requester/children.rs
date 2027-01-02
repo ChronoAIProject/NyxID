@@ -8,19 +8,59 @@ use input::synthesis;
 
 /// A child message can arrive between the draft and the last child outcome.
 /// Bind the exact pending set to the next turn in the run admission transaction.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Batch {
     link: String,
     receipts: Vec<String>,
     messages: Vec<(String, String)>,
     refused: Option<String>,
     carry: bool,
+    /// Match the link version used to render this input, including a
+    /// legacy end that belonged to a previous round.
+    guard: Document,
+    presented: Document,
 }
 
 impl Batch {
     pub(in crate::services::guild) fn carried(&self) -> bool {
         self.carry
     }
+
+    pub(in crate::services::guild) fn verified_end(&self) -> bool {
+        self.presented.contains_key("presented_revision")
+    }
+}
+
+/// A carried organization link must move with the new execution key. This
+/// is the same admission transaction and the same single write per link.
+pub(crate) async fn carry(
+    db: &Database,
+    tx: &mut ClientSession,
+    claim: &worker::ClaimInput,
+    thread: &AssistantConversation,
+    key: &str,
+) -> AppResult<()> {
+    for batch in claim.children.iter().filter(|b| b.carry) {
+        let m = &claim.marker;
+        let mut filter = doc! {"_id":&batch.link,"user_id":&thread.user_id,"conversation_id":&thread.id,
+        "parent.run":&m.run_id,"parent.round":m.round-1,"credential_id":&thread.credential_api_key_id};
+        filter.extend(batch.guard.clone());
+        let mut update = doc! {"$inc":{"parent.round":1}};
+        if !m.owner_kind.is_person() && !batch.guard.is_empty() {
+            filter.extend(doc! {"owner_kind":"organization","generation":m.share_generation});
+            update.insert("$set", doc! {"credential_id":key,"lease_until":null});
+        }
+        if links(db)
+            .update_one(filter, update)
+            .session(&mut *tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(AppError::AssistantTurnActive);
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::services::guild) async fn consume(
@@ -30,31 +70,28 @@ pub(in crate::services::guild) async fn consume(
     batches: &[Batch],
 ) -> AppResult<Vec<(String, String)>> {
     let mut delivered = vec![];
-    for b in batches {
+    for b in batches.iter().filter(|b| !b.carry) {
         let mut filter = doc! {"_id":&b.link, "user_id":&run.user_id, "parent.run":&run.id,
         "parent.round":run.round};
-        if b.carry {
-            // A return racing this transaction either moves with the link or
-            // causes a write conflict. Never reset a send, lease or receipt.
-            if links(db)
-                .update_one(filter, doc! {"$inc":{"parent.round":1}})
-                .session(&mut *tx)
-                .await?
-                .matched_count
-                != 1
-            {
-                return Err(AppError::AssistantTurnActive);
-            }
-            continue;
-        }
-        filter.extend(doc! {"phase":"linked","terminal":true,
-        "$expr":{"$eq":["$pending.receipt",&b.receipts]}});
+        filter.extend(b.guard.clone());
+        filter.extend(doc! {"phase":"linked","terminal":true});
+        filter.insert("$expr", doc! {"$eq":["$pending.receipt",&b.receipts]});
         if let Some(reason) = &b.refused {
             filter.remove("terminal");
             filter.extend(doc! {"phase":"ended","reason":reason});
         }
-        let update = doc! {"$set":{"pending":[],"due_at":null},
-        "$addToSet":{"consumed":{"$each":&b.receipts}}};
+        let mut fields = b.presented.clone();
+        fields.extend(doc! {"pending":[],"due_at":null});
+        if !run.owner_kind.is_person() {
+            fields.insert("lease_until", bson::Bson::Null);
+        }
+        let mut update = doc! {};
+        if let Ok(consumed) = fields.get_array_mut("consumed") {
+            consumed.extend(b.receipts.iter().cloned().map(bson::Bson::String));
+        } else {
+            update.insert("$addToSet", doc! {"consumed":{"$each":&b.receipts}});
+        }
+        update.insert("$set", fields);
         if links(db)
             .update_one(filter, update)
             .session(&mut *tx)
@@ -73,17 +110,28 @@ async fn batch(
     db: &Database,
     run: &Run,
     corrected: bool,
+    recover: bool,
 ) -> AppResult<Option<(Vec<Link>, worker::service_jobs::Batch)>> {
     if run.round >= limits::SYNTHESIS_ROUNDS {
         return Err(invalid());
     }
     let max = i64::from(limits::CHILDREN_PER_PARENT) + i64::from(limits::WAITING_QUESTIONS);
+    let current = doc! {"parent.round":run.round,
+    "$or":[{"communication":null},{"communication.wait":true}],
+    "turn_id":{"$in":run.turn_id.iter().chain(&run.child_turns).collect::<Vec<_>>()}};
+    let mut rounds = vec![current];
+    if recover && run.round > 0 {
+        // A later end may already be visible before either push arrives.
+        rounds.push(doc! {"parent.round":{"$lt":run.round},"phase":"linked",
+        "communication":null,"terminal":true,
+        "turn_id":{"$in":run.previous_turns.iter().chain(&run.child_turns).collect::<Vec<_>>()}});
+    }
     let children: Vec<Link> = links(db)
         .find(
-            doc! {"parent.run":&run.id,"parent.round":run.round,"user_id":&run.user_id,
-            "$or":[{"communication":null},{"communication.wait":true}],"workspace_id":&run.workspace_id,"parent.item":&run.item,"turn_id":{"$in":run.turn_id.iter().chain(&run.child_turns).collect::<Vec<_>>()}},
+            doc! {"parent.run":&run.id,"user_id":&run.user_id,"workspace_id":&run.workspace_id,
+            "parent.item":&run.item,"$or":rounds},
         )
-        .limit(max+1)
+        .limit(max + 1)
         .await?
         .try_collect()
         .await?;
@@ -96,6 +144,9 @@ async fn batch(
         })
     {
         return Err(invalid());
+    }
+    for child in &children {
+        revisions::restore_order(db, child, false).await?;
     }
     let blocked = children
         .iter()
@@ -116,7 +167,7 @@ pub(in crate::services::guild) async fn actionable(
     run: &Run,
     corrected: bool,
 ) -> AppResult<bool> {
-    Ok(batch(db, run, corrected).await?.is_some())
+    Ok(batch(db, run, corrected, false).await?.is_some())
 }
 
 pub(in crate::services::guild) async fn resume(
@@ -126,11 +177,11 @@ pub(in crate::services::guild) async fn resume(
     engine: &dyn worker::Engine,
     correction: Option<worker::Correction>,
 ) -> AppResult<bool> {
-    ready(db).await?;
+    let revisions = ready_parts(db).await?;
     if !run.service_jobs.is_empty() {
         Box::pin(worker::service_jobs::recheck(state, db, run)).await?;
     }
-    let Some((children, jobs)) = batch(db, run, correction.is_some()).await? else {
+    let Some((children, jobs)) = batch(db, run, correction.is_some(), revisions).await? else {
         return Ok(false);
     };
     let thread = db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
@@ -169,7 +220,14 @@ pub(in crate::services::guild) async fn resume(
         }
         directory = Some(access.directory);
     }
-    for child in children {
+    for mut child in children {
+        let round = child.parent.as_ref().ok_or_else(invalid)?.round;
+        let earlier = round < run.round;
+        if earlier && !run.owner_kind.is_person() && child.owner_kind == run.owner_kind {
+            child
+                .credential_id
+                .clone_from(&thread.credential_api_key_id);
+        }
         access::local(db, &child, &thread).await?;
         let a = access::Access::load(state, &child).await?;
         directory.get_or_insert_with(|| a.directory.clone());
@@ -181,11 +239,12 @@ pub(in crate::services::guild) async fn resume(
         if !child.terminal && child.phase != "ended" {
             results.push(json!({"status":"still_pending","question":child.communication.is_some(),"item":child.item}));
             batches.push(Batch {
-                link: child.id,
-                receipts: vec![],
-                messages: vec![],
-                refused: None,
+                link: child.id.clone(),
+                guard: if revisions && child.communication.is_none() {
+                    doc!{"phase":&child.phase,"terminal":{"$ne":true},"$expr":revisions::version(&child)}
+                } else {Document::new()},
                 carry: true,
+                ..Default::default()
             });
             continue;
         }
@@ -204,10 +263,8 @@ pub(in crate::services::guild) async fn resume(
             results.push(result);
             batches.push(Batch {
                 link: child.id,
-                receipts: vec![],
-                messages: vec![],
                 refused: child.reason,
-                carry: false,
+                ..Default::default()
             });
             continue;
         }
@@ -217,27 +274,58 @@ pub(in crate::services::guild) async fn resume(
             results.push(json!({"assignee":child.target,"status":"creation_refused","reason":create::refusal(child.reason.as_deref())}));
             batches.push(Batch {
                 link: child.id,
-                receipts: vec![],
-                messages: vec![],
                 refused: child.reason,
-                carry: false,
+                ..Default::default()
             });
             continue;
         }
         let w = a.read(&child).await?;
-        if !crate::services::guild::work_over(&w) {
-            return Err(invalid());
-        }
-        let mut outcome = render::outcome(&a, &w).await?;
-        outcome["title"] = json!(goals::facts::text(&w.title, 200));
-        let mut messages = vec![];
+        let revision = revisions::revision(&w)?;
         let mut batch = Batch {
             link: child.id.clone(),
-            receipts: vec![],
-            messages: vec![],
-            refused: None,
-            carry: false,
+            ..Default::default()
         };
+        let over = crate::services::guild::work_over(&w);
+        if revisions {
+            if revision < child.revision {
+                return Ok(false);
+            }
+            if !over {
+                revisions::snapshot(db, &child, &w, true).await?;
+                return Ok(false);
+            }
+            if earlier
+                && revision == child.revision
+                && child
+                    .presented_revision
+                    .is_none_or(|shown| shown == revision)
+            {
+                continue;
+            }
+            batch.guard = doc! {"parent.round":round,"presented_revision":child.presented_revision,
+            "$and":[{"$expr":revisions::version(&child)}]};
+            batch.presented = revisions::observe(
+                &child,
+                w.id.as_str(),
+                revision,
+                revisions::status(&w).as_deref(),
+                revisions::Source::Read,
+            )?
+            .unwrap_or_default();
+            batch
+                .presented
+                .extend(doc! {"presented_revision":revision,"parent.round":run.round});
+        } else if !over {
+            return Err(invalid());
+        }
+        let mut outcome = if revisions && child.presented_revision == Some(revision) {
+            json!({"item":w.id,"already_delivered":true})
+        } else {
+            let mut result = render::outcome(&a, &w).await?;
+            result["title"] = json!(goals::facts::text(&w.title, 200));
+            result
+        };
+        let mut messages = vec![];
         for d in &child.pending {
             if d.turn.is_some() || d.kind != "message" {
                 return Ok(false);
@@ -308,6 +396,7 @@ pub(in crate::services::guild) async fn resume(
             share_generation: run.generation,
             owner_kind: run.owner_kind,
         },
+        communication_revision: run.communication_revision,
         children: batches,
         directed: vec![],
         guidance,

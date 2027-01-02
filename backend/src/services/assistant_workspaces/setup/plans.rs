@@ -24,6 +24,7 @@ pub(crate) const READY: &str = "assistant:workspace-plans-v1";
 pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
 pub(crate) const INSTRUCTIONS_READY: &str = "assistant:workspace-role-instructions-v1";
 pub(crate) const COORDINATOR_READY: &str = "assistant:workspace-plan-coordinator-v1";
+pub(crate) const ANY_COORDINATOR_READY: &str = "assistant:workspace-plan-any-coordinator-v1";
 pub(crate) const HIRE_READY: &str = "assistant:workspace-plan-hire-v1";
 pub(crate) const HIRE_ACCESS_READY: &str = "assistant:workspace-plan-hire-access-v1";
 
@@ -520,7 +521,8 @@ pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool 
                 row["ready"] == true
                     && a.matches_hire_access(row)
                     && (a.kind == Kind::NewSpecialist
-                        || (a.kind == Kind::Specialist && a.reference == plan.coordinator))
+                        || (matches!(a.kind, Kind::Specialist | Kind::WorkspaceAgent)
+                            && a.reference == plan.coordinator))
             });
     }
     head.app_plan.is_some()
