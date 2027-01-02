@@ -10,7 +10,28 @@ pub fn signature(schema: &Value) -> String {
     {
         return RECORD.into();
     }
-    render(schema, 0, 0).unwrap_or_else(|| RECORD.into())
+    render(schema, 0, 0, None).unwrap_or_else(|| RECORD.into())
+}
+
+/// A bounded display hint. Only the schema renderer can construct one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultType(String);
+
+impl ResultType {
+    pub fn new(schema: &Value) -> Option<Self> {
+        // Try the full type first. On overflow retain complete outer
+        // shapes, replacing deeper subtrees with unknown as a unit.
+        let text = render(schema, 0, 0, None).or_else(|| {
+            (1..=4)
+                .rev()
+                .find_map(|cut| render(schema, 0, 0, Some(cut)))
+        })?;
+        (text != "unknown").then_some(Self(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 fn quote(s: &str) -> Option<String> {
@@ -98,7 +119,7 @@ fn required_by(choice: &Value) -> Option<BTreeSet<&str>> {
     map.get("required").map_or(Some(BTreeSet::new()), names)
 }
 
-fn object(schema: &Value, choices: &[Value], depth: usize) -> Option<String> {
+fn object(schema: &Value, choices: &[Value], depth: usize, cut: Option<usize>) -> Option<String> {
     let mut fields = BTreeMap::new();
     if let Some(properties) = schema.get("properties") {
         let Some(properties) = properties.as_object() else {
@@ -145,7 +166,7 @@ fn object(schema: &Value, choices: &[Value], depth: usize) -> Option<String> {
             output.push('?');
         }
         output.push_str(": ");
-        output.push_str(&render(&schema["properties"][name], depth + 1, 0)?);
+        output.push_str(&render(&schema["properties"][name], depth + 1, 0, cut)?);
         if output.len() + 2 > MAX_BYTES {
             return None;
         }
@@ -155,7 +176,10 @@ fn object(schema: &Value, choices: &[Value], depth: usize) -> Option<String> {
 }
 
 // None propagates a size or depth limit to the entire argument. Unknown is local.
-fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
+fn render(schema: &Value, depth: usize, union_depth: usize, cut: Option<usize>) -> Option<String> {
+    if cut == Some(depth) {
+        return Some("unknown".into());
+    }
     if depth >= 4 || union_depth >= 4 {
         return None;
     }
@@ -205,7 +229,7 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
     }) {
         return unknown();
     }
-    // Only the outer argument is known to be an object without an explicit type.
+    // Only the outer schema infers an object from properties or required.
     let kind = match map.get("type") {
         None if depth == 0
             && union_depth == 0
@@ -242,7 +266,7 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
                 return unknown();
             };
             if kind == Some("object") {
-                object(schema, members, depth)?
+                object(schema, members, depth, cut)?
             } else if kind.is_some()
                 || ["properties", "items", "required", "additionalProperties"]
                     .iter()
@@ -253,7 +277,7 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
                 union(
                     members
                         .iter()
-                        .map(|member| render(member, depth, union_depth + 1)),
+                        .map(|member| render(member, depth, union_depth + 1, cut)),
                 )?
             }
         }
@@ -263,7 +287,7 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
             Some("integer" | "number") => "number".into(),
             Some("null") => "null".into(),
             Some("array") => {
-                let item = render(&schema["items"], depth + 1, 0)?;
+                let item = render(&schema["items"], depth + 1, 0, cut)?;
                 if item.starts_with('-')
                     || (item.contains(" | ") && schema["items"]["type"] != "array")
                 {
@@ -272,7 +296,7 @@ fn render(schema: &Value, depth: usize, union_depth: usize) -> Option<String> {
                     format!("{item}[]")
                 }
             }
-            Some("object") => object(schema, &[], depth)?,
+            Some("object") => object(schema, &[], depth, cut)?,
             _ => return unknown(),
         },
     };

@@ -18,22 +18,24 @@ static POOL: LazyLock<Pool> = LazyLock::new(|| {
         .clamp(2, 8);
     Pool {
         workers: Arc::new(Semaphore::new(n)),
-        queue: Semaphore::new(limits::QUEUE),
+        queue: Semaphore::new(limits::DEFAULT.queue),
         callers: Mutex::default(),
     }
 });
 
 pub(crate) async fn blocking<T: Send + 'static>(
     caller: &str,
+    policy: &crate::Limits,
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    POOL.run(caller, job).await
+    POOL.run(caller, policy, job).await
 }
 
 impl Pool {
     async fn run<T: Send + 'static>(
         &self,
         caller: &str,
+        policy: &crate::Limits,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let busy = Failure("capacity_limit");
@@ -49,16 +51,25 @@ impl Pool {
                     lane
                 })
         };
-        let permits = tokio::time::timeout(Duration::from_millis(limits::QUEUE_MS), async {
+        let permits = tokio::time::timeout(Duration::from_millis(policy.queue_ms), async {
             let one = lane.acquire_owned().await.map_err(|_| busy)?;
-            let _waiting = self.queue.try_acquire().map_err(|_| busy)?;
+            // Check the lower host cap against the same process-wide queue.
+            // Release the headroom immediately, retaining one waiting place.
+            let headroom = limits::DEFAULT.queue - policy.queue;
+            let mut waiting = self
+                .queue
+                .try_acquire_many(1 + headroom as u32)
+                .map_err(|_| busy)?;
+            drop(waiting.split(headroom));
             let worker = self
                 .workers
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| busy)?;
-            Ok((one, worker))
+            // Tuple fields drop in order. Return the worker before the next
+            // job for this caller can acquire the lane and take another worker.
+            Ok((worker, one))
         })
         .await
         .map_err(|_| busy)??;
@@ -77,9 +88,10 @@ pub(crate) async fn replay(
     input: &Data,
     entries: &[Entry],
     limits: Limits,
+    policy: &crate::Limits,
 ) -> Result<(CodeId, Turn)> {
     let (program, input, entries) = (program.clone(), input.clone(), entries.to_vec());
-    blocking(caller, move || {
+    blocking(caller, policy, move || {
         static ENGINE: LazyLock<std::result::Result<Engine, program_engine::Error>> =
             LazyLock::new(Engine::new);
         let engine = ENGINE.as_ref().map_err(|_| Failure("engine_unavailable"))?;
@@ -94,10 +106,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn lower_queue_limit_and_timeout_release_the_shared_place() {
+        let pool = Pool {
+            workers: Arc::new(Semaphore::new(0)),
+            queue: Semaphore::new(limits::DEFAULT.queue),
+            callers: Mutex::default(),
+        };
+        let policy = crate::Limits {
+            queue: 1,
+            queue_ms: 5,
+            ..limits::DEFAULT
+        };
+        let held = pool.queue.acquire().await.unwrap();
+        assert_eq!(
+            pool.run("other", &policy, || Ok(())).await,
+            Err(Failure("capacity_limit"))
+        );
+        drop(held);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            pool.run("owner", &policy, || Ok(())),
+        )
+        .await;
+        assert_eq!(result.unwrap(), Err(Failure("capacity_limit")));
+        assert_eq!(pool.queue.available_permits(), limits::DEFAULT.queue);
+        pool.workers.add_permits(1);
+        assert_eq!(pool.run("owner", &policy, || Ok(())).await, Ok(()));
+    }
+
+    #[tokio::test]
     async fn queued_timeout_cancellation_and_per_caller_fairness() {
         let pool = Arc::new(Pool {
             workers: Arc::new(Semaphore::new(2)),
-            queue: Semaphore::new(limits::QUEUE),
+            queue: Semaphore::new(limits::DEFAULT.queue),
             callers: Mutex::default(),
         });
         let (started, entered) = tokio::sync::oneshot::channel();
@@ -105,7 +146,7 @@ mod tests {
         let first = pool.clone();
         let task = tokio::spawn(async move {
             first
-                .run("caller", move || {
+                .run("caller", &limits::DEFAULT, move || {
                     started.send(()).unwrap();
                     gate.recv_timeout(Duration::from_secs(10)).unwrap();
                     Ok(())
@@ -116,29 +157,32 @@ mod tests {
         task.abort();
         let _ = task.await;
         let mut queue = Vec::new();
-        for _ in 0..limits::QUEUE + 2 {
+        for _ in 0..limits::DEFAULT.queue + 2 {
             let worker = pool.clone();
             queue.push(tokio::spawn(async move {
-                worker.run("caller", || Ok(())).await
+                worker.run("caller", &limits::DEFAULT, || Ok(())).await
             }));
         }
         tokio::task::yield_now().await;
         assert_eq!(pool.workers.available_permits(), 1);
-        assert!(pool.run("other", || Ok(())).await.is_ok());
-        assert_eq!(pool.queue.available_permits(), limits::QUEUE);
+        assert!(pool.run("other", &limits::DEFAULT, || Ok(())).await.is_ok());
+        assert_eq!(pool.queue.available_permits(), limits::DEFAULT.queue);
         let held = pool.workers.acquire().await.unwrap();
-        for i in 0..limits::QUEUE {
+        for i in 0..limits::DEFAULT.queue {
             let worker = pool.clone();
             queue.push(tokio::spawn(async move {
-                worker.run(&format!("owner-{i}"), || Ok(())).await
+                worker
+                    .run(&format!("owner-{i}"), &limits::DEFAULT, || Ok(()))
+                    .await
             }));
         }
         let worker = pool.clone();
-        let last = tokio::spawn(async move { worker.run("caller", || Ok(())).await });
+        let last =
+            tokio::spawn(async move { worker.run("caller", &limits::DEFAULT, || Ok(())).await });
         tokio::task::yield_now().await;
         assert_eq!(pool.queue.available_permits(), 0);
         assert_eq!(
-            pool.run("extra", || Ok(())).await,
+            pool.run("extra", &limits::DEFAULT, || Ok(())).await,
             Err(Failure("capacity_limit"))
         );
         for task in queue {
@@ -147,10 +191,12 @@ mod tests {
         }
         drop(held);
         assert_eq!(last.await.unwrap(), Err(Failure("capacity_limit")));
-        assert_eq!(pool.queue.available_permits(), limits::QUEUE);
+        assert_eq!(pool.queue.available_permits(), limits::DEFAULT.queue);
         assert_eq!(pool.workers.available_permits(), 1);
         release.send(()).unwrap();
-        pool.run("caller", || Ok(())).await.unwrap();
+        pool.run("caller", &limits::DEFAULT, || Ok(()))
+            .await
+            .unwrap();
         assert_eq!(pool.workers.available_permits(), 2);
     }
 }

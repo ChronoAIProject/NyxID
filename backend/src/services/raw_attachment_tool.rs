@@ -170,7 +170,7 @@ pub(crate) fn rebind_catalog_operations(
         if matching.next().is_some() {
             continue;
         }
-        let Some(stored) = mcp::service_endpoints_to_mcp(&[row]).pop() else {
+        let Some(mut stored) = mcp::service_endpoints_to_mcp(&[row]).pop() else {
             continue;
         };
         if attachments::is_attachment_operation(&stored)
@@ -186,6 +186,7 @@ pub(crate) fn rebind_catalog_operations(
             continue;
         }
         published.durable_metadata.remove(&endpoint.endpoint_id);
+        stored.result_type = endpoint.result_type.take();
         *endpoint = stored;
         rebound.push(row);
     }

@@ -84,6 +84,23 @@ fn remember_rejection_reference_does_not_count_as_continuation_progress() {
 }
 
 #[tokio::test]
+async fn remember_explains_the_field_before_the_invalid_note_recovery() {
+    let f = orchestrator_fixture("remember_field_recovery").await;
+    let auth = super::machine_mcp_tests::authenticated_machine_chat(&f).await;
+    let wire = call(&f.state, &auth, json!({"text":["DO_NOT_DISCLOSE"]})).await;
+    assert_eq!(wire["result"]["isError"], true);
+    let failure = result(&wire);
+    assert_eq!(
+        failure["message"],
+        "Invalid memory arguments: text: expected string. Supply text of 1 to 500 characters and, when replacing, a current note ID."
+    );
+    assert_eq!(failure["details"]["reason"], "invalid_note");
+    assert_eq!(failure["details"]["category"], "validation");
+    assert!(!wire.to_string().contains("DO_NOT_DISCLOSE"));
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn remember_safe_reasons_reach_mcp_and_persisted_activity() {
     let f = orchestrator_fixture("remember_safe_reasons").await;
     let auth = super::machine_mcp_tests::authenticated_machine_chat(&f).await;

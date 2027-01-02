@@ -226,11 +226,16 @@ async fn native_empty_arguments_follow_the_callers_discovery() {
         .unwrap();
         let text = wire["result"]["content"][0]["text"].as_str().expect(&name);
         let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        let mut message = value["message"].as_str().unwrap_or(text);
         if name == "nyxid__remember" {
             assert_eq!(value["details"]["reason"], "invalid_note");
             assert_eq!(value["details"]["category"], "validation");
+            message = message
+                .strip_suffix(
+                    ". Supply text of 1 to 500 characters and, when replacing, a current note ID.",
+                )
+                .unwrap();
         }
-        let message = value["message"].as_str().unwrap_or(text);
         if let Some(prefix) = message.strip_suffix(": required") {
             let field = prefix.rsplit(": ").next().unwrap();
             diagnosed.insert((name, field.to_owned()));
