@@ -520,6 +520,14 @@ async fn search_detail_scoped_catalog_and_specialist() {
     for slug in ["concealed", "concealed-other"] {
         connected(&f.state.db, &f.owner, slug, &server.uri()).await;
     }
+    let row = signature_row(&f, "personal__list_repo_issues").await;
+    assert!(
+        row["signature"]
+            .as_str()
+            .unwrap()
+            .ends_with("Promise<Record<string, unknown>[]>"),
+        "{row}"
+    );
     let scoped = scoped_key(&f, &id).await;
     let specialist = authenticate(&f).await;
     enable(&f).await;
@@ -722,4 +730,112 @@ fn search_detail_chat_budget_counts_escaped_bytes_at_every_level() {
         assert!(!kept.is_empty() && kept.len() < 25);
         assert_eq!(kept, &rows[..kept.len()]);
     }
+}
+
+#[tokio::test]
+async fn mounted_board_signatures_measure_the_escaped_answer() {
+    use crate::services::api_docs_service::{SpecCacheTestGuard, cache_test_spec};
+    use crate::test_utils::{test_user_endpoint, test_user_service};
+    let _guard = SpecCacheTestGuard::acquire();
+    let f = boxed_chat_fixture("mounted_signature_types").await;
+    let url = "https://board.example.test/openapi.json";
+    let endpoint = uuid::Uuid::new_v4().to_string();
+    let service = uuid::Uuid::new_v4().to_string();
+    // The five response schemas of the board fixture. It defines no item fields.
+    let mut spec = json!({"openapi":"3.1.0","paths":{}});
+    for (path, method, name, schema) in [
+        ("/items/{id}", "get", "get_item", json!({"type":"object"})),
+        ("/items/{id}", "patch", "set_done", json!({"type":"object"})),
+        ("/issues", "get", "list_issues", json!({"type":"object"})),
+        (
+            "/events",
+            "get",
+            "list_events",
+            json!({"type":"array","items":{"type":"object"}}),
+        ),
+        (
+            "/reports/R01",
+            "get",
+            "get_report",
+            json!({"type":"string"}),
+        ),
+    ] {
+        spec["paths"][path][method] = json!({"operationId":name,"responses":{
+            "200":{"content":{"application/json":{"schema":schema}}}
+        }});
+    }
+    cache_test_spec(url, Some(&f.owner), spec);
+    f.state
+        .db
+        .collection(crate::models::user_endpoint::COLLECTION_NAME)
+        .insert_one(test_user_endpoint(
+            &endpoint,
+            &f.owner,
+            "Board",
+            "https://board.example.test",
+            Some(url),
+            None,
+        ))
+        .await
+        .unwrap();
+    f.state
+        .db
+        .collection(crate::models::user_service::COLLECTION_NAME)
+        .insert_one(test_user_service(
+            &service, &f.owner, "cm-board", &endpoint, None, None,
+        ))
+        .await
+        .unwrap();
+    enable(&f).await;
+    let auth = authenticate(&f).await;
+    let bytes = search(&f, &auth, json!({"query":service,"detail":"signatures"})).await;
+    let mut rows = decode(&bytes);
+    assert_eq!(rows["count"], 5, "{rows}");
+    let mut rpc: Value = serde_json::from_slice(&bytes).unwrap();
+    let wire = rpc["result"].to_string().len();
+    for row in rows["matches"].as_array_mut().unwrap() {
+        let expected = match row["name"].as_str().unwrap() {
+            "cm-board__list_events" => "Record<string, unknown>[]",
+            "cm-board__get_report" => "string",
+            _ => "Record<string, unknown>",
+        };
+        let before = row["signature"]
+            .as_str()
+            .unwrap()
+            .strip_suffix(&format!("Promise<{expected}>"))
+            .unwrap();
+        row["signature"] = json!(format!("{before}Promise<unknown>"));
+    }
+    rpc["result"]["content"][0]["text"] = json!(rows.to_string());
+    assert_eq!(wire, rpc["result"].to_string().len() + 65);
+    assert!(wire <= 10_000);
+}
+
+#[test]
+fn a_long_result_type_keeps_only_complete_signatures_in_chat() {
+    let host = nyxid_programs::Host::new(
+        [(
+            "tools",
+            nyxid_programs::Catalog::new(["board__list".to_owned()]),
+        )],
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let shape = nyxid_programs::signatures::ResultType::new(&json!({
+        "type":"object","properties":{("field\"".repeat(60)):{"type":"boolean"}}
+    }))
+    .unwrap();
+    let signature = host
+        .signature("board__list", &json!({}), Some(&shape))
+        .unwrap();
+    let rows = vec![json!({"name":"board__list","signature":signature}); 25];
+    let text =
+        bounded_chat_search_result(json!({"count":25,"matches":rows}), SearchDetail::Signatures);
+    let wire = json!({"content":[{"type":"text","text":text}],"isError":false});
+    assert!(wire.to_string().len() <= 10_000);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    let kept = result["matches"].as_array().unwrap();
+    assert!(result["truncated"] == true && !kept.is_empty() && kept.len() < 25);
+    assert_eq!(kept, &rows[..kept.len()]);
 }

@@ -3262,9 +3262,7 @@ async fn handle_tools_list(
     };
     let enabled = available && programs::eligible(auth);
     if enabled && let Some(search) = tool_defs.iter_mut().find(|t| t.name == "nyx__search_tools") {
-        search
-            .description
-            .push_str(nyxid_programs::discovery::SEARCH_HINT);
+        search.description.push_str(programs::SEARCH_HINT);
     }
     let mut tools_json: Vec<serde_json::Value> = tool_defs
         .iter()
@@ -4388,13 +4386,8 @@ fn guest_native_tool<'a>(
                     // Use only the fields offered under this guest's policy.
                     if matches!(error, crate::errors::AppError::BadRequest(_))
                         && let Ok(tools) = guest_tools::definitions(&state.db, chat, &owner).await
-                        && let Some(tool) = tools.iter().find(|t| t.name == tool_name)
                         && let Some(message) =
-                            crate::services::assistant_team_tools::argument_message(
-                                "Invalid personal record arguments",
-                                arguments,
-                                &tool.input_schema,
-                            )
+                            personal_records::argument_message(tool_name, arguments, &tools)
                     {
                         reply["message"] = message.into();
                     }
@@ -8364,8 +8357,11 @@ async fn handle_meta_search(
     // to invoke discovered tools, which auto-activates on first call)
     let exact_service_id_query = mcp_service::exact_connection_query(&services, query).is_some();
     let enabled = available && programs::eligible(auth);
-    let names =
-        (enabled && detail == SearchDetail::Signatures).then(|| programs::catalog(&services));
+    let names = if enabled && detail == SearchDetail::Signatures {
+        programs::catalog(&services).ok()
+    } else {
+        None
+    };
     let search_result = mcp_service::search_all_tools_ranked(&services, query, &ranks);
 
     let mut candidates = search_result.matches;
@@ -8508,7 +8504,7 @@ async fn handle_meta_search(
             });
             if let Some((service, endpoint)) = mcp_service::resolve_tool_call(&tool.name, &services) {
                 let schema = attachment_schemas.get(&tool.name).unwrap_or(&tool.input_schema);
-                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema)) {
+                if let Some(signature) = names.as_ref().and_then(|n| n.signature(&tool.name, schema, endpoint.result_type.as_ref())) {
                     value["signature"] = serde_json::json!(signature);
                 }
                 if detail == SearchDetail::Signatures {

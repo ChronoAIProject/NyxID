@@ -182,6 +182,7 @@ impl runner::Journal for RunJournal<'_> {
                     )
                     .map_err(|_| Error::StorageUnavailable)?,
                     self.audience,
+                    &runner::limits::DEFAULT,
                 )),
                 Selection::Unknown {
                     id,
@@ -190,6 +191,7 @@ impl runner::Journal for RunJournal<'_> {
                     changes,
                     fuel,
                 } => runner::Selection::Closed(runner::answer::failure(
+                    &runner::limits::DEFAULT,
                     &id,
                     Counts {
                         calls: calls as u32,
@@ -456,6 +458,12 @@ impl runner::Journal for RunJournal<'_> {
                             {
                                 store.buffer_read(row, *n as i32, answer).await?;
                             }
+                            runner::Reply::Stopped(runner::Stop::TimeLimit)
+                                if pos.state == PositionState::Answered =>
+                            {
+                                // A cancelled write committed before the timeout checkpoint.
+                                return Err(Error::LeaseLost);
+                            }
                             runner::Reply::Stopped(runner::Stop::AnswersTooLarge)
                                 if pos.state == PositionState::Answered
                                     && pos.effect == Effect::Read =>
@@ -532,6 +540,12 @@ impl runner::Journal for RunJournal<'_> {
     async fn answer(&self, lease: &Lease, n: u32, answer: &Answer) -> runner::Result<()> {
         self.store
             .settle_answered(lease, n as i32, answer)
+            .await
+            .map_err(Into::into)
+    }
+    async fn finish_read_timeout(&self, lease: &Lease, n: u32, out: &Output) -> runner::Result<()> {
+        self.store
+            .finish_read_timeout(lease, n as i32, out)
             .await
             .map_err(Into::into)
     }
@@ -834,7 +848,9 @@ pub(crate) fn require_wait_budget(
     end: chrono::DateTime<chrono::Utc>,
 ) -> crate::errors::AppResult<()> {
     if super::super::service_tool_outcome::program_active()
-        && end < chrono::Utc::now() + chrono::Duration::seconds(runner::limits::MIN_WAIT_SECONDS)
+        && end
+            < chrono::Utc::now()
+                + chrono::Duration::seconds(runner::limits::DEFAULT.min_wait_seconds)
     {
         use super::super::service_tool_outcome::{PROGRAM_CALL, StopReason};
         PROGRAM_CALL

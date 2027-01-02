@@ -1180,6 +1180,13 @@ async fn signature_search_keeps_the_publish_approval_warning_with_full_access() 
     let t = setup("image_signature_search", false, 201, None).await;
     let name = format!("publisher__{}", publication::OPERATION);
     let row = chat_authority_tests::signature_row(&t.f, &name).await;
+    assert!(
+        row["signature"]
+            .as_str()
+            .unwrap()
+            .ends_with("Promise<Record<string, unknown>>"),
+        "{row}"
+    );
     assert_eq!(
         row["hint"],
         "Publishing always requires human approval, even with Full access."

@@ -289,7 +289,7 @@ fn extract_response_contract(
     }
 }
 
-fn success_responses(operation: &serde_json::Value) -> Vec<&serde_json::Value> {
+pub(super) fn success_responses(operation: &serde_json::Value) -> Vec<&serde_json::Value> {
     let Some(responses) = operation
         .get("responses")
         .and_then(|value| value.as_object())
