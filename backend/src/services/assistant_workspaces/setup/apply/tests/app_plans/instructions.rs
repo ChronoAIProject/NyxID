@@ -512,7 +512,8 @@ async fn template_revisions_report_the_saved_offer_without_repeating_its_text() 
     flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
     let content = json!({"plan":{"name":"Studio","key_prefix":"ST","coordinator":"chief",
         "agents":[{"ref":"chief","kind":"nyxbot","title":"Lead","job":"Coordinate"},
-            {"ref":"writer","kind":"specialist","title":"Writer","job":"Write","instructions":SAVED}],
+            {"ref":"writer","kind":"specialist","title":"Writer","job":"Write","instructions":SAVED},
+            {"ref":"reader","kind":"specialist","title":"Reader","job":"Read","instructions":"x ".repeat(4001)}],
         "departments":[]}});
     let preview = template(&f, person, json!({"action":"preview","content":content}))
         .await
@@ -532,6 +533,8 @@ async fn template_revisions_report_the_saved_offer_without_repeating_its_text() 
     plan.as_object_mut().unwrap().remove("goal");
     plan["agents"][1]["kind"] = json!("new_specialist");
     plan["agents"][1]["name"] = json!("Writer");
+    plan["agents"][2]["kind"] = json!("new_specialist");
+    plan["agents"][2]["name"] = json!("Reader");
     for _ in 0..2 {
         let args = json!({"proposal_id":id,"version":card["version"],
             "digest":card["digest"],"plan":plan});
@@ -539,6 +542,7 @@ async fn template_revisions_report_the_saved_offer_without_repeating_its_text() 
             .await
             .unwrap();
         assert_eq!(reply["saved_instructions_offered"], json!(["writer"]));
+        assert_eq!(reply["saved_instructions_too_long"], json!(["reader"]));
         assert!(!reply.to_string().contains("checklist"));
         card = signed(&f, person, id, Request::Read(None)).await.unwrap();
         assert_eq!(card["plan"]["agents"][1]["instructions"], SAVED);
@@ -708,6 +712,19 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
         .unwrap();
     assert!(unchanged["plan"]["agents"][1].get("instructions").is_none());
     let head = store::current(db, &f.owner, id).await.unwrap();
+    let history = db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find_one(doc! {"user_id":&f.owner,"phase":"proposal","proposal_id":{"$regex":"^role-"}})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.expires_at, head.expires_at);
+    assert!(
+        store::open_intent(&f.state, &history)
+            .await
+            .unwrap()
+            .is_array()
+    );
     for version in 1..=head.generation {
         let (row, payload) = store::open(&f.state, &head, version).await.unwrap();
         assert_eq!(store::digest(&row, &payload), row.digest);
@@ -751,4 +768,153 @@ async fn workspace_role_instructions_follow_only_the_reviewed_template_share() {
             assert!(agent.get("instructions").is_none());
         }
     }
+}
+
+#[tokio::test]
+async fn owner_wording_survives_a_job_change_and_return() {
+    let (f, person, _server) = Box::pin(writer_vacancy()).await;
+    for choice in ["Use the short outline.", ""] {
+        let draft = Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":hire()["plan"]}),
+        ))
+        .await
+        .unwrap();
+        let id = proposal_id(&draft);
+        let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+        let mut plan = card["plan"].clone();
+        plan["agents"][0]["instructions"] = json!(choice);
+        let mut card = signed(&f, person, id, edit(&card, plan)).await.unwrap();
+        for job in ["Draft copy", "Write copy"] {
+            let mut plan = hire()["plan"].take();
+            plan["agents"][0]["job"] = json!(job);
+            card = role_skills::revise(&f, person, &card, plan).await;
+            assert_eq!(
+                card["plan"]["agents"][0]["instructions"].as_str(),
+                (!choice.is_empty()).then_some(choice)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn second_vacancy_gets_its_saved_skills_when_first_matched() {
+    use crate::services::{
+        assistant_skill_authoring::tests::setup_ornn, assistant_workspaces::setup::tests::flag,
+    };
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let catalog = setup_ornn(&f).await;
+    let id = role_skills::ONE;
+    role_skills::publish(&catalog, id, "2.0", &f.owner).await;
+    let mut content = role_skills::saved_role("editing");
+    content["plan"]["agents"].as_array_mut().unwrap().extend([
+        json!({"ref":"lead","kind":"specialist","title":"Lead","job":"Lead"}),
+        json!({"ref":"reader","kind":"specialist","title":"Reader","job":"Read"}),
+    ]);
+    content["plan"]["departments"] =
+        json!([{"name":"Design","lead":"lead","agents":["writer","reader"]}]);
+    let draft = role_skills::start(&f, person, content).await;
+    let setup = proposal_id(&draft);
+    let mut plan = draft["plan"].clone();
+    plan["agents"][2]["kind"] = json!("new_specialist");
+    plan["agents"][2]["name"] = json!("Lead");
+    let card = signed(&f, person, setup, edit(&draft, plan)).await.unwrap();
+    for agent in ["chief", "lead"] {
+        signed(&f, person, setup, confirm(&card, agent))
+            .await
+            .unwrap();
+    }
+    signed(&f, person, setup, creation(&card, false))
+        .await
+        .unwrap();
+    Box::pin(finish_hire(&f, setup)).await;
+    {
+        let mut r = records.lock().unwrap();
+        r.place["entered"] = json!(true);
+        r.place["role"] = json!("owner");
+    }
+    let mut plan = json!({"workspace_id":WS,"agents":[
+        {"ref":"reader","kind":"new_specialist","job":"Read","name":"Reader","department_id":DESIGN}
+    ]});
+    let draft = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":plan}),
+    ))
+    .await
+    .unwrap();
+    plan["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(hire()["plan"]["agents"][0].take());
+    let card = role_skills::revise(&f, person, &draft, plan.clone()).await;
+    assert_eq!(card["plan"]["agents"][1]["skill_ids"], json!([id]));
+    plan["agents"][1]["name"] = json!("Reporter");
+    let card = role_skills::revise(&f, person, &card, plan).await;
+    assert_eq!(card["plan"]["agents"][1]["skill_ids"], json!([id]));
+}
+
+async fn check_replaced_roles(insert: bool) {
+    let (mut f, person) = fixture().await;
+    let (_server, _) = serve(&mut f).await;
+    let mut plan = plan(&f.chat.agent_id);
+    plan["departments"] = json!([]);
+    plan["agents"][1]["instructions"] = json!("First wording");
+    if !insert {
+        plan["agents"].as_array_mut().unwrap().push(json!({"ref":"editor","kind":"new_specialist","name":"Editor","job":"Edit","instructions":"Second wording"}));
+    }
+    let draft = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":plan}),
+    ))
+    .await
+    .unwrap();
+    let id = proposal_id(&draft);
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let agents = plan["agents"].as_array_mut().unwrap();
+    agents.truncate(1);
+    agents.extend([
+        json!({"ref":"reader","kind":"new_specialist","name":"Reader","job":"Read","instructions":"Check headings"}),
+        json!({"ref":"author","kind":"new_specialist","name":"Author","job":"Publish","instructions":"Verify sources"}),
+    ]);
+    let card = signed(&f, person, id, edit(&card, plan)).await.unwrap();
+    for agent in card["plan"]["agents"].as_array().unwrap() {
+        signed(&f, person, id, confirm_agent(&card, agent))
+            .await
+            .unwrap();
+    }
+    signed(&f, person, id, creation(&card, false))
+        .await
+        .unwrap();
+    Box::pin(finish_hire(&f, id)).await;
+    let first = signed(&f, person, id, Request::Read(Some(1)))
+        .await
+        .unwrap();
+    assert!(!first.to_string().contains("wording"));
+    let approved = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(
+        approved["plan"]["agents"][1]["instructions"],
+        "Check headings"
+    );
+    assert_eq!(
+        approved["plan"]["agents"][2]["instructions"],
+        "Verify sources"
+    );
+}
+
+#[tokio::test]
+async fn reordered_replacements_keep_only_their_own_wording() {
+    Box::pin(check_replaced_roles(false)).await
+}
+
+#[tokio::test]
+async fn inserted_role_and_replacement_keep_only_their_own_wording() {
+    Box::pin(check_replaced_roles(true)).await
 }
