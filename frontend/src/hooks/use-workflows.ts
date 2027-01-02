@@ -327,7 +327,9 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     return [];
   });
   const members = useWorkspacePages({ ...board, view: "members" }, member, { enabled: !!id || !!runId });
-  const agents = useWorkspacePages({ ...board, view: "agents" }, agent, { enabled: !!id || !!runId || visible.some(c => !!c.approved_version) });
+  // Only this form of the list says who is connected and may start work for this person.
+  const agents = useWorkspacePages({ ...board, view: "agents", filters: id ? { may_start_for: "new" } : undefined }, agent,
+    { enabled: !!id || !!runId || visible.some(c => !!c.approved_version), ...(id && { staleTime: 0 }) });
   const departments = useWorkspacePages({ ...board, view: "departments" }, department, { enabled: !!id || !!runId });
   const roster = useRoster(agents, members, departments);
   const title = useWorkspaceRead({ ...board, view: "item", item: runId }, workItem, { enabled: !!runId });

@@ -15,7 +15,7 @@ const agents = Array.from({ length: 32 }, (_, i) => ({
   ...(i >= 30 && { supports: ["commands"], capabilities: ["command:test"], description: "Runs the tests" }),
 }));
 
-function detail(read: (view: string, cursor: string | null) => unknown) {
+function detail(read: (view: string, cursor: string | null, params: URLSearchParams) => unknown) {
   useAuthStore.setState({ user: {
     id: "reader", display_name: "Example", email: "reader@example.com", avatar_url: null,
     email_verified: true, mfa_enabled: false, is_admin: false, is_active: true, created_at: "2026-01-01T00:00:00Z",
@@ -26,7 +26,7 @@ function detail(read: (view: string, cursor: string | null) => unknown) {
     const view = params.get("view")!;
     if (view === "contract") return Response.json(contracts[1]);
     if (view === "contract_versions") return Response.json({ items: [versions[1]] });
-    const value = read(view, params.get("cursor"));
+    const value = read(view, params.get("cursor"), params);
     return value instanceof Response ? value : Response.json(value ?? { items: [] });
   };
   const board = { workspace, user: "reader", revision: getAssistantIdentityRevision() };
@@ -161,11 +161,12 @@ it("uses the newest roster revision and the later page for ties before checking 
 });
 
 it("excludes disconnected agents even when allowed, and honors a refusal to start", async () => {
-  const result = detail(view => view === "agents" ? { items: [
+  // The service reports connection and permission only to a list that asks for them.
+  const result = detail((view, _, params) => view === "agents" ? { items: [
     { ...agents[0], may_start: { allowed: true, obstacles: ["disconnected"] } },
     { ...agents[1], may_start: { allowed: false, obstacles: [] } },
     { ...agents[2], supports_expected_values: true },
-  ] } : undefined);
+  ].map(a => params.get("may_start_for") === "new" ? a : { ...a, may_start: undefined }) } : undefined);
   await waitFor(() => expect(result.current.data?.people).toHaveLength(3));
   expect(result.current.data!.people.map(p => p.eligible)).toEqual([false, false, true]);
   expect(result.current.data!.people[2]!.supports).toContain("expected_values");
