@@ -1865,7 +1865,10 @@ hold reads **Unknown**. A part stuck on a service explains its parent's wait
 and supplies the service start time even if the part also has an open question.
 
 Use the existing work, question, agent and team reads. The board and private
-member view request `may_start_for=new` for offline evidence. Only a capacity
+member view request `may_start_for=new` for offline evidence. A complete
+Team map gives the current offline state for each agent it lists. Use the
+directory for that check only when Team is incomplete or lacks the agent.
+Removal, a switch-off or a disabled account still prevents pickup. Only a capacity
 wait for an active agent who holds other work gets a queue number. Count
 work held solely for that agent's capacity, highest priority first, then
 creation time and ID. Omit the number when the queue or priority is unknown.
@@ -1877,7 +1880,11 @@ lower bound for queued or waiting work. For a working goal marked
 show neither a duration nor a missing-parts warning. On the board and item
 page, offer **Continue now** to a planner only when the server returns
 `can_continue_now: true` for a future queued start or a time pause with
-a paused run. Hide the button if the field is absent.
+a paused run. Hide the button if the field is absent or the planned start
+has arrived. The board uses one timer for the nearest start and the minute
+update. After a successful continuation, show the returned item in cached
+lists and detail before refreshing. Keep any newer revision, and keep the
+confirmed change visible if the refresh fails.
 A scheduled time is the earliest possible start. Other holds may
 still apply. A scheduled hold without a start time keeps the short label.
 Show a refusal above the cards so it survives a refresh.
@@ -1889,7 +1896,7 @@ different positions, that mark waits for the next full refresh. Other marks
 can still appear. A local wait keeps its own reason and never gets a mark.
 Offer **Give it to somebody else** through the assignment dialog only for
 assignable work outside review. Omit reassignment controls and advice on
-workflow steps. A stopped workspace shows no **Continue now** or
+workflow runs and steps. A stopped workspace shows no **Continue now** or
 **Give it to somebody else** button and no reassignment advice.
 
 - A waiting item has waited for parts for over five minutes since its last

@@ -8,6 +8,7 @@ import { retryWorkspaceRead, useReadRefused, useWorkspacePages, useWorkspaceSnap
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { workspaceDate } from "@/lib/assistant/workspace-question";
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { formatRelativeTime } from "@/lib/utils";
 import { workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
 import { team, waitPage } from "@/schemas/workspace-map";
@@ -47,7 +48,7 @@ type Props = {
   who: (actor?: Actor | null) => string;
   label: (code: string) => string;
   /** What this work waits for, in words. */
-  reason: (item: Item) => string;
+  reason: (item: Item, offline: boolean) => string;
   /** An approval in NyxID that only this person can give. */
   approves: (item: Item) => boolean;
   problem: (error: unknown) => string;
@@ -94,10 +95,6 @@ function Filter({ title, all, choices, value, change }: {
 export default function WorkspaceBoard({ board, stopped, refused, work, agents, departments, viewer, who, label, reason, repair, approves, problem }: Props) {
   const [grouped, setGrouped] = useState(false);
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const tick = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(tick);
-  }, []);
   const desktop = useMediaQuery("(min-width: 768px)");
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
@@ -132,12 +129,19 @@ export default function WorkspaceBoard({ board, stopped, refused, work, agents, 
     }
   });
 
-  if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
   // A move can put a task beyond the loaded pages of its new status.
   // Use List only until the corresponding Board list has loaded.
   const lists = [...open, ...finished];
   const loaded = new Set(lists.filter(q => q.data).map(q => q.workStatus));
   const items = latest([...work.rows.filter(row => !loaded.has(row.status)), ...lists.flatMap(q => q.rows)]);
+  let next = now + 60_000;
+  for (const item of items.values()) {
+    if (item.status !== "queued" || !item.not_before) continue;
+    const start = Date.parse(item.not_before);
+    if (start > now) next = Math.min(next, start);
+  }
+  useEffect(() => scheduleDeadline(next, setNow), [next]);
+  if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
   const questions = waits.data?.pages.flatMap(p => p.items) ?? [];
   const asks = asksByItem(questions);
   const teams = groups.data?.pages ?? [];
@@ -229,12 +233,12 @@ export default function WorkspaceBoard({ board, stopped, refused, work, agents, 
       const queue = t("{{line}}, who is working on {{key}}", { line, key: busy });
       return key ? t("Waits for {{key}} · {{reason}}", { key, reason: queue }) : queue;
     }
-    if (!part) return fact.reason === "answer" ? "" : reason(source);
+    if (!part) return fact.reason === "answer" ? "" : reason(source, fact.offline);
     if (fact.reason === "working") return t("Waits for {{part}}, which is in progress", { part });
     if (fact.reason === "queued") return t("Waits for {{part}}, which is in the queue", { part });
     if (fact.reason === "backlog") return t("Waits for {{part}}, which has not started", { part });
     const answer = waiting(asks.get(source.id) ?? [], viewer, who, source.unknown_review);
-    const why = answer || (source.service_wait ? t("Waiting for {{name}}", { name: source.service_wait.service }) : reason(source));
+    const why = answer || (source.service_wait ? t("Waiting for {{name}}", { name: source.service_wait.service }) : reason(source, fact.offline));
     return why ? t("Waits for {{key}} · {{reason}}", { key: part, reason: why }) : t("Waiting for {{name}}", { name: part });
   }
 

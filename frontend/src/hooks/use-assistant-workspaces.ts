@@ -298,13 +298,13 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
   return useMutation({
     retry: false, gcTime: 0,
-    mutationFn: (action: Action) => withKey(payload(action), async key => {
+    mutationFn: (action: Action) => withKey(payload(action), async requestKey => {
       const authorityGuard = guard(board);
       const editing = action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work");
       let response: unknown;
       try {
         response = await assistantJson(path, {
-          method: "POST", body: { workspace: board.workspace, key: editing && editKey ? editKey : key, action },
+          method: "POST", body: { workspace: board.workspace, key: editing && editKey ? editKey : requestKey, action },
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
@@ -366,6 +366,19 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
               : row),
           })) }),
         );
+      }
+      if (action.kind === "continue_now") {
+        const { item } = z.object({ ok: z.literal(true), item: workItem }).parse(response);
+        const revision = item.revision;
+        if (item.id !== action.item || !revision || revision < action.revision) throw new Error("Invalid continuation response");
+        const update = (row: Item) => row.id === item.id && (row.revision ?? 0) <= revision ? item : row;
+        for (const view of ["work", "parts"]) {
+          client.setQueriesData<InfiniteData<{ items: Item[] }>>(
+            { queryKey: [...accountKey(board), board.workspace, view] },
+            data => data && ({ ...data, pages: data.pages.map(page => ({ ...page, items: page.items.map(update) })) }),
+          );
+        }
+        client.setQueryData<Item>(key({ ...board, view: "item", item: item.id }), row => row ? update(row) : item);
       }
       return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;

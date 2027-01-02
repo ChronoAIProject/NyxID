@@ -88,6 +88,7 @@ export type WaitFacts = {
   until: string | null;
   position?: number;
   busy?: string;
+  offline: boolean;
   since?: string | null;
   basis?: "ask" | "service" | "minimum" | "queue";
   stuck: Stuck | null;
@@ -172,8 +173,9 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
   }
 
   function offline(id: string) {
-    return (complete.team && team.get(id)?.offline) ||
-      (complete.agents && directory.get(id)?.may_start?.obstacles.includes("offline"));
+    // Work and run changes refresh Team while the directory can stay cached.
+    const member = complete.team && team.get(id);
+    return member ? !!member.offline : complete.agents && !!directory.get(id)?.may_start?.obstacles.includes("offline");
   }
   function unavailable(id: string) {
     const agent = directory.get(id);
@@ -224,13 +226,15 @@ export function waitFacts(items: Item[], asks: Wait[], pages: Team[], agents: Ag
       source.service_wait ? { since: source.service_wait.since, basis: "service" as const } :
       item.status === "queued" ? { since: item.updated_at, basis: "queue" as const } :
       item.status === "waiting" ? { since: item.updated_at, basis: "minimum" as const } : {};
-    const member = team.get(assigned(source) ?? "");
+    const assignee = assigned(source);
+    const member = assignee ? team.get(assignee) : undefined;
     const busy = reason === "capacity" && !cause && member?.state === "active" && member.enabled
       ? member.work?.find(w => w.id !== source.id)?.key : undefined;
     facts.set(item.id, { group, reason, source, waiting_on: source === item ? null : source.key, until: until ?? null,
       waiting_on_stuck: source === item ? null : cause,
+      offline: !!assignee && offline(assignee),
       ...timed, position: busy ? positions.get(source.id) : undefined, busy, stuck,
-      action: stuck && !item.step ? "assign" : canContinue(item, now) ? "continue_now" : null });
+      action: item.contract ? null : stuck && !item.step ? "assign" : canContinue(item, now) ? "continue_now" : null });
   }
   return facts;
 }

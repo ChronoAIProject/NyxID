@@ -96,7 +96,10 @@ impl View<'_> {
             },
             Self::Member(m, _) => m.work(q).await,
         }
-        .map_err(|_| unavailable())?;
+        .map_err(|error| match error {
+            operations::Error::Refused | operations::Error::Missing => invalid(),
+            _ => unavailable(),
+        })?;
         let mut unranked = HashSet::new();
         let mut items = Vec::with_capacity(page.items.len());
         for mut row in page.items {
@@ -252,6 +255,22 @@ fn weight(row: &Value) -> usize {
 }
 
 const ROW_BUDGET: usize = 8 * 1024;
+
+// Count the final rows, including waits and capacity notes. Always leave
+// one row for fit to shorten so that the cursor advances.
+fn limit_rows(rows: &mut Vec<Value>) -> bool {
+    let mut used = 0;
+    let count = rows.iter().position(|row| {
+        used += weight(row);
+        used > ROW_BUDGET
+    });
+    if let Some(count) = count.map(|n| n.max(1)).filter(|&n| n < rows.len()) {
+        rows.truncate(count);
+        return true;
+    }
+    false
+}
+
 pub(super) const OPEN_WORK_CHANGED: &str =
     "Open work changed. Read the list again without a cursor.";
 pub(super) const DEPARTMENT_CHANGED: &str =
@@ -935,6 +954,7 @@ pub(super) async fn read(
             View::Agent(_) => {
                 more |= candidates.next().is_some();
                 if departments.is_none() {
+                    more |= limit_rows(&mut rows);
                     pos.state += rows.len();
                 }
             }
@@ -957,18 +977,11 @@ pub(super) async fn read(
                 &mut data,
             ))
             .await?;
-            // Count the final rows, including capacity notes. Resume on the
-            // same service page in its original order before sorting for display.
+            // Resume on the same service page before sorting for display.
             let rows = data["agents"].as_array_mut().ok_or_else(invalid)?;
-            let mut used = 0;
-            let count = rows.iter().position(|row| {
-                used += weight(row);
-                used > ROW_BUDGET
-            });
-            if let Some(count) = count.map(|n| n.max(1)).filter(|&n| n < rows.len()) {
-                rows.truncate(count);
+            if limit_rows(rows) {
                 pos.cursor = page_start;
-                pos.state += count;
+                pos.state += rows.len();
                 more = true;
             } else {
                 pos.state = 0;
@@ -980,6 +993,7 @@ pub(super) async fn read(
         let detail = name == "guild_get_work";
         let whole_workspace = !detail && !closed && search.is_none() && view.involves().is_none();
         let start = (pos.state, pos.cursor.clone());
+        let mut interrupted = false;
         let mut as_of = None;
         let mut unranked = HashSet::new();
         let mut held = None;
@@ -1085,11 +1099,24 @@ pub(super) async fn read(
                     } else {
                         limit - items.len() as u32
                     }),
-                    cursor: pos.cursor.take(),
+                    cursor: pos.cursor.clone(),
                     involves_id: view.involves(),
                     ..Default::default()
                 };
-                let (page, unknown) = view.work(state, &query).await?;
+                let (page, unknown) = match view.work(state, &query).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        if !whole_workspace
+                            || items.len() <= pos.open_offset
+                            || matches!(error, AppError::AssistantTurnRequired)
+                        {
+                            return Err(error);
+                        }
+                        // Resume at the failed read, including its service cursor.
+                        interrupted = true;
+                        break;
+                    }
+                };
                 unranked.extend(unknown);
                 if read == 0 {
                     as_of = page.as_of;
@@ -1123,16 +1150,15 @@ pub(super) async fn read(
                 }
             }
             more = pos.state < OPEN.len();
-            if whole_workspace && (pos.open_offset > 0 || items.len() > limit as usize) {
-                let rows: Vec<_> = items.iter().map(|w| (&w.id, w.revision)).collect();
-                let scan = digest(&json!(rows).to_string());
-                if pos.open_offset > 0 && pos.open_scan.as_ref() != Some(&scan) {
-                    return Err(AppError::ValidationError(OPEN_WORK_CHANGED.into()));
-                }
-                pos.open_scan = Some(scan);
-            }
             items
         };
+        let scan = || {
+            let ids: Vec<_> = items.iter().map(|w| (&w.id, w.revision)).collect();
+            digest(&json!(ids).to_string())
+        };
+        if pos.open_offset > 0 && pos.open_scan.as_ref() != Some(&scan()) {
+            return Err(AppError::ValidationError(OPEN_WORK_CHANGED.into()));
+        }
         let (mut page, sources) = Box::pin(describe(
             &view,
             &items,
@@ -1182,15 +1208,22 @@ pub(super) async fn read(
                 &unranked,
                 offset..end,
             );
-            if whole_workspace {
-                if end < items.len() {
-                    (pos.state, pos.cursor) = start;
-                    pos.open_offset = end;
-                    more = true;
-                } else {
-                    pos.open_offset = 0;
-                    pos.open_scan = None;
+            if interrupted {
+                page["details_incomplete"] = json!(true);
+            }
+            let rows = page["items"].as_array_mut().ok_or_else(invalid)?;
+            limit_rows(rows);
+            let end = offset + rows.len();
+            if end < items.len() {
+                if offset == 0 {
+                    pos.open_scan = Some(scan());
                 }
+                (pos.state, pos.cursor) = start;
+                pos.open_offset = end;
+                more = true;
+            } else {
+                pos.open_offset = 0;
+                pos.open_scan = None;
             }
         }
         page
@@ -1216,8 +1249,9 @@ pub(super) async fn read(
 // Preserve item identity, status and pagination. The detail read
 // can recover omitted notes without losing rows between page requests.
 fn fit(data: &mut Value) -> AppResult<()> {
-    const BUDGET: usize = MAX_BYTES - 256;
-    if data.to_string().len() <= BUDGET {
+    // The caller adds a trust notice before quoting the result.
+    const BUDGET: usize = 10_000 - 256;
+    if weight(data) <= BUDGET {
         return Ok(());
     }
     data["details_incomplete"] = json!(true);
@@ -1238,9 +1272,9 @@ fn fit(data: &mut Value) -> AppResult<()> {
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before", "review"][..],
         &["belongs_to", "limits_reached"][..],
-        &["wait", "availability"][..],
+        &["availability"][..],
     ] {
-        if data.to_string().len() <= BUDGET {
+        if weight(data) <= BUDGET {
             return Ok(());
         }
         for group in ["agents", "items"] {
@@ -1256,7 +1290,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
         }
     }
     // Keep at least the most urgent action even when its work is on another page.
-    while data.to_string().len() > BUDGET {
+    while weight(data) > BUDGET {
         let Some(entries) = data
             .get_mut("waiting_for_you")
             .and_then(Value::as_array_mut)
@@ -1563,7 +1597,14 @@ async fn describe(
     } else {
         view.agents(&page).await.ok()
     };
-    if let Some(page) = &agents {
+    let sources = waits::Sources {
+        stopped: view.info().stopped.is_some(),
+        team,
+        agents,
+        asks: asks.items,
+        asks_complete: asks.next_cursor.is_none(),
+    };
+    if let Some(page) = &sources.agents {
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
@@ -1589,15 +1630,12 @@ async fn describe(
                 && let Some(agent) = row["assigned_to"]["agent"]
                     .as_str()
                     .and_then(|id| roster.get(id))
-                && agent.may_start.as_ref().is_some_and(|d| {
-                    d.obstacles
-                        .contains(&guild_client::contract::runtime::StartObstacle::Offline)
-                })
+                && sources.availability(&agent.id).offline
             {
                 row["assigned_to"]["offline"] = json!(true);
                 row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
                 // Nothing moves while the workspace is stopped, so only the fact stays.
-                if item.step.is_none() && view.info().stopped.is_none() {
+                if item.step.is_none() && item.contract.is_none() && !sources.stopped {
                     row["availability"] = if row["unclaimed_until"].is_string() {
                         json!(
                             "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."
@@ -1620,7 +1658,7 @@ async fn describe(
         // Even an empty page may have a continuation. Keep the same
         // bounded inbox and flag incomplete details if there is more.
         let mut extra = Vec::new();
-        let candidates = if asks.next_cursor.is_some() {
+        let candidates = if !sources.asks_complete {
             let mut targeted = AskQuery {
                 to_id: Some(view.member().to_owned()),
                 ..query
@@ -1635,7 +1673,7 @@ async fn describe(
             }
             &extra
         } else {
-            &asks.items
+            &sources.asks
         };
         let mut mine: Vec<_> = candidates
             .iter()
@@ -1658,16 +1696,7 @@ async fn describe(
         data["waiting_for_you"] = json!(pending);
     }
     data["details_incomplete"] = json!(incomplete);
-    Ok((
-        data,
-        waits::Sources {
-            stopped: view.info().stopped.is_some(),
-            team,
-            agents,
-            asks: asks.items,
-            asks_complete: asks.next_cursor.is_none(),
-        },
-    ))
+    Ok((data, sources))
 }
 
 // A hold can also be due to a parent or a root budget. Only name exhausted

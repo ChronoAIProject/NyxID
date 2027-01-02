@@ -4186,13 +4186,23 @@ the displayed rows within that scan. Keep the highest revision of each
 item. A partial scan, search or restricted view cannot prove absence.
 Follow `next_cursor` for more. Before applying an offset to a fresh scan,
 check that the ordered IDs and revisions still match. If they changed,
-ask the caller to read again without a cursor. To fit the response budget,
-shorten `stuck_keys` before removing row details. Omit `wait` and
-`availability` last among those details. Report omissions with `partial`
-and `details_incomplete`.
+ask the caller to read again without a cursor. If a later work read fails
+after the scan has found rows, return those rows with `partial` and
+`details_incomplete`. Continue at the failed read after the available rows.
+An access refusal or a failed read with no rows still fails the request.
+
+Count the rows with their wait facts as quoted JSON text. Use the same
+8 KiB row budget as the agent list. A shorter page keeps a `next_cursor`
+for the first row left out. The full quoted answer, including the cursor
+and trust notice, stays below 10,000 bytes. Shorten `stuck_keys` before
+removing optional notes. Keep the work key, status and `wait` on each open
+row. Report omitted details with `partial` and `details_incomplete`.
 
 The private member view requests `may_start_for=new` on team and roster
-reads. An organization-owned coordinator omits that question. Unavailability
+reads. An organization-owned coordinator omits that question. For an agent
+listed on a complete team map, the map determines whether the agent is
+offline. Otherwise use the complete roster. Removal, a switch-off or a
+disabled account still prevents pickup. Unavailability
 can block pickup only for queued work awaiting its assignee, after a
 complete read of open questions. It never overrides a time pause, question,
 future start or review. A local wait rules out a stuck mark. Check direct

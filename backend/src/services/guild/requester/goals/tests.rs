@@ -104,6 +104,31 @@ impl Case {
         );
         data
     }
+    async fn quoted_pages(&self, name: &str, mut args: Value, field: &str) -> Vec<Value> {
+        let total = args["limit"].as_u64().unwrap() as usize;
+        let mut rows = vec![];
+        loop {
+            let page = self.ok(name, &args).await;
+            let size = json!(page.to_string()).to_string().len();
+            assert!(size < 10_000, "{name} returned {size} quoted bytes");
+            let chunk = page[field].as_array().unwrap();
+            assert!(!chunk.is_empty());
+            if chunk
+                .iter()
+                .any(|row| row["capabilities_incomplete"] == true)
+            {
+                assert_eq!(page["details_incomplete"], true);
+            }
+            rows.extend_from_slice(chunk);
+            if page["next_cursor"].is_null() {
+                assert!(args["cursor"].is_string());
+                return rows;
+            }
+            assert!(rows.len() < total);
+            assert_eq!(page["partial"], true);
+            args["cursor"] = page["next_cursor"].clone();
+        }
+    }
     async fn goal(&self) -> Value {
         let listed = self.ok(LIST, &json!({})).await;
         assert_eq!(listed["partial"], false);
@@ -2062,17 +2087,15 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         })).collect();
         c.set("agents",json!({"items":agents}));
         c.remote.disconnected_target.store(true,SeqCst);
-        let roster=c.ok("guild_list_agents",&json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true})).await;
-        assert!(roster.to_string().len()<=MAX_BYTES);
-        assert_eq!(roster["details_incomplete"],true);
-        assert_eq!(roster["agents"].as_array().unwrap().len(),25);
-        assert_eq!(roster["agents"][0]["eligible"],false);
-        assert_eq!(roster["agents"][1]["eligible"],true);
-        assert_eq!(roster["agents"][1]["connected"],true);
-        assert_eq!(roster["agents"][24]["id"],other());
-        assert_eq!(roster["agents"][24]["eligible"],true);
-        assert_eq!(roster["agents"][24]["connected"],false);
-        assert!(!roster.to_string().contains("private-reference"));
+        let roster=c.quoted_pages("guild_list_agents",json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true}),"agents").await;
+        assert_eq!(roster.len(),25);
+        assert_eq!(roster[0]["eligible"],false);
+        assert_eq!(roster[1]["eligible"],true);
+        assert_eq!(roster[1]["connected"],true);
+        assert_eq!(roster[24]["id"],other());
+        assert_eq!(roster[24]["eligible"],true);
+        assert_eq!(roster[24]["connected"],false);
+        assert!(!json!(roster).to_string().contains("private-reference"));
         let mut unseen=work();
         unseen["assignee"]["id"]=json!(other());
         c.set("work-items/T-1",unseen);
@@ -2917,8 +2940,12 @@ async fn open_work_wait_facts_match_the_board() {
         let mut mismatches = Vec::new();
         for case in cases {
             let mut agent = c.team_agent();
-            if case["offline"] == true {
-                agent["may_start"] = json!({"allowed":false,"obstacles":["offline"]});
+            c.remote.offline_target.store(case["directory_offline"].is_string(), SeqCst);
+            if case["directory_offline"].is_string() {
+                agent["id"] = case["directory_offline"].clone();
+            }
+            if let Some(offline) = case["offline"].as_bool() {
+                agent["may_start"] = json!({"allowed":!offline,"obstacles":if offline {vec!["offline"]} else {vec![]}});
             }
             if case["paused"] == true {
                 agent["state"] = json!("paused");
@@ -3000,6 +3027,10 @@ async fn open_work_wait_facts_match_the_board() {
                 assert_eq!(page["items"][0]["local_wait"]["reason"], case["items"][0]["local_wait"]["reason"]);
             }
             let facts = &page["items"][0]["wait"];
+            if case["directory_offline"].is_string() {
+                assert!(page["items"][0]["assigned_to"]["offline"].is_null());
+                assert!(page["items"][0]["availability"].is_null());
+            }
             for (key, expected) in case["expected"].as_object().unwrap() {
                 if &facts[key] != expected {
                     mismatches.push(format!("{} {key}: {} != {expected}",case["name"],facts[key]));
@@ -3120,7 +3151,36 @@ async fn open_work_organization_coordinator_needs_no_originator() {
 }
 
 #[tokio::test]
-async fn open_work_fits_a_full_page_of_long_names() {
+async fn open_work_pages_scheduled_rows_with_their_wait_reasons() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.team();
+        c.set("asks", json!({"items":[]}));
+        let query = json!({"workspace":c.goal().await["workspace"],"limit":18});
+        let items: Vec<_> = (1..=18)
+            .map(|i| {
+                let mut w = work();
+                w["id"] = json!(format!("wrk_{i:026}"));
+                w["key"] = json!(format!("T-{i}"));
+                w["status"] = json!("queued");
+                w["not_before"] = json!("2099-01-01T00:00:00Z");
+                w
+            })
+            .collect();
+        c.open_work(&items, None);
+        let rows = c.quoted_pages("guild_list_open_work", query, "items").await;
+        assert_eq!(rows.len(), items.len());
+        for (row, item) in rows.iter().zip(items) {
+            assert_eq!(row["key"], item["key"]);
+            assert_eq!(row["status"], "queued");
+            assert_eq!(row["wait"]["reason"], "scheduled");
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn open_work_pages_long_names_without_losing_waits() {
     scenario(async |c| {
         *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
         c.set("asks", json!({"items":[]}));
@@ -3141,12 +3201,12 @@ async fn open_work_fits_a_full_page_of_long_names() {
             w
         }).collect();
         c.set("work-items/queued", json!({"items":items}));
-        let report = c.ok("guild_list_open_work", &query).await;
-        assert_eq!(report["items"].as_array().unwrap().len(), 25);
-        assert_eq!(report["items"][24]["key"], "T-25");
-        assert_eq!(report["details_incomplete"], true);
-        assert_eq!(report["partial"], true);
-        assert!(report.to_string().len() <= MAX_BYTES);
+        let rows = c.quoted_pages("guild_list_open_work", query, "items").await;
+        assert_eq!(rows.len(), items.len());
+        for (row, item) in rows.iter().zip(items) {
+            assert_eq!(row["key"], item["key"]);
+            assert_eq!(row["wait"]["reason"], "capacity");
+        }
     })
     .await
 }

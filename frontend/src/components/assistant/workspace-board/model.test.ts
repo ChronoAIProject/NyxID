@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { workItem } from "@/schemas/assistant_workspaces";
+import { agent as directoryAgent, workItem } from "@/schemas/assistant_workspaces";
 import { latest, openStatuses, waitFacts } from "./model";
 import cases from "./waits.json";
 
@@ -18,11 +18,15 @@ function item(fields: object, index = 0) {
 it.each(cases)("$name", test => {
   const rows = [...latest(test.items.map(item)).values()];
   const work = test.busy ? [{ id: "other", root_id: "other", key: "T-9", title: "Other" }] : [];
-  const agents = [{ id: agent, name: "Editor", department_ids: [], department_count: 0, enabled: !test.paused,
+  const agents = [{ id: test.directory_offline ?? agent, name: "Editor", department_ids: [], department_count: 0, enabled: !test.paused,
     connected: true, capabilities: [], state: test.paused ? "paused" : "active", active_runs: work.length, work, offline: test.offline }];
   const asks = test.question ? [{ item: test.question, kind: "question", to: assignee, created_at: "2020-01-03T00:00:00Z" }] : [];
   const departments = test.department ? [test.department] : [];
-  const facts = waitFacts(rows, asks, [{ agents, departments, partial: false, as_of: "1" }], [], {
+  const directory = test.directory_offline ? [directoryAgent.parse({
+    ...agents[0], runtime_id: "rtm_00000000000000000000000001", owner: { type: "workspace" },
+    may_start: { allowed: false, obstacles: ["offline"] },
+  })] : [];
+  const facts = waitFacts(rows, asks, [{ agents, departments, partial: false, as_of: "1" }], directory, {
     ...complete, snapshot: !test.partial && !("working_as_of" in test), asks: !test.more_asks,
   }, now);
   const actual = facts.get(rows[0]!.id)!;

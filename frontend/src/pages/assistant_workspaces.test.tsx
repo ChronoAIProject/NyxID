@@ -189,6 +189,10 @@ beforeEach(() => {
       if (sent.action.kind === "switch_agent" && response === 200) {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
       }
+      if (sent.action.kind === "continue_now" && response === 200) {
+        return Response.json({ ok: true, item: { ...entry, id: sent.action.item, revision: sent.action.revision + 1,
+          originator: member, holds: ["capacity"], can_continue_now: false } });
+      }
       if (sent.action.kind === "preview_invitation") return Response.json({ ...link, workspace_name: "Team North" });
       if (response !== 200 && ["create_invitation", "accept_invitation"].includes(sent.action.kind))
         return Response.json({ error: refusal }, { status: response });
@@ -8744,6 +8748,23 @@ it.each([
   expect(await screen.findByText(message)).toBeVisible();
 });
 
+it("uses the live team when the directory still shows a returning agent offline", async () => {
+  let offline = true;
+  boardResponses(() => [boardWork(3, { assignee: editor, holds: ["capacity"], priority: "normal" }),
+    boardWork(4, { assignee: editor })], view => {
+    if (view === "agents") return { items: [{ ...agent, may_start: { allowed: false, obstacles: ["offline"] } }] };
+    if (view === "team" && offline) return { ...mapTeam, agents: [{ ...mapAgent, offline }] };
+  });
+  await showBoard(true);
+  await waitFor(() => expect(lane("To do").getAllByText("Stuck")).toHaveLength(2));
+  offline = false;
+  seen.length = 0;
+  changed([moved]);
+  expect(await lane("To do").findByText(/Number 1 in line at Editor .*working on PR-2/)).toBeVisible();
+  expect(lane("To do").queryAllByText(/Stuck|Offline|administrator to reassign/)).toHaveLength(0);
+  expect(views()).toEqual(["queued", "team", "waits", "working"]);
+});
+
 it("keeps an unavailable agent marked when another task moves on the live board", async () => {
   let movedTask = false;
   boardResponses(() => [], (view, params) => {
@@ -8837,10 +8858,12 @@ it("explains the deepest wait, groups waiting work and offers only guarded repai
   await waitFor(() => expect(actions).toEqual([{ kind: "continue_now", item: rows[4]!.id, revision: 1 }]));
 });
 
-it.each(["work", "review", "check"])("offers no reassignment or advice for a stuck %s step", async kind => {
+it.each(["work", "review", "check", "run"])("offers no reassignment or advice for stuck workflow work (%s)", async kind => {
   role = "admin";
+  const { info } = workflowExamples(workspace).runs[0]!;
   boardResponses(() => [boardWork(8, { status: "waiting", waiting_for: { type: "children" }, assignee: editor,
-    step: { run_item_id: item, kind, number: 1, name: "Step" } })]);
+    ...kind === "run" ? { contract: { ...info, head: info.head.number } }
+      : { step: { run_item_id: item, kind, number: 1, name: "Step" } } })]);
   await showBoard(true);
   const waiting = lane("Waiting");
   expect(await waiting.findByText("Stuck")).toBeVisible();
@@ -8898,6 +8921,56 @@ it.each([
     cleanup();
     await appI18n.changeLanguage("en");
   }
+});
+
+it("hides Continue now at each planned start while the board stays open", async () => {
+  role = "admin";
+  await liveBoard();
+  const rows = [1, 2].map(n => boardWork(n, { can_continue_now: true,
+    not_before: new Date(Date.now() + n * 2000).toISOString() }));
+  mapResponses((view, params) => view === "work" && params.get("status") === "queued"
+    ? { as_of: next, items: rows } : undefined);
+  changed([moved]);
+  const buttons = () => screen.queryAllByRole("button", { name: "Continue now" });
+  await tickWorkspace(1000);
+  expect(buttons()).toHaveLength(2);
+  await tickWorkspace(1000);
+  expect(buttons()).toHaveLength(1);
+  await tickWorkspace(2000);
+  expect(buttons()).toHaveLength(0);
+});
+
+it.each(["board", "item"])("shows the confirmed hold on the %s if the refresh after Continue now fails", async view => {
+  role = "admin";
+  planning = { originator: member, revision: 7, can_continue_now: true, not_before: "2099-01-01T08:00:00Z" };
+  if (view === "board") {
+    boardResponses(() => [boardWork(1, planning)]);
+    await showBoard(true);
+  } else {
+    location.item = item;
+    show();
+  }
+  const button = await screen.findByRole("button", { name: "Continue now" });
+  const key = ["assistant-workspaces", "first", getAssistantIdentityRevision(), workspace];
+  const id = view === "board" ? boardWork(1).id : item;
+  const search = [...key, "work", undefined, { q: "notes" }];
+  const newer = { ...entry, id, revision: 9, status: "working" };
+  const sibling = boardWork(2);
+  client.setQueryData(search, { pages: [{ items: [newer, sibling] }, { items: [{ ...entry, id, revision: 7 }] }] });
+  const detail = [...key, "item", id, undefined];
+  if (view === "board") client.setQueryData(detail, newer);
+  const read = view === "board" ? "work" : "item";
+  mapResponses(name => name === read ? Response.json({}, { status: 503 }) : undefined);
+  await userEvent.click(button);
+  await waitFor(() => expect(actions).toHaveLength(1));
+  await waitFor(() => expect(client.isMutating()).toBe(0), { timeout: 3000 });
+  expect(screen.queryByRole("button", { name: "Continue now" })).toBeNull();
+  expect(screen.queryByText(/Work can start no earlier/)).toBeNull();
+  expect(screen.getByText(/Waiting for capacity/)).toBeVisible();
+  expect(client.getQueryData(search)).toMatchObject({ pages: [
+    { items: [newer, sibling] }, { items: [{ id, revision: 8, holds: ["capacity"] }] },
+  ] });
+  if (view === "board") expect(client.getQueryData(detail)).toEqual(newer);
 });
 
 it.each([

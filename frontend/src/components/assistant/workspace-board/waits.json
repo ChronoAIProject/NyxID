@@ -201,6 +201,14 @@
     "expected": {"reason":"capacity","busy":"T-9","position":null}
   },
   {
+    "name": "the team sees a busy agent back online before the directory does",
+    "directory_offline": "agt_00000000000000000000000002",
+    "offline": false,
+    "busy": true,
+    "items": [{"status":"queued","assignee":{"type":"agent","id":"agt_00000000000000000000000002"},"holds":["capacity"]}],
+    "expected": {"reason":"capacity","stuck":null,"action":null,"busy":"T-9","position":1}
+  },
+  {
     "name": "offline assignee can block a queued item",
     "offline": true,
     "items": [{"status":"queued"}],

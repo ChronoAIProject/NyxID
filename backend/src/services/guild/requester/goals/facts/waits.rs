@@ -11,6 +11,12 @@ pub(super) struct Sources {
     pub asks_complete: bool,
 }
 
+pub(super) struct Availability {
+    pub offline: bool,
+    unavailable: bool,
+    last_seen_offline: Option<i64>,
+}
+
 fn assigned(item: &WorkItem) -> Option<&AgentId> {
     match &item.assignee {
         Some(Assignee::Agent(id)) => Some(id),
@@ -83,7 +89,7 @@ impl Sources {
             .map(|agent| &agent.id)
     }
 
-    fn availability(&self, id: &AgentId) -> (bool, Option<i64>) {
+    pub(super) fn availability(&self, id: &AgentId) -> Availability {
         let member = self
             .team
             .as_ref()
@@ -94,22 +100,21 @@ impl Sources {
             .as_ref()
             .filter(|p| p.next_cursor.is_none())
             .and_then(|p| p.items.iter().find(|a| &a.id == id));
-        let offline = [
-            member.and_then(|a| a.may_start.as_ref()),
-            agent.and_then(|a| a.may_start.as_ref()),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|s| s.obstacles.contains(&StartObstacle::Offline));
+        let start = match member {
+            Some(a) => a.may_start.as_ref(),
+            None => agent.and_then(|a| a.may_start.as_ref()),
+        };
+        let offline = start.is_some_and(|s| s.obstacles.contains(&StartObstacle::Offline));
         let disabled = member.is_some_and(|a| !a.enabled)
             || agent.is_some_and(|a| !a.enabled || a.removed.is_some());
         let seen = member
             .and_then(|a| a.last_seen_at)
             .max(agent.and_then(|a| a.last_seen_at));
-        (
-            disabled || offline,
-            seen.filter(|_| offline).map(|t| t.0.as_millisecond()),
-        )
+        Availability {
+            offline,
+            unavailable: disabled || offline,
+            last_seen_offline: seen.filter(|_| offline).map(|t| t.0.as_millisecond()),
+        }
     }
 
     fn stuck(
@@ -143,7 +148,7 @@ impl Sources {
             let holder = self.holder(item)?;
             return self
                 .availability(holder)
-                .1
+                .last_seen_offline
                 .filter(|t| now - t >= 3_600_000)
                 .map(|_| "holder_offline");
         }
@@ -171,7 +176,9 @@ impl Sources {
             return None;
         }
         match &item.assignee {
-            Some(Assignee::Agent(id)) if self.availability(id).0 => Some("agent_unavailable"),
+            Some(Assignee::Agent(id)) if self.availability(id).unavailable => {
+                Some("agent_unavailable")
+            }
             Some(Assignee::Department { id, role: None }) => {
                 let team = full_team?;
                 let department = team.departments.iter().find(|d| d.id == *id)?;
@@ -179,7 +186,8 @@ impl Sources {
                     && department.roles.is_empty()
                     && team.agents.iter().all(|a| {
                         usize::try_from(a.department_count).ok() == Some(a.department_ids.len())
-                            && (!a.department_ids.contains(id) || self.availability(&a.id).0)
+                            && (!a.department_ids.contains(id)
+                                || self.availability(&a.id).unavailable)
                     }))
                 .then_some("department_unavailable")
             }
@@ -267,7 +275,7 @@ impl Sources {
             {
                 wait["last_seen_at"] = json!(
                     self.availability(holder)
-                        .1
+                        .last_seen_offline
                         .and_then(chrono::DateTime::from_timestamp_millis)
                 );
             }

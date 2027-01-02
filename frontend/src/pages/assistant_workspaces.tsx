@@ -635,7 +635,7 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <WorkspaceBoard stopped={!!workspace.stopped} refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
-          reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          reason={(entry, away) => [waitFor(entry, picker), away && offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           repair={(entry, action) => writable && canManageWork(entry) && planner(entry, picker) && entry.revision
             ? action === "assign" ? <Change board={board} kind="assign" item={entry} target={entry.id} current={entry.assignee}
                 picker={picker} working={entry.status === "working"} trigger={translateUi("Give it to somebody else")} />
