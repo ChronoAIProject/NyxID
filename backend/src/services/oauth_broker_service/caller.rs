@@ -216,17 +216,9 @@ impl<'a> Request<'a> {
             doc!{"_id":app,"is_active":true,"client_type":"confidential","client_secret_hash":&self.client.client_secret_hash},
             fence.clone()).session(&mut *tx).await?.ok_or(InvalidClient)?;
         let previous = if self.subject.is_none() {
-            let doc=bindings.find_one(doc!{"_id":&hash,"binding_kind":KIND,"client_id":app,"user_id":user,"revoked":false})
-                .session(&mut *tx).await?.ok_or(Ended)?;
-            let row: OauthBrokerBinding =
-                bson::from_document(doc.clone()).map_err(|_| Unavailable)?;
+            let filter = doc! {"_id":&hash,"binding_kind":KIND,"client_id":app,"user_id":user};
+            let row = live_in_session(db, tx, filter, now).await?.ok_or(Ended)?;
             owner(&row, &client, &self.proof)?;
-            if Some(doc.get_str("caller_service_id").map_err(|_| Unavailable)?)
-                != client.caller_service_id.as_deref()
-                || expired(&row, client.binding_idle_days, now)
-            {
-                return Err(Ended.into());
-            }
             Some(row)
         } else {
             None
@@ -400,11 +392,54 @@ impl<'a> Request<'a> {
     }
 }
 
-fn expired(row: &OauthBrokerBinding, days: i32, now: DateTime<Utc>) -> bool {
-    match row.last_used_at {
-        None => row.created_at + Duration::hours(1) <= now,
-        Some(at) => !(1..=90).contains(&days) || at + Duration::days(i64::from(days)) <= now,
-    }
+// Only caller bindings have an initial hour and a rolling idle window.
+// Keep ordinary rows (including their historical metadata) unchanged.
+pub(super) fn visible_pipeline(filter: Document, now: DateTime<Utc>) -> Vec<Document> {
+    let unused = bson::DateTime::from_chrono(now - Duration::hours(1));
+    let now = bson::DateTime::from_chrono(now);
+    let days = doc! {"$ifNull":["$binding_app.binding_idle_days",crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS]};
+    let cutoff = doc! {"$subtract":[now,{"$multiply":[days.clone(),86_400_000_i64]}]};
+    vec![
+        doc! {"$match":filter},
+        doc! {"$lookup":{"from":CLIENTS,"localField":"client_id","foreignField":"_id",
+        "pipeline":[{"$project":{"caller_service_id":1,"binding_idle_days":1}}],"as":"binding_app"}},
+        doc! {"$set":{"binding_app":{"$first":"$binding_app"}}},
+        doc! {"$lookup":{"from":REFRESH_TOKENS,"localField":"refresh_token_jti","foreignField":"jti",
+        "let":{"app":"$client_id","person":"$user_id"},
+        "pipeline":[{"$match":{"revoked":false,"expires_at":{"$gt":now},
+            "$expr":{"$and":[{"$eq":["$client_id","$$app"]},{"$eq":["$user_id","$$person"]}]}}},
+            {"$project":{"_id":1}}],"as":"binding_backing"}},
+        doc! {"$match":{"$or":[{"binding_kind":{"$ne":KIND}},{
+            "revoked":false, "binding_backing.0":{"$exists":true},
+            "caller_service_id":{"$type":"string","$ne":""},
+            "$expr":{"$and":[
+                {"$eq":["$caller_service_id","$binding_app.caller_service_id"]},
+                {"$gte":[days.clone(),1]}, {"$lte":[days,90]},
+                {"$cond":[{"$eq":[{"$ifNull":["$last_used_at",null]},null]},
+                          {"$gt":["$created_at",unused]}, {"$gt":["$last_used_at",cutoff]}]}
+            ]}
+        }]}},
+        doc! {"$unset":["binding_app","binding_backing"]},
+    ]
+}
+
+async fn live_in_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    filter: Document,
+    now: DateTime<Utc>,
+) -> AppResult<Option<OauthBrokerBinding>> {
+    let mut rows = db
+        .collection::<Document>(OAUTH_BROKER_BINDINGS)
+        .aggregate(visible_pipeline(filter, now))
+        .session(&mut *tx)
+        .await?;
+    rows.next(tx)
+        .await
+        .transpose()?
+        .map(bson::from_document)
+        .transpose()
+        .map_err(|_| AppError::OAuthAuthorityUnavailable)
 }
 
 enum Attempt {
@@ -450,16 +485,23 @@ pub(crate) async fn fence_key_issue(
     if live.is_none() {
         return Ok(false);
     }
-    let binding = db
-        .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find_one_and_update(
-            doc! {"_id":hash,"user_id":user,"client_id":&app.id,"binding_kind":KIND,
-            "caller_service_id":service,"revoked":false},
+    let filter = doc! {"_id":hash,"user_id":user,"client_id":&app.id,"binding_kind":KIND,
+    "caller_service_id":service,"revoked":false};
+    if live_in_session(db, tx, filter.clone(), Utc::now())
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let result = db
+        .collection::<Document>(OAUTH_BROKER_BINDINGS)
+        .update_one(
+            filter,
             doc! {"$set":{"key_issuance_fence":Uuid::new_v4().to_string()}},
         )
-        .session(&mut *tx)
+        .session(tx)
         .await?;
-    Ok(binding.is_some_and(|b| !expired(&b, app.binding_idle_days, Utc::now())))
+    Ok(result.matched_count == 1)
 }
 
 /// Count only usable time windows. Include recoverable handles while the
@@ -469,21 +511,14 @@ pub(crate) async fn live_count(
     tx: &mut ClientSession,
     app: &OauthClient,
 ) -> AppResult<u64> {
-    let Some(service) = &app.caller_service_id else {
-        return Ok(0);
-    };
-    let now = Utc::now();
-    let unused = bson::DateTime::from_chrono(now - Duration::hours(1));
-    let active =
-        bson::DateTime::from_chrono(now - Duration::days(i64::from(app.binding_idle_days)));
-    let mut cursor=db.collection::<Document>(OAUTH_BROKER_BINDINGS).aggregate([
-        doc!{"$match":{"client_id":&app.id,"caller_service_id":service,"binding_kind":KIND,"revoked":false,
-            "$or":[{"last_used_at":null,"created_at":{"$gt":unused}},{"last_used_at":{"$gt":active}}]}},
-        doc!{"$lookup":{"from":REFRESH_TOKENS,"localField":"refresh_token_jti","foreignField":"jti",
-            "pipeline":[{"$match":{"revoked":false,"expires_at":{"$gt":bson::DateTime::from_chrono(now)}}},{"$project":{"_id":1}}],"as":"live"}},
-        doc!{"$match":{"live.0":{"$exists":true}}},
-        doc!{"$count":"count"}
-    ]).session(&mut *tx).await?;
+    let filter = doc! {"client_id":&app.id,"binding_kind":KIND,"revoked":false};
+    let mut pipeline = visible_pipeline(filter, Utc::now());
+    pipeline.push(doc! {"$count":"count"});
+    let mut cursor = db
+        .collection::<Document>(OAUTH_BROKER_BINDINGS)
+        .aggregate(pipeline)
+        .session(&mut *tx)
+        .await?;
     count(cursor.next(tx).await.transpose()?)
 }
 

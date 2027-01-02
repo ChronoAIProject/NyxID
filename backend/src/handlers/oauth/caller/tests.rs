@@ -120,7 +120,7 @@ impl Case {
     async fn send(&self, method: &str, path: &str, h: HeaderMap, data: Value) -> Response {
         let mut builder = HttpRequest::builder().method(method).uri(path);
         *builder.headers_mut().unwrap() = h;
-        let (content, body) = if path == TOKEN {
+        let (content, body) = if matches!(path, TOKEN | "/oauth/introspect") {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in data.as_object().unwrap() {
                 form.append_pair(k, v.as_str().unwrap());
@@ -175,6 +175,44 @@ impl Case {
             .try_collect()
             .await
             .unwrap()
+    }
+    async fn assert_open(&self, raw: &str, open: bool) {
+        let path = "/oauth/introspect";
+        let result = read(
+            self.send(
+                "POST",
+                path,
+                self.headers(None, "POST", path),
+                json!({"token":raw}),
+            )
+            .await,
+            200,
+        )
+        .await;
+        assert_eq!(result["active"], open);
+        let list = oauth_broker_service::list_user_bindings(&self.f.db, &self.f.user)
+            .await
+            .unwrap();
+        assert_eq!(
+            list.iter()
+                .any(|b| b.binding_hash == bindings::hash_binding_id(raw)),
+            open
+        );
+        assert_eq!(self.counts().await.0, u64::from(open));
+        let mut tx = crate::services::transaction_service::begin_journaled(&self.f.db)
+            .await
+            .unwrap();
+        let usable = caller::fence_key_issue(
+            &self.f.db,
+            &mut tx,
+            &self.f.client,
+            &self.f.user,
+            &bindings::hash_binding_id(raw),
+        )
+        .await
+        .unwrap();
+        tx.abort_transaction().await.unwrap();
+        assert_eq!(usable, open);
     }
     async fn counts(&self) -> (u64, u64) {
         let mut tx = crate::services::transaction_service::begin_journaled(&self.f.db)
@@ -767,6 +805,7 @@ async fn one_hour_without_exchange_then_idle_and_account_disable_all_end_access(
     for exchanged in [false, true] {
         let v = t.create().await;
         let raw = v["binding_id"].as_str().unwrap();
+        t.assert_open(raw, true).await;
         let mut change =
             doc! {"created_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::hours(1))};
         if exchanged {
@@ -788,7 +827,7 @@ async fn one_hour_without_exchange_then_idle_and_account_disable_all_end_access(
             read(t.rotate(raw, Some(&t.key)).await, 400).await["error"],
             "invalid_grant"
         );
-        assert_eq!(t.counts().await, (0, 1));
+        t.assert_open(raw, false).await;
     }
     let v = t.create().await;
     for active in [false, true] {
@@ -1225,5 +1264,62 @@ async fn exchanges_track_available_personal_and_organization_connections() {
     ids.sort();
     assert_eq!(ids, expected);
     assert_eq!(claims.resources.unwrap().len(), 3);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_shorter_window_applies_now_and_a_longer_window_starts_at_exchange() {
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let clients = db.collection::<OauthClient>(oauth_client::COLLECTION_NAME);
+    let tokens = db.collection::<refresh_token::RefreshToken>(refresh_token::COLLECTION_NAME);
+    let first = t.create().await;
+    let raw = first["binding_id"].as_str().unwrap();
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    let binding = caller::find(db, raw).await.unwrap().unwrap();
+    db.collection::<Document>(bindings::COLLECTION_NAME).update_one(doc!{"_id":&binding.id},
+        doc!{"$set":{"last_used_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::days(2))}}).await.unwrap();
+    t.assert_open(raw, true).await;
+    clients
+        .update_one(
+            doc! {"_id":&t.f.client.id},
+            doc! {"$set":{"binding_idle_days":1}},
+        )
+        .await
+        .unwrap();
+    t.assert_open(raw, false).await;
+    read(t.rotate(raw, Some(&t.key)).await, 400).await;
+
+    // A later increase cannot extend a stored deadline that has passed.
+    tokens
+        .update_one(
+            doc! {"jti":&binding.refresh_token_jti},
+            doc! {"$set":{"expires_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    let next = t.create().await;
+    let other = next["binding_id"].as_str().unwrap();
+    read(t.rotate(other, Some(&t.key)).await, 200).await;
+    clients
+        .update_one(
+            doc! {"_id":&t.f.client.id},
+            doc! {"$set":{"binding_idle_days":14}},
+        )
+        .await
+        .unwrap();
+    read(t.rotate(raw, Some(&t.key)).await, 400).await;
+    t.assert_open(other, true).await;
+    read(t.rotate(other, Some(&t.key)).await, 200).await;
+    let binding = caller::find(db, other).await.unwrap().unwrap();
+    let token = tokens
+        .find_one(doc! {"jti":binding.refresh_token_jti})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        token.expires_at - token.created_at,
+        chrono::Duration::days(14)
+    );
     db.drop().await.unwrap();
 }

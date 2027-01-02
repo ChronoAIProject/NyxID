@@ -544,18 +544,15 @@ pub async fn get_binding_for_client(
     client_id: &str,
     raw_binding_id: &str,
 ) -> AppResult<OauthBrokerBinding> {
-    let binding_hash = hash_binding_id(raw_binding_id);
-    let binding = db
-        .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find_one(doc! { "_id": &binding_hash })
+    let filter = doc! {"_id":hash_binding_id(raw_binding_id),"client_id":client_id};
+    let row = db
+        .collection::<bson::Document>(OAUTH_BROKER_BINDINGS)
+        .aggregate(caller::visible_pipeline(filter, Utc::now()))
         .await?
-        .ok_or_else(|| AppError::NotFound("binding not found".to_string()))?;
-
-    if binding.client_id != client_id {
-        return Err(AppError::NotFound("binding not found".to_string()));
-    }
-
-    Ok(binding)
+        .try_next()
+        .await?
+        .ok_or_else(|| AppError::NotFound("binding not found".into()))?;
+    bson::from_document(row).map_err(|_| AppError::OAuthAuthorityUnavailable)
 }
 
 /// Find active (non-revoked) bindings owned by `client_id` matching the
@@ -1132,12 +1129,20 @@ pub async fn list_user_bindings(
     db: &mongodb::Database,
     user_id: &str,
 ) -> AppResult<Vec<BindingListItem>> {
-    let cursor = db
-        .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find(doc! { "user_id": user_id, "revoked": false })
-        .sort(doc! { "created_at": -1 })
+    let mut pipeline =
+        caller::visible_pipeline(doc! {"user_id":user_id,"revoked":false}, Utc::now());
+    pipeline.push(doc! {"$sort":{"created_at":-1}});
+    let rows: Vec<_> = db
+        .collection::<bson::Document>(OAUTH_BROKER_BINDINGS)
+        .aggregate(pipeline)
+        .await?
+        .try_collect()
         .await?;
-    let bindings: Vec<OauthBrokerBinding> = cursor.try_collect().await?;
+    let bindings: Vec<OauthBrokerBinding> = rows
+        .into_iter()
+        .map(bson::from_document)
+        .collect::<Result<_, _>>()
+        .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
 
     Ok(bindings
         .into_iter()

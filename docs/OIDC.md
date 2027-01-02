@@ -488,7 +488,11 @@ for an active confidential app with a secret. Select one active catalog service
 by ID in `caller_service_id`. It identifies the service whose callers the app
 acts for. An absent or empty selection disables new exchanges. The idle
 limit `binding_idle_days` counts from the last exchange and defaults to 7
-days. Choose a whole number from 1 through 90.
+days. Choose a whole number from 1 through 90. A shorter limit applies
+immediately, measured from the last exchange. A longer limit can extend the
+next window only after a successful exchange within the stored deadline.
+The initial one-hour deadline never changes. Introspection, open binding
+lists, key issuance and exchange use the same deadlines.
 
 [Serving readiness](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
 is required for activation. Enable client key renewal as well. Both
