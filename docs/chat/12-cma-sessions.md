@@ -735,6 +735,9 @@ timeout rules stay in force.
 Once the workspace job records approval, the form and the corresponding
 Sandbox both hide the sign-in link. NyxID matches the owner, creation step
 key and Sandbox generation. A review can still be offered without a link.
+If that review is no longer available (409), show ordinary progress.
+If the request fails because of a network error, rate limit or server error,
+offer **Refresh** to load the review again.
 If the caller service or renewal is disabled, the approved job keeps polling
 and the Sandbox omits `setup_requirement`. As on the creation card, approval
 [asks the app to pick up access](../OIDC.md#receiving-access-after-approval)

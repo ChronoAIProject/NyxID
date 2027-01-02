@@ -674,6 +674,37 @@ it.each([false, true])("handles a withdrawn review offer while waiting (approved
   }
 });
 
+it.each([503, 429, "offline"] as const)("lets the owner refresh a failed Sandbox review without a sign-in link (%s)", async failure => {
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  mocks.list.mockReturnValue({ data: { sandboxes: [waitingConsent()], occupied: 1, limit: 1, conflict: false, inventory_complete: true } });
+  const send = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => {
+    if (failure === "offline") throw new TypeError("offline");
+    return Response.json({ error: "unavailable" }, { status: failure });
+  }).mockResolvedValueOnce(Response.json({
+    client_name: "CMA", scopes: "proxy", review: "proof",
+    services: [{ id: "one", name: "Model", slug: "model" }],
+  }));
+  vi.useFakeTimers();
+  const view = render(<AssistantCmaSandboxesPage />);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+    const refresh = within(screen.getByRole("alert")).getByRole("button", { name: "Refresh" });
+    await act(async () => { fireEvent.click(refresh); });
+    expect(screen.getByText("Model")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
+    expect(send.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { generation: 2 }, { generation: 2 },
+    ]);
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+    send.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
+});
+
 const pickupCopy = {
   en: ["Allow", "Access granted. You can go back to what you were doing.",
     "CMA will pick up your access on your next call with your own NyxID sign-in."],
