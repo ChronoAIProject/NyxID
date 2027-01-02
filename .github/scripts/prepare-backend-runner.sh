@@ -31,7 +31,15 @@ fi
 # and 24 GiB swap in use. The shutdown cause was not established; reserve
 # another 16 GiB for these measured peaks without changing validation.
 # Preserve compiler concurrency and provide headroom for short memory peaks.
-minimum_swap_kib=$((40 * 1024 * 1024))
+# Test archives compile the whole server and its tests in one rustc. Early in
+# 2027 their builds ended with 26 MiB to 1.5 GiB of the 40 GiB swap free, and
+# two coverage builds lost their runners. Those jobs ask for 56 GiB.
+minimum_swap_gib="${NYXID_BACKEND_SWAP_GIB:-40}"
+if [[ "$minimum_swap_gib" != 40 && "$minimum_swap_gib" != 56 ]]; then
+  echo 'NYXID_BACKEND_SWAP_GIB must be 40 or 56.' >&2
+  exit 1
+fi
+minimum_swap_kib=$((minimum_swap_gib * 1024 * 1024))
 current_swap_kib="$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)"
 [[ "$current_swap_kib" =~ ^[0-9]+$ ]]
 echo 'Backend memory capacity before preparation:'
@@ -72,6 +80,6 @@ if ((actual_swap_kib < minimum_swap_kib)); then
   echo 'Backend swap reserve was not established.' >&2
   exit 1
 fi
-echo 'Backend runner has at least 40 GiB total swap; concurrency is unchanged.'
+echo "Backend runner has at least ${minimum_swap_gib} GiB total swap; concurrency is unchanged."
 free -m
 df -h "$RUNNER_TEMP"

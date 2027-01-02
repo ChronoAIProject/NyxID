@@ -45,12 +45,12 @@ sudo() {
 }
 ''')
 
-    def invoke(self, initial=3 * 1024**2, disk=80 * 1024**2, fail="", result=RESERVE_KIB, args=()):
+    def invoke(self, initial=3 * 1024**2, disk=80 * 1024**2, fail="", result=RESERVE_KIB, args=(), **extra):
         (self.root / "swap-state").write_text(str(initial))
         return subprocess.run(
             ["bash", str(SCRIPT), *args], env={**os.environ, "BASH_ENV": str(self.harness),
                 "RUNNER_TEMP": str(self.root), "TEST_DISK_KIB": str(disk),
-                "TEST_FAIL": fail, "TEST_RESULT_KIB": str(result)},
+                "TEST_FAIL": fail, "TEST_RESULT_KIB": str(result), **extra},
             capture_output=True, text=True, timeout=10,
         )
 
@@ -68,6 +68,24 @@ sudo() {
         files = list(self.root.glob("nyxid-ci-swap.*"))
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+
+    def test_archive_jobs_can_ask_for_a_larger_reserve(self):
+        larger = 56 * 1024**2
+        result = self.invoke(disk=90 * 1024**2, result=larger, NYXID_BACKEND_SWAP_GIB="56")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("at least 56 GiB", result.stdout)
+        self.assertIn(f"allocate -l {53 * 1024 + 1}M", (self.root / "calls").read_text())
+
+    def test_larger_reserve_checks_its_own_capacity_and_disk(self):
+        for values in ({"disk": 90 * 1024**2, "result": RESERVE_KIB}, {"disk": 80 * 1024**2}):
+            with self.subTest(**values):
+                self.assertNotEqual(self.invoke(NYXID_BACKEND_SWAP_GIB="56", **values).returncode, 0)
+
+    def test_unknown_reserve_is_refused(self):
+        for value in ("48", "56G", "0"):
+            with self.subTest(value=value):
+                self.assertNotEqual(self.invoke(NYXID_BACKEND_SWAP_GIB=value).returncode, 0)
+                self.assertFalse((self.root / "calls").exists())
 
     def test_insufficient_disk_fails_before_allocation(self):
         result = self.invoke(disk=10 * 1024**2)

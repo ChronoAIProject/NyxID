@@ -127,7 +127,10 @@ Only that job sets **`CARGO_BUILD_JOBS=2`**, bounding competing Cargo builds
 and the compiler's jobserver-coordinated parallel codegen on 16 GiB Linux
 runners. This is a scheduling limit, not a limit on codegen units or an
 absolute memory bound. A single backend compiler can still exceed RAM during
-type checking and monomorphization. The 40 GiB swap reserve is required.
+type checking and monomorphization. This job and the two warm jobs that build
+the same archives set `NYXID_BACKEND_SWAP_GIB=56`; every other backend job keeps
+the 40 GiB swap reserve. The archive jobs restore no incremental graph, so their
+disk has room for the larger reserve.
 Execution runners use the [backend test partitions](#backend-test-partitions)
 with `--test-threads num-cpus`.
 
@@ -449,7 +452,8 @@ code change. Local subsecond no-change timings do not include hosted downloads.
 
 Backend warm jobs release only the swap reserve they created after compilation
 and before cache compression. On the inspected runner this returns roughly
-37 GiB: the reserve supplements the runner's existing 3 GiB to reach 40 GiB.
+37 GiB: the reserve supplements the runner's existing 3 GiB to reach 40 GiB
+(53 GiB and 56 GiB in the two archive jobs).
 The helper records ownership, disables exactly that swap file, and preserves
 the file and ownership record if `swapoff` fails. Tests exercise these paths
 without changing developer-machine swap. Compile-time capacity is unchanged.
@@ -516,7 +520,8 @@ creates a nextest archive; a workflow-contract test checks this. Reserve jobs
 retain the extra 4 GiB to satisfy the unchanged reserve script's preflight,
 even for Clippy/features that do not create an archive. The reserve script separately
 requires swap plus 36 GiB remaining build/archive/floor capacity before
-allocating. It still establishes at least 40 GiB total swap or fails before
+allocating. It still establishes at least 40 GiB total swap, or the 56 GiB an
+archive job asks for, or fails before
 compilation. After the reserve is released, a save needs 25 GiB for the
 worst-case archive and free-space floor. These are enforced admission budgets;
 24 GiB build growth is a provision, not a hard bound on arbitrary future Rust

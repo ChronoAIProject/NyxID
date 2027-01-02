@@ -428,6 +428,18 @@ class CacheWarmTests(unittest.TestCase):
             saves = [i for i, s in enumerate(steps) if s.get("uses") == SAVE_ACTION]
             self.assertTrue(all(release < i for i in saves))
 
+    def test_only_archive_builds_ask_for_the_larger_reserve(self):
+        prepare = 'bash .github/scripts/prepare-backend-runner.sh'
+        for workflow in (self.warm, self.ci, self.backend, self.raw_aes):
+            for name, job in workflow['jobs'].items():
+                steps = job.get('steps', [])
+                archives = any('nextest archive' in s.get('run', '') or 'nextest-archive' in s.get('run', '')
+                               for s in steps)
+                for step in (s for s in steps if s.get('run') == prepare):
+                    with self.subTest(job=name):
+                        size = step.get('env', {}).get('NYXID_BACKEND_SWAP_GIB')
+                        self.assertEqual(size, '56' if archives else None)
+
     def test_restore_precedes_swap_and_new_graphs_have_bounded_producers(self):
         for workflow in (self.warm, self.ci, self.backend, self.raw_aes):
             for job in workflow['jobs'].values():
