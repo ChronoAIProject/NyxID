@@ -29,7 +29,7 @@ for (const fixture of fixtures)
         .filter((token) => token.type === "text")
         .map((token) => token.content)
         .join(""),
-      fixture.text,
+      decodeURI(fixture.text),
     );
     // ASCII punctuation is bounded by markdown-it; the open-path defence handles CJK.
     if (
@@ -108,13 +108,19 @@ test("CJK suffixes preserve every fixture's link safety outcome, including schem
           .filter((token) => token.type === "text")
           .map((token) => token.content)
           .join(""),
-        text,
+        decodeURI(text),
       );
     }
   }
 });
 
-test("only trailing unmatched delimiters leave a URL, never interior apostrophes, quotes or parentheses", () => {
+test("prose ends even a bare address that the renderer rejects", () => {
+  for (const url of ["www.example.com/path", "http://example.com/unsafe"]) {
+    assert.equal(bareAutolinkBoundary(url + "。然后"), url.length);
+  }
+});
+
+test("interior apostrophes, quotes and ASCII parentheses stay in the URL", () => {
   for (const url of [
     "https://en.wikipedia.org/wiki/Ender’s_Game",
     "https://example.com/a”b",

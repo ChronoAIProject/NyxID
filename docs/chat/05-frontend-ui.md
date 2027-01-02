@@ -827,6 +827,11 @@ Implementation: `frontend/src/components/assistant/chat-composer.tsx` and `front
 
 ## Setup links in chat
 
+Web and mobile chat render an inline code span as an ordinary chat link only
+when the entire span is an HTTP(S) URL or root-relative path that the client's
+existing NyxID link resolver accepts. Link labels keep their authored
+destination. Other inline code and fenced blocks stay code.
+
 NyxBot thread and group transcripts wrap
 their existing message components in `AssistantLinkModalHost`. An ordinary
 click on a same-origin `/connect/nyx_clk_<token>` or
