@@ -313,13 +313,16 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     version, { enabled: missing });
   const loadedContracts = loaded(contracts).filter(c => c.workspace_id === board.workspace);
   const known = new Set(loadedContracts.map(c => c.id));
-  const outside = list && contracts.isSuccess && !directory.lookingAhead
-    ? [...new Set(work.flatMap(item => item.contract?.contract_id ?? []))].filter(id => !known.has(id))
-    : [];
-  const extra = useQueries({ queries: outside.map(id =>
-    workspaceReadOptions({ ...board, view: "contract", filters: { contract: id } }, contract)) });
+  const recentIds = list && contracts.isSuccess ? [...new Set(work.flatMap(item => item.contract?.contract_id ?? []))] : [];
+  const outside = recentIds.flatMap(id => {
+    if (known.has(id)) return [];
+    const options = workspaceReadOptions({ ...board, view: "contract", filters: { contract: id } }, contract);
+    // These reads expire on unmount. Only defer new ones during lookahead.
+    return directory.lookingAhead && !client.getQueryState(options.queryKey) ? [] : [{ id, options }];
+  });
+  const extra = useQueries({ queries: outside.map(row => row.options) });
   const otherContracts = list ? [...loadedContracts.slice(contractRows.length), ...extra.flatMap((q, i) =>
-    q.isSuccess && q.data.id === outside[i] && q.data.workspace_id === board.workspace ? [q.data] : [])]
+    q.isSuccess && q.data.id === outside[i]?.id && q.data.workspace_id === board.workspace ? [q.data] : [])]
     : loadedContracts.filter(c => !detail || c.id !== id);
   const summaries = list ? contractRows.flatMap(c => {
     const summary = c.approved_version ?? (c.built_in ? c.newest_version : undefined);

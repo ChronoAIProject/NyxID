@@ -53,7 +53,7 @@ function event({ kind, number, body, contract }: Entry, previous: Entry | undefi
 
 function failure(ended: Run["ended"]) {
   switch (ended?.reason) {
-    case "access_lost": return t("The person who started the run can no longer give work here.");
+    case "access_lost": return t("The run’s starter can no longer assign work here.");
     case "order_refused": return t("The next step could not be assigned.");
     case "invalid_turn": return t("The workflow could not produce a valid next step.");
     case "time_limit": return t("The run reached its time limit.");
@@ -178,7 +178,8 @@ export function RunPage({ current, service, workspace, people, step, onStep, cat
     {info.ended && <div className="space-y-1 type-body">
       <p>{meaning(info)}</p>
       {info.ended.detail && <p dir="auto" className="whitespace-pre-wrap">{info.ended.detail}</p>}
-      {info.state === "stopped" && !current.result?.open_points?.length &&
+      {info.state === "stopped" && !current.result?.open_points?.length && !graph.partial &&
+        graph.nodes.some(node => node.number > 0 && node.number === info.steps.ordered) &&
         <p>{t("The steps below show where it stopped.")}</p>}
     </div>}
     <StoppedResult result={current.result} graph={graph} workspace={workspace} template={template} />

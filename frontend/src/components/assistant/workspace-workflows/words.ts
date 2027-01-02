@@ -13,12 +13,14 @@ export function other(value: string) {
   return t("Another kind · {{name}}", { name: isolate(value) });
 }
 
-export function nameOf(people: Candidate[], actor?: Actor) {
+export function nameOf(people: Candidate[], actor?: Actor & { role?: string }) {
   if (!actor) return t("Unassigned");
   if (actor.type === "system") return t("System");
   const person = people.find(p => p.id === actor.id && p.type === actor.type);
-  if (!person) return t("Name unavailable");
-  return candidateName(person);
+  const name = person ? candidateName(person) : t("Name unavailable");
+  return actor.type === "department" && actor.role !== undefined
+    ? t("Department {{department}}, role {{role}}", { department: isolate(name), role: isolate(actor.role) })
+    : name;
 }
 
 export function status(value: string) {

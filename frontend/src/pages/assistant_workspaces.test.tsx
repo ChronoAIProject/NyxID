@@ -2113,6 +2113,50 @@ it("compares directory copies on a loaded second page before showing it", async 
   expect(screen.getAllByRole("button", { name: /Write a text.*approved/ })[1]).toHaveTextContent("10001");
 });
 
+it("keeps 30 recent workflow names visible and reads each once through five directory pages", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const example = workflowExamples(workspace).contracts[2]!;
+  const first = workflowRuns()[0]!;
+  const row = (n: number) => ({ ...example, id: "ctr_" + String(n).padStart(26, "0"), name: "Workflow " + n });
+  const last = Array.from({ length: 30 }, (_, i) => row(i + 5));
+  const runs = last.map(c => ({ ...first, id: c.id.replace("ctr_", "wrk_"),
+    contract: { ...first.contract, contract_id: c.id } }));
+  const reads: string[] = [];
+  const pages: number[] = [];
+  let resume: () => void;
+  mapResponses((view, params) => {
+    if (view === "work") return { items: runs, as_of: position };
+    if (view === "contract") {
+      const id = params.get("contract")!;
+      reads.push(id);
+      return last.find(c => c.id === id);
+    }
+    if (view === "contracts") {
+      const page = Number(params.get("cursor") ?? 1);
+      pages.push(page);
+      const data = page === 5 ? { items: last } : { items: [row(page)], next_cursor: String(page + 1) };
+      if (page <= 2) return data;
+      return new Promise<Response>(resolve => { resume = () => resolve(Response.json(data)); });
+    }
+  });
+  show();
+  const names = () => screen.queryAllByText(/^Workflow \d+$/).map(node => node.textContent);
+  const expected = last.map(c => c.name);
+  await waitFor(() => expect(names()).toEqual(expect.arrayContaining(expected)));
+  for (const page of [3, 4, 5]) {
+    await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(pages.at(-1)).toBe(page));
+    expect.soft(names()).toEqual(expect.arrayContaining(expected));
+    resume!();
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    await waitFor(() => expect(names()).toEqual(expect.arrayContaining(expected)));
+  }
+  expect(pages).toEqual([1, 2, 3, 4, 5]);
+  expect.soft(reads).toHaveLength(30);
+  expect(reads.sort()).toEqual(last.map(c => c.id));
+});
+
 it.each(["start", "run", "unavailable", "incomplete"])("keeps the copy ID on a direct workflow link (%s)", async mode => {
   const { contracts, versions } = workflowExamples(workspace);
   const c = contracts[0]!;

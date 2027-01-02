@@ -12,9 +12,11 @@ import { AssistantButton as Button } from "../ui/button";
 import { SectionState } from "./section";
 import { candidateName, isolate, labels, nameOf } from "./words";
 
+type ApprovalDraft = { roles: { id: string; role?: string }[]; checks: string[] };
+
 export type Draft = {
   start?: { title: string; inputs: string[] };
-  approve?: { roles: string[]; checks: string[] };
+  approve?: ApprovalDraft;
 };
 
 type Props = {
@@ -161,11 +163,11 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
   const proven = provenPromises(v);
   const unproven = v.promises.filter(p => !proven.includes(p));
   const approval = v.approval?.hash === v.hash ? v.approval : undefined;
-  const form = useAppForm({ defaultValues: draft?.approve ?? (prepared ? {
-    roles: roles.map(r => prepared.get(r.name) ?? ""),
+  const form = useAppForm<ApprovalDraft>({ defaultValues: draft?.approve ?? (prepared ? {
+    roles: roles.map(r => ({ id: prepared.get(r.name) ?? "" })),
     checks: commands.map(c => prepared.get("check-" + c) ?? ""),
   } : {
-    roles: roles.map(r => approval?.roles[r.name]?.id ?? ""),
+    roles: roles.map(r => approval?.roles[r.name] ?? { id: "" }),
     checks: commands.map(c => approval?.checks[c] ?? ""),
   }) });
   const group = useId();
@@ -208,7 +210,8 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
       };
     }),
   ];
-  const assignments = (ids: string[]) => {
+  const assignments = (values: ApprovalDraft) => {
+    const ids = [...values.roles.map(r => r.id), ...values.checks];
     const picked = fields.map((f, i) => f.options.find(p => p.id === ids[i]));
     const errors = picked.map((person, i) => {
       const role = roles[i];
@@ -237,15 +240,16 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
     });
     return { picked, errors };
   };
-  const current = assignments([...form.watch("roles"), ...form.watch("checks")]);
+  const choices = form.watch();
+  const current = assignments(choices);
   const placeholder = roster ? roster.loading ? t("Loading…") : workflowMessage(roster.error) : t("Choose an option");
   const approve = form.handleSubmit(async values => {
     if (roster) return;
     setAttempted(true);
-    const { picked, errors } = assignments([...values.roles, ...values.checks]);
+    const { picked, errors } = assignments(values);
     if (errors.some(Boolean)) return;
     const result = binding.parse({ hash: v.hash,
-      roles: Object.fromEntries(roles.map((r, i) => [r.name, { id: picked[i]!.id, type: picked[i]!.type }])),
+      roles: Object.fromEntries(roles.map((r, i) => [r.name, { ...values.roles[i], type: picked[i]!.type }])),
       checks: Object.fromEntries(commands.map((c, i) => [c, values.checks[i]])),
     });
     await submit({ kind: "approve", id: v.contract_id!, number: v.number, binding: result });
@@ -265,12 +269,15 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
         <FieldHelp id={id + "-help"} className="block"><bdi>{help}</bdi>
           {roster && !options.length && <span className="sr-only"> {placeholder}</span>}
         </FieldHelp>
-        <NativeSelect id={id} required disabled={rest.busy || !!roster || !options.length} {...form.register(name)} value={person?.id ?? ""} aria-invalid={!!error}
+        <NativeSelect id={id} required disabled={rest.busy || !!roster || !options.length} name={name} value={person?.id ?? ""} aria-invalid={!!error}
+          onChange={e => form.setValue(name, i < roles.length ? { id: e.target.value } : e.target.value)}
           aria-describedby={[id + "-help", person && id + "-about", error && id + "-error"].filter(Boolean).join(" ")}>
           <option value="">{placeholder}</option>
           <Choices options={options} role={i < roles.length} />
         </NativeSelect>
         {person && <FieldHelp id={id + "-about"} className="block">
+          {person.type === "department" && choices.roles[i]?.role !== undefined &&
+            <span className="block">{nameOf(people, { ...choices.roles[i], type: person.type })}</span>}
           <About person={person} people={people} />
           {i < roles.length && person.supports?.includes("commands") && <span className="block text-ask">
             {t("This agent can take this role only if it also works with a model.")}

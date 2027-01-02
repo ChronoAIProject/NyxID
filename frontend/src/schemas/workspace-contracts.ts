@@ -16,7 +16,7 @@ const role = text.regex(/^[a-z0-9_]{1,64}$/);
 const party = z.discriminatedUnion("type", [
   z.object({ type: z.literal("member"), id: memberId }),
   z.object({ type: z.literal("agent"), id: id("agt") }),
-  z.object({ type: z.literal("department"), id: id("dep") }),
+  z.object({ type: z.literal("department"), id: id("dep"), role: text.optional() }),
 ]);
 const strings = text.array().optional();
 const values = z.record(text, z.unknown());

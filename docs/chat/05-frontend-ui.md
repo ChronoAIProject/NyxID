@@ -937,6 +937,7 @@ agents and a count of the rest. Recent runs omit check agents. A run header
 names only agents on its own check steps. Copies with the same name keep
 the shortest distinct ID ending (at least four characters) in all these
 views. Comparisons include loaded pages still behind **Load more**.
+Recent runs keep their names while the next directory page loads.
 Unapproved copies also show an ID ending. A run whose outline name differs
 from the original name distinguishes its ID against all copies. An incomplete
 directory or an unavailable name calls for the full workflow ID.
@@ -953,8 +954,10 @@ heading when its ID and exact wording match the library statement, whoever
 built the version. **What exactly is proven** reveals the original sentence.
 Authors' statements stay literal. A proof covers program behavior, never
 the quality of a review.
-Approval shows the role assignments and owners of check agents. Start
-builds fields from the version's inputs and preserves the types of answers.
+Approval shows the role assignments and owners of check agents. The version
+and approval form show any role required within a department. This role
+is read-only. Changing the department clears it. Start builds fields from
+the version's inputs and preserves the types of answers.
 A yes/no input starts blank. The first question mark in either script ends
 its label and the rest of the description becomes help text.
 A nonblank number must be a whole decimal integer between −9,007,199,254,740,991
@@ -1020,7 +1023,8 @@ the actual decision. The outline graph shows which choice continues work.
 A run explains its ending by state and reason and shows any detail as plain
 text. A `contract` end distinguishes a result from a stop without one.
 If a stopped run with an ending reason has no visible open points, the
-page directs the reader to the steps.
+page directs the reader to the steps only when the complete graph shows
+the final order. The access loss message covers every kind of starter.
 A work limit names the depth, direct children or all descendants when known.
 The stopped run and its work item show open points before earlier merges.
 They keep step, reason, findings, report and commit even on incomplete rows,

@@ -115,6 +115,8 @@ workflows. Recent runs omit check agents and a run names only those on its
 own graph. Workflow and run details reuse the directory to distinguish
 same-name copies by ID. Recent runs supply their own contract IDs when
 names are missing. The page uses the full ID if the directory is incomplete.
+While the next directory page loads, existing name reads stay active.
+New reads wait and skip any workflow the directory has supplied.
 The roster exposes support for expected values
 and check reports in `supports` only with the workflows flag.
 On a workflow version or run, the page loads the people, agents and
@@ -149,7 +151,10 @@ a final group because support for commands alone says nothing about model
 access. An agent appears once, preferring a department
 whose lead belongs to another department. The selection shows the person's
 workspace role, the agent's departments, description and owner, or the
-department's lead and members. Matching names use the role or owner. If
+department's lead and members. A department assignment can restrict work
+to holders of its optional `role`. Manual drafts preserve that role with
+the original choice. A replacement or prepared ID carries no department role.
+Matching names use the role or owner. If
 the displayed labels still match after removing direction marks, they
 include the last four ID characters and as many more as needed to differ.
 
@@ -195,7 +200,9 @@ workspace is stopped. History records `stopped` and `continued` for the
 workspace. A run ends with a result (`done`), without one or when the person
 assigned to a decision leaves (`stopped`), on a fault (`failed`) or when
 someone closes the run item (`canceled`). End carries outcome `canceled`
-when the contract ends without a result.
+when the contract ends without a result. Erasure can leave the ending
+intact with only Start in the partial graph. A member, agent or connected
+runtime can lose access to assign work after starting a run (`access_lost`).
 
 Graph nodes and step items use `number` for the order, `step` for the outline
 step and `version` for the issuing version. Older replies can omit the last

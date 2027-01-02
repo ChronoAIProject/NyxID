@@ -76,6 +76,42 @@ it("keeps viewers read-only, separates start from approval and shows unproven pr
   expect(screen.getByText("Promises not proven · 3")).toBeVisible();
 });
 
+it.each(["unchanged", "another field", "another department", "prepared link"])(
+  "keeps a department role only with its original assignment (%s)", async edit => {
+    const data = { ...sample(), recent: [] };
+    const v = data.versions[0]!;
+    const team = data.people.find(p => p.type === "department")!;
+    const other = { ...team, id: "dep_00000000000000000000000002", name: "Editorial" };
+    data.people = [...data.people, other];
+    const writer = { type: "department", id: team.id, role: "Author" };
+    const roles = { ...v.approval!.roles, writer };
+    data.versions[0] = version.parse({ ...v, approval: { ...v.approval, roles } });
+    const assign = edit === "prepared link" ? Object.entries(roles).map(([name, p]) => name + "." + p.id).join(",") : undefined;
+    const change = vi.fn();
+    const user = userEvent.setup();
+    render(<WorkflowPages {...props} access={{ manage: true, write: true }}
+      page={{ id: v.contract_id, version: v.number, assign }} service={{ ...service(), data, change }} />);
+    const description = /Department .*Review team.*, role .*Author/;
+    if (!assign) {
+      expect.soft(screen.queryByText(description)).toBeVisible();
+      await user.click(button("Change assignments"));
+    }
+    const [field, , approver] = within(screen.getByRole("dialog")).getAllByRole("combobox");
+    expect(field).toHaveValue(team.id);
+    if (edit === "another field") await user.selectOptions(approver!, data.people[1]!.id);
+    if (edit === "another department") await user.selectOptions(field!, other.id);
+    const keep = edit === "unchanged" || edit === "another field";
+    if (keep) expect.soft(field).toHaveAccessibleDescription(description);
+    else expect(field).not.toHaveAccessibleDescription(/Author/);
+    await user.click(button("Approve version"));
+    expect(change).toHaveBeenCalledExactlyOnceWith({ kind: "approve", id: v.contract_id, number: v.number,
+      binding: { hash: v.hash, checks: {}, roles: {
+        ...roles, writer: keep ? writer : { type: "department", id: assign ? team.id : other.id },
+        approver: edit === "another field" ? { type: "member", id: data.people[1]!.id } : v.approval!.roles.approver,
+      } } });
+  },
+);
+
 it("limits decisions to people, allows command support and checks independent owners", async () => {
   const { versions, people } = sample();
   const v = versions[1]!;
@@ -707,6 +743,37 @@ it.each(["done", "stopped"])("explains a contract end in state %s", state => {
   expect(screen.getByText(state === "done" ? "The workflow ended with a result."
     : "The workflow stopped without a result.")).toBeVisible();
   expect(!!screen.queryByText("The steps below show where it stopped.")).toBe(state === "stopped");
+});
+
+it("does not point to erased steps when only Start remains on a stopped run", () => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  current.info.ended = { reason: "contract" };
+  current.info.state = current.graph.run!.state = "stopped";
+  current.info.steps.open = 0;
+  current.graph = { ...current.graph, partial: true, edges: [],
+    nodes: [{ id: "0", number: 0, kind: "start", name: "Start", wave: 0, state: "done" }] };
+  current.history = current.history.map(row => ({ ...row, erased: true, body: undefined }));
+  render(<WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+    service={{ ...service(), data: { ...rows, current, recent: [] } }} />);
+  expect(screen.getByText("The workflow stopped without a result.")).toBeVisible();
+  expect(screen.queryByText("The steps below show where it stopped.")).toBeNull();
+});
+
+it.each(["member", "agent", "runtime"])("explains lost access for starter type %s", type => {
+  const rows = sample();
+  const current = rows.runs[1]!;
+  const starter = rows.people.find(p => p.type === type);
+  current.info.started_by = { type, id: starter?.id ?? "rtm_00000000000000000000000001" };
+  const ui = (reason: string) => {
+    current.info.ended = { reason };
+    return <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+      service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
+  };
+  const { rerender } = render(ui("order_refused"));
+  expect(screen.getByText("The next step could not be assigned.")).toBeVisible();
+  rerender(ui("access_lost"));
+  expect(screen.getByText("The run’s starter can no longer assign work here.")).toBeVisible();
 });
 
 it("uses the work limit only for a failed run", () => {
