@@ -3737,6 +3737,7 @@ async fn turns_inner(
     let started = Instant::now();
     let user_id = auth.user_id.to_string();
     use crate::services::assistant_model_policy as policies;
+    let turn_request = crate::services::job_health::assistant::interval!(state.jobs, turn_request);
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
     let policy_enabled = features.iter().any(|key| key == policies::FLAG);
     let (parts, body) = request.into_parts();
@@ -3826,6 +3827,7 @@ async fn turns_inner(
     if let Some(model) = input.model.as_deref().filter(|m| m.starts_with("nyxid/")) {
         require_available_model(&state, &auth, model).await?;
     }
+    drop(turn_request);
     let (row, receiver) = policies::with_request_cohort(
         user_id,
         policy_enabled,
@@ -3934,7 +3936,7 @@ pub(crate) async fn start_turn_with_handoff(
     voice_request_id: Option<&str>,
     handoff: Option<crate::services::machine_desktop_service::handoff::Continuation>,
 ) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
-    Box::pin(start_turn_inner(
+    crate::services::job_health::mongo::scope(Box::pin(start_turn_inner(
         state,
         auth,
         start,
@@ -3945,7 +3947,7 @@ pub(crate) async fn start_turn_with_handoff(
             handoff,
             ..Default::default()
         },
-    ))
+    )))
     .await
 }
 
@@ -3973,6 +3975,7 @@ async fn start_turn_inner(
     }: TurnContext<'_>,
 ) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
     let user_id = auth.user_id.to_string();
+    let turn_policy = crate::services::job_health::assistant::interval!(state.jobs, turn_policy);
     let mut admitted = start.clone();
     admitted.capacity = permit.token().cloned();
     use crate::services::security_readiness_service as readiness;
@@ -4016,6 +4019,8 @@ async fn start_turn_inner(
             .get_or_insert_with(Default::default)
             .policy_snapshot = Some(snapshot);
     }
+    drop(turn_policy);
+    let turn_claim = crate::services::job_health::assistant::interval!(state.jobs, turn_claim);
     let claim = box_nyxagent_future(|| {
         engine::claim_turn_with_handoff(
             &state.db,
@@ -4028,6 +4033,8 @@ async fn start_turn_inner(
         )
     })
     .await?;
+    drop(turn_claim);
+    let _turn_handoff = crate::services::job_health::assistant::interval!(state.jobs, turn_handoff);
     let mut row = claim.conversation;
     let credential = claim.credential;
     // Only the authenticated person's admitted web turn can initialize

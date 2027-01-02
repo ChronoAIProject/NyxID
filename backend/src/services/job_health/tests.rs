@@ -19,7 +19,8 @@ async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
         "text/plain; version=0.0.4; charset=utf-8"
     );
     let text = String::from_utf8(
-        to_bytes(response.into_body(), 128 * 1024)
+        // Fixed phase families alone exceed the previous fixture body budget.
+        to_bytes(response.into_body(), 512 * 1024)
             .await
             .unwrap()
             .to_vec(),
@@ -102,6 +103,7 @@ fn live_reply_times_each_observed_milestone_once() {
         (80, json!({"event":"block.delta","text":"private answer"})),
         (90, json!({"event":"block.delta","text":"more"})),
         (100, json!({"event":"turn.completed","status":"completed"})),
+        (120, json!({"event":"turn.completed","status":"completed"})),
     ] {
         reply.event(&event, Duration::from_millis(ms));
     }
@@ -114,6 +116,7 @@ fn live_reply_times_each_observed_milestone_once() {
         ("first_text", 0.08),
         ("accepted_to_text", 0.05),
         ("text_to_terminal", 0.02),
+        ("turn_total", 0.1),
     ] {
         let metric = |suffix| {
             sample(
@@ -148,6 +151,7 @@ fn missing_acceptance_disconnect_and_failed_terminal_leave_gaps() {
             &format!(r#"nyxid_assistant_phase_seconds_count{{phase="{phase}"}}"#),
         )
     };
+    assert_eq!(count("turn_total"), 0.0);
     assert_eq!(count("first_event"), 2.0);
     assert_eq!(count("first_text"), 1.0);
     assert_eq!(count("engine_accepted"), 0.0);
@@ -1039,13 +1043,18 @@ async fn mongo_admission_excludes_auth_and_forwarding_and_includes_nested_phases
 #[tokio::test(start_paused = true)]
 async fn model_details_accumulate_hops_and_skip_unreached_phases() {
     use crate::mw::request_trace::{
-        model::{self, Billing, SendPhase},
+        model::{self, Admission as Billing, SendPhase},
         proxy_phases,
     };
     let jobs = Jobs::new(&test_app_config());
     let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
     proxy_phases(async {
+        let exchange = crate::mw::request_trace::start_exchange();
+        jobs.mongodb
+            .command(Some("users"), "find", false, Duration::from_millis(1));
         model::begin(true);
+        model::resolved(exchange);
+        Billing::Approval.measure(wait(2)).await;
         for _ in 0..2 {
             Billing::Meter
                 .measure(async {
@@ -1064,7 +1073,13 @@ async fn model_details_accumulate_hops_and_skip_unreached_phases() {
         SendPhase::Http.measure(wait(50)).await;
         model::start_forwarding();
         for _ in 0..2 {
-            SendPhase::Validation.measure(wait(7)).await;
+            SendPhase::Validation
+                .measure(async {
+                    jobs.mongodb
+                        .command(None, "find", false, Duration::from_millis(1));
+                    wait(7).await;
+                })
+                .await;
             SendPhase::Http.measure(wait(11)).await;
         }
         assert_eq!(model::send_times().unwrap().attempts, 2);
@@ -1117,6 +1132,29 @@ async fn model_details_accumulate_hops_and_skip_unreached_phases() {
             r#"nyxid_assistant_phase_mongodb_commands_sum{phase="billing_meter"}"#
         ),
         2.
+    );
+    for phase in ["model_final_revalidate", "model_headers"] {
+        assert_eq!(
+            sample(
+                &text,
+                &format!(r#"nyxid_assistant_phase_mongodb_commands_sum{{phase="{phase}"}}"#)
+            ),
+            2.
+        );
+    }
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_mongodb_commands_sum{phase="model_route"}"#
+        ),
+        1.
+    );
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_seconds_sum{phase="model_approval"}"#
+        ),
+        0.002
     );
     for phase in ["billing_wallet", "model_dispatch_permit"] {
         assert_eq!(

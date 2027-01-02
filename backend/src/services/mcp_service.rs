@@ -1000,6 +1000,29 @@ pub fn caller_service_scope<'a>(
     }
 }
 
+// Only an authenticated assistant tools/list installs this scope. Other
+// catalog consumers, including authorization checks, publish no samples.
+tokio::task_local! {
+    pub(crate) static DISCOVERY: std::sync::Arc<crate::services::job_health::Jobs>;
+}
+
+macro_rules! discovery_interval {
+    ($name:ident) => {
+        $crate::services::mcp_service::DISCOVERY
+            .try_with(|jobs| {
+                $crate::services::job_health::assistant::OwnedInterval::new(
+                    jobs.clone(),
+                    |jobs, elapsed, usage| {
+                        jobs.assistant.$name.observe(elapsed);
+                        jobs.mongodb.phases.$name.observe(usage);
+                    },
+                )
+            })
+            .ok()
+    };
+}
+pub(crate) use discovery_interval;
+
 /// Build the canonical caller-specific operation catalog used by both REST
 /// `/api/v1/mcp/config` and MCP `tools/list`.
 pub async fn load_operation_catalog(
@@ -1050,10 +1073,12 @@ async fn load_operation_catalog_inner(
     authorization_targets: Option<&[String]>,
 ) -> AppResult<McpOperationCatalog> {
     let node_scope_restricted = matches!(node_scope, NodeScope::Allowed(_));
+    let grants_time = discovery_interval!(mcp_grants);
     let (grants, providers) = tokio::try_join!(
         crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id),
         crate::services::platform_key_service::load_providers(db),
     )?;
+    drop(grants_time);
     let options = UserToolLoadOptions {
         providers: &providers,
         service_scope,
@@ -1369,6 +1394,7 @@ async fn load_user_tools_with_grants(
 ) -> AppResult<(Vec<McpToolService>, usize)> {
     let service_scope = options.service_scope;
     // -----------------------------------------------------------------------
+    let mcp_platform = discovery_interval!(mcp_platform);
     // Phase 1: Load platform (DownstreamService) services
     // -----------------------------------------------------------------------
 
@@ -1549,6 +1575,8 @@ async fn load_user_tools_with_grants(
     }
 
     // -----------------------------------------------------------------------
+    drop(mcp_platform);
+    let mcp_connections = discovery_interval!(mcp_connections);
     // Phase 2: Load UserService tools (personal + org-shared)
     // -----------------------------------------------------------------------
 
@@ -1701,6 +1729,8 @@ async fn load_user_tools_with_grants(
     }
 
     // -----------------------------------------------------------------------
+    drop(mcp_connections);
+    let mcp_endpoints = discovery_interval!(mcp_endpoints);
     // Phase 3: Load ServiceEndpoints for both platform and user services
     // -----------------------------------------------------------------------
 
@@ -1761,6 +1791,8 @@ async fn load_user_tools_with_grants(
         .collect();
 
     // -----------------------------------------------------------------------
+    drop(mcp_endpoints);
+    let _mcp_assembly = discovery_interval!(mcp_assembly);
     // Phase 4: Assemble results -- user services first, dedup platform after
     // -----------------------------------------------------------------------
 
@@ -2237,6 +2269,7 @@ fn parse_user_spec(
     spec_url: &str,
     user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
+    let _parse = discovery_interval!(mcp_spec_parse);
     let spec = &fetched.value;
     let started = std::time::Instant::now();
     let (mut parsed, budget_exhausted) =
@@ -2387,9 +2420,11 @@ async fn try_user_spec_endpoints(
     owner_id: &str,
     user_service_id: &str,
 ) -> Option<ParsedMcpEndpoints> {
+    let fetch = discovery_interval!(mcp_spec_fetch);
     let fetched = api_docs_service::fetch_mcp_spec(spec_url, owner_id)
         .await
         .ok()?;
+    drop(fetch);
     fetched
         .mcp_endpoints
         .get_or_init(

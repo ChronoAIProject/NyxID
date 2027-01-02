@@ -1,5 +1,5 @@
 use super::recovery_batch::{self, Failures};
-use crate::mw::request_trace::model::Billing as BillingPhase;
+use crate::mw::request_trace::model::Admission as BillingPhase;
 use std::collections::HashMap;
 mod dead_letters;
 

@@ -130,6 +130,7 @@ fn warn_slow_command(
             });
         tracing::warn!(
             command_name,
+            worker = crate::services::job_health::mongo::current_worker(),
             collection,
             stages = command.and_then(|c| c.stages.as_deref()),
             duration_ms = duration.as_millis(),
@@ -257,7 +258,9 @@ mod tests {
                 9,
                 None,
             );
-            log(500, "succeeded", 3);
+            crate::services::job_health::mongo::DbJob::BillingReconcile
+                .scope(async { log(500, "succeeded", 3); })
+                .await;
             log(700, "failed", 4);
             tokio::time::advance(Duration::from_secs(1)).await;
             command.name = "aggregate".into();
@@ -274,7 +277,7 @@ mod tests {
         assert_eq!(
             logs,
             concat!(
-                " WARN MongoDB command was slow command_name=\"find\" collection=\"usage_meter\" duration_ms=500 outcome=\"succeeded\" server=mongo.internal:27018 request_id=3 suppressed=0\n",
+                " WARN MongoDB command was slow command_name=\"find\" worker=\"billing_reconcile\" collection=\"usage_meter\" duration_ms=500 outcome=\"succeeded\" server=mongo.internal:27018 request_id=3 suppressed=0\n",
                 " WARN MongoDB command was slow command_name=\"aggregate\" collection=\"usage_meter\" stages=\"$match,$group\" duration_ms=501 outcome=\"failed\" server=mongo.internal:27018 request_id=5 suppressed=1\n",
                 " WARN MongoDB command was slow command_name=\"aggregate\" duration_ms=502 outcome=\"failed\" server=mongo.internal:27018 request_id=6 suppressed=0\n",
             )

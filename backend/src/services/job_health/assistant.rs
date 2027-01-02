@@ -34,6 +34,60 @@ impl Timer {
 }
 
 phases!(
+    mcp_initialize,
+    model_complete,
+    turn_queue,
+    engine_attempt,
+    engine_outcome,
+    model_route,
+    model_request_prepare,
+    model_approval,
+    model_identity,
+    model_dispatch_prepare,
+    model_mark_forwarded,
+    turn_auth,
+    turn_request,
+    turn_policy,
+    turn_claim,
+    turn_handoff,
+    engine_context,
+    engine_notes,
+    engine_guidance,
+    engine_input,
+    engine_stream,
+    engine_execution,
+    turn_finalize,
+    turn_settlement,
+    mcp_list,
+    mcp_auth,
+    mcp_session,
+    mcp_catalog,
+    mcp_grants,
+    mcp_platform,
+    mcp_connections,
+    mcp_endpoints,
+    mcp_assembly,
+    mcp_spec_fetch,
+    mcp_spec_parse,
+    mcp_filter,
+    mcp_definitions,
+    mcp_schema,
+    mcp_encode,
+    mcp_call,
+    mcp_call_prepare,
+    mcp_dispatch,
+    mcp_result,
+    model_to_headers,
+    model_auth,
+    credential_load,
+    execution_permission,
+    model_accept,
+    model_relay,
+    model_settle,
+    turn_worker,
+    turn_total,
+    connection_resolution,
+    model_admission_other,
     turn_admission,
     first_event,
     engine_accepted,
@@ -70,12 +124,84 @@ phases!(
     model_text_relay,
 );
 
+/// Pair wall time with driver work from the same polling task. The guard
+/// stays inside that scope, including across early returns and cancellation.
+pub(crate) struct Interval<'a> {
+    timer: &'a Timer,
+    database: &'a super::mongo::Phase,
+    start: tokio::time::Instant,
+    usage: super::mongo::Usage,
+}
+
+impl<'a> Interval<'a> {
+    /// For a fresh request scope classified only after authentication.
+    pub(crate) fn include_scope_start(&mut self, start: tokio::time::Instant) {
+        self.start = start;
+        self.usage = super::mongo::Usage::default();
+    }
+
+    pub(crate) fn new(timer: &'a Timer, database: &'a super::mongo::Phase) -> Self {
+        Self {
+            timer,
+            database,
+            start: tokio::time::Instant::now(),
+            usage: super::mongo::Usage::current(),
+        }
+    }
+}
+
+impl Drop for Interval<'_> {
+    fn drop(&mut self) {
+        self.timer.observe(self.start.elapsed());
+        self.database.observe(self.usage.since());
+    }
+}
+
+/// A catalog stage may outlive the task-local borrow used to start it.
+pub(crate) struct OwnedInterval {
+    jobs: std::sync::Arc<super::Jobs>,
+    start: tokio::time::Instant,
+    usage: super::mongo::Usage,
+    publish: fn(&super::Jobs, Duration, super::mongo::Usage),
+}
+
+impl OwnedInterval {
+    pub(crate) fn new(
+        jobs: std::sync::Arc<super::Jobs>,
+        publish: fn(&super::Jobs, Duration, super::mongo::Usage),
+    ) -> Self {
+        Self {
+            jobs,
+            publish,
+            start: tokio::time::Instant::now(),
+            usage: super::mongo::Usage::current(),
+        }
+    }
+}
+
+impl Drop for OwnedInterval {
+    fn drop(&mut self) {
+        (self.publish)(&self.jobs, self.start.elapsed(), self.usage.since());
+    }
+}
+
+macro_rules! interval {
+    ($jobs:expr, $name:ident) => {
+        $crate::services::job_health::assistant::Interval::new(
+            &$jobs.assistant.$name,
+            &$jobs.mongodb.phases.$name,
+        )
+    };
+}
+pub(crate) use interval;
+
 /// Only the original POST subscription owns these clocks. A replay has no POST origin.
 pub(crate) struct LiveReply {
     metrics: Arc<Assistant>,
     first: bool,
     accepted: Option<Duration>,
     text: Option<Duration>,
+    terminal: bool,
 }
 
 impl LiveReply {
@@ -85,6 +211,7 @@ impl LiveReply {
             first: true,
             accepted: None,
             text: None,
+            terminal: false,
         }
     }
 
@@ -112,7 +239,9 @@ impl LiveReply {
                 }
                 return true;
             }
-            Some("turn.completed") if event["status"] == "completed" => {
+            Some("turn.completed") if !self.terminal && event["status"] == "completed" => {
+                self.terminal = true;
+                self.metrics.turn_total.observe(elapsed);
                 if let Some(at) = self.text {
                     self.metrics
                         .text_to_terminal

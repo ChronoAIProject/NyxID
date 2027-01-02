@@ -9,9 +9,9 @@ use super::Jobs;
 use crate::services::shutdown::Runtime;
 
 // Keep the expected label budget independent of the renderer in scrape tests.
-// 34 wall clocks and 18 pairs of MongoDB count and duration histograms.
+// 88 wall clocks and 74 pairs of MongoDB count and duration histograms.
 #[cfg(test)]
-pub(crate) const FIXED_PHASE_SAMPLES: usize = 34 * 20 + 18 * (14 + 16);
+pub(crate) const FIXED_PHASE_SAMPLES: usize = 88 * 20 + 74 * (14 + 16);
 
 const STATES: [&str; 5] = ["starting", "live", "failed", "stale", "disabled"];
 

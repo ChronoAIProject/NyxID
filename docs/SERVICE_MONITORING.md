@@ -451,14 +451,39 @@ keeps for reuse. Read both beside the resident set size: growth in `retained`
 is not a leak. Other platforms export no such series.
 
 **NyxAgent phase timing.** The private listener exports the classic histogram
-`nyxid_assistant_phase_seconds{phase}` with the 34 fixed phases below. Each
-process starts at zero and exports 680 samples, including cumulative buckets
+`nyxid_assistant_phase_seconds{phase}` with the 88 fixed phases below. Each
+process starts at zero and exports 1,760 samples, including cumulative buckets
 with inclusive bounds of 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5,
 1, 2, 3, 4, 5, 10, 30, 60 and `+Inf` seconds, plus `_sum` and `_count`.
 Labels carry no model, user, turn or content. Check scrape coverage per replica.
 
 | Phase | Interval |
 | --- | --- |
+| `turn_auth` | AuthUser extraction on the matched turns POST, including rejection. Precedes handler timing. |
+| `turn_total` | Handler entry through the first successful terminal event observed by the original POST subscriber, even when there is no text. |
+| `turn_request` | Handler checks, body and permit preparation before starting the turn. |
+| `turn_policy`, `turn_claim`, `turn_handoff` | Shared turn start: policy and restart metadata, durable claim, then credentials, replay and worker launch. |
+| `turn_worker` | Owner driver entry through settlement and heartbeat shutdown, independent of SSE delivery. |
+| `turn_finalize`, `turn_settlement` | Post-execution cleanup and notices, then the complete-turn operation including persistence and terminal publication. |
+| `turn_queue` | Owner eligibility checks and capacity wait, including the immediate-start case. |
+| `engine_attempt`, `engine_outcome` | Owner authority and attempt preparation before inner execution, then failure classification, fallback and result handling on return. |
+| `engine_execution` | Inner engine execution, including preparation, dispatch attempts, stream handling and continuation work. |
+| `engine_context`, `engine_notes`, `engine_guidance`, `engine_input` | Consecutive preparation steps: model and context, team and channel notes, instruction construction, then session, attachments and initial request preparation. |
+| `engine_stream` | Accepted engine headers through stream consumption, before any reconnect or final bookkeeping. Includes remote work. |
+| `mcp_initialize` | Authenticated NyxAgent thread handshake, including the key and binding checks. May also occur on a credential recheck outside a turn. |
+| `mcp_list`, `mcp_call` | One authenticated assistant MCP POST for tool discovery or invocation, including body, auth and session through response construction. Counts discovery even without tool execution. |
+| `mcp_auth`, `mcp_session` | Authentication and session resolution for both MCP methods. |
+| `mcp_catalog`, `mcp_grants` | Operation catalog load and its nested owner grants and providers. |
+| `mcp_platform`, `mcp_connections`, `mcp_endpoints`, `mcp_assembly` | Per catalog pass: platform visibility, personal and shared services, stored endpoints, then assembly. Restricted scope may require a second pass. |
+| `mcp_spec_fetch`, `mcp_spec_parse` | Per mounted spec lookup including cache hits, then per actual parse and endpoint conversion on initialization. Nested in assembly. |
+| `mcp_filter`, `mcp_definitions`, `mcp_schema`, `mcp_encode` | Discovery filters and personal catalog, activated and native tool definitions and eligibility, attachment schemas, then annotations and JSON response. |
+| `mcp_call_prepare`, `mcp_dispatch`, `mcp_result` | Inner invocation checks and activity, dispatch including upstream work, then activity and result handling when reached. |
+| `model_auth`, `model_to_headers` | Recorded proxy authentication, then exchange start through downstream headers. The latter already contains admission and send. |
+| `connection_resolution`, `credential_load`, `execution_permission`, `model_admission_other` | Proxy resolution, nested credential work, execution permission and the exchange diagnostic's millisecond admission remainder. Credential and funding timings are not subtracted twice. |
+| `model_route`, `model_request_prepare` | Exchange start through resolved execution entry, then request checks, body, operation and permission preparation until assistant admission. |
+| `model_approval`, `model_identity` | From the end of assistant admission through approval and pool checks, then forwarding identity, delegation and billing context until billing admission. |
+| `model_dispatch_prepare`, `model_mark_forwarded` | From billing admission exit until the direct send marker, including revalidation, proof and the nested billing forwarding write. |
+| `model_accept`, `model_relay`, `model_settle` | Successful non-setup SSE acceptance, separately spawned usage relay through exit, and its nested metered settlement intent when reached. Relay time includes upstream reads and consumer backpressure. |
 | `turn_admission` | POST turns handler entry after authentication through successful turn start. |
 | `first_event`, `engine_accepted`, `first_text` | Same start through the original SSE subscriber's first event, first accepted status and first nonblank `block.delta`, respectively, before yielding the corresponding frame. |
 | `accepted_to_text`, `text_to_terminal` | Observed acceptance to first text, then first text to a successful terminal event. |
@@ -475,7 +500,22 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `billing_entitlements`, `billing_rates`, `billing_period`, `billing_tax` | Lago entitlement call, layer estimation, enrolled usage period check and tax freshness check. Cache hits count when the check runs. |
 | `billing_wallet_wait`, `billing_funding_prepare`, `billing_retry` | Local wallet queue acquisition, benefit and session preparation before each transaction, and outer retry budget or driver backoff. Driver backoff also belongs to `funding_transaction`. |
 | `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
+| `model_complete` | Completion of the model observation inside the SSE relay, before billing settlement. |
 | `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
+
+For successful direct model calls, follow `model_route`, `model_request_prepare`,
+`assistant_check`, `model_approval`, `model_identity`, `billing_admission` and
+`model_dispatch_prepare` in order within `model_admission`. Older diagnostics
+such as connection resolution, revalidation and the admission remainder
+overlap this sequence. Check trace and sample populations before comparison.
+
+Use `turn_total` for completed server turns and `first_text` for the first
+visible text milestone. Their populations can differ. The worker, engine and
+relay run concurrently with delivery. Cluster sums of phase durations do not
+reconstruct a turn. Follow the turn trace for agent startup, cross-service
+gaps, retries and overlapping calls. In particular a pre-model discovery
+request belongs inside the agent input wait. It is not a model-selected tool
+call. Do not add its elapsed time to the enclosing wait.
 
 For individual turns, use the [turn trace reader](TURN_TRACE.md#model-and-tool-calls-before-first-text)
 to separate model callbacks and MCP calls before first text from whole-turn
@@ -544,22 +584,33 @@ only to the existing metrics. Scrapes read process counters from memory.
 The background family adds at most 704 series, with no collection or outcome
 label.
 
-For the original command families there are at most 440 command combinations (17 samples each) and 574 fixed
+For the original command families there are at most 440 command combinations (17 samples each) and 2,254 fixed
 samples. Time buckets in milliseconds are 1, 2, 5, 10, 15, 25, 50, 100, 200,
 500, 1000, 2500 and 5000, exported in seconds. Command count buckets are 0,
 1, 2, 4, 8, 16, 32, 64, 128, 256 and 512. All include `+Inf`.
 
-Phase samples use the turn, engine and successful direct model milestones
-above. The 18 labels are `turn_admission`, `engine_prepare`,
-`model_admission`, `connection_resolution`, `assistant_check`,
-`billing_admission`, `funding_transaction`, `assistant_revalidation` and the ten
-additional billing breakdown labels in the table above.
-Connection resolution covers the proxy's recorded resolution intervals.
-An observed phase with no commands contributes zero. Skipped phases and
-attempts that fail before their milestone contribute no phase sample.
-Model admission excludes authentication and freezes at the forwarding marker.
-It includes its subphases, and billing includes funding. Repeated intervals
-of the same phase accumulate into one observation per qualifying request.
+The 74 MongoDB phase labels match the wall clocks except for
+`turn_total`, `first_event`, `engine_accepted`, `first_text`, `accepted_to_text`,
+`text_to_terminal`, `engine_text`, `engine_output_write`, `model_admission_other`,
+`model_http_headers`, `model_send_other`, `model_output`, `model_text`,
+and `model_text_relay`. A measured interval without
+commands contributes zero. No sample is emitted for a skipped interval.
+Admission, successful headers and their model breakdown use the qualifying
+milestones above. Other scoped work records elapsed time on exit, including
+early errors and cancellation. MCP attribution requires verified thread initialization or successful
+ordinary chat authentication. Public and unrelated requests do
+not enter the discovery scope. Special report-only lists skip catalog stages.
+Repeated model resolution and guard operations accumulate per qualifying
+exchange. MCP catalog passes and spec lookups are individual samples.
+
+For an isolated completed ordinary chat, compare command sums for
+`turn_auth`, `turn_admission`, `turn_worker`, `mcp_initialize`, `mcp_list`, `mcp_call`,
+`model_auth`, `model_to_headers`, `model_accept` and `model_relay` across
+replicas. Check sample counts against the trace first. Do not include
+their children again. This covers the instrumented tasks, not a global
+database total. Detached maintenance, independent checkpoint writers,
+unobserved middleware and unrelated requests cannot be assigned to that
+turn by a process histogram.
 
 Attribution counts driver completions in the scoped task, including failed
 commands and futures polled together. Independently spawned work contributes

@@ -1553,6 +1553,17 @@ impl FromRequestParts<AppState> for AuthUser {
     ) -> Result<Self, Self::Rejection> {
         use super::request_trace::{Phase, PhaseTimer};
         let _timer = PhaseTimer::start(Phase::Authentication);
+        if parts.method == axum::http::Method::POST
+            && super::request_trace::route_label(&parts.extensions)
+                == "/api/v1/assistant/nyxagent/turns"
+        {
+            return crate::services::job_health::mongo::scope(async {
+                let _auth =
+                    crate::services::job_health::assistant::interval!(state.jobs, turn_auth);
+                Self::authenticate(parts, state, None).await
+            })
+            .await;
+        }
         Self::authenticate(parts, state, None).await
     }
 }

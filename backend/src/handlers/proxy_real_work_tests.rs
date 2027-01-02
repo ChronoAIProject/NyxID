@@ -1200,3 +1200,85 @@ fn verify_route_reads(observed: &Commands, first: bool) {
         .count();
     assert_eq!(updates, if first { 2 } else { 0 }, "{observed:?}");
 }
+
+#[tokio::test]
+async fn chat_discovery_metrics_exclude_invalid_keys_and_non_chat_requests() {
+    use crate::services::job_health::{metrics, mongo};
+    use tower::ServiceExt;
+    let db = mongo::page_tests::database("chat_discovery").await;
+    let f = Fixture::with_db(db.clone()).await;
+    let (_, chat) = Box::pin(live_key(&f)).await;
+    let (_, connection) = business_service(&f, &f.admin, "https://example.org").await;
+    let ordinary = ordinary_key(&f, &connection.id).await;
+    let router = super::super::curation_tests::router(&f.state);
+    for key in ["invalid", ordinary.as_str(), chat.as_str()] {
+        let init = axum::http::Request::post("/mcp")
+            .header("x-api-key", key)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"clientInfo":{"name":"nyxagent","version":"0.1.0"},"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+            ))
+            .unwrap();
+        let response = router.clone().oneshot(init).await.unwrap();
+        if key == "invalid" {
+            assert!(response.status().is_client_error());
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let request = axum::http::Request::post("/mcp")
+            .header("x-api-key", key)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#,
+            ))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        if key == "invalid" {
+            assert!(response.status().is_client_error());
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(payload["result"]["tools"].is_array());
+        }
+        let scrape = metrics::render(&f.state.jobs, false);
+        let count = if key == chat.as_str() { 1 } else { 0 };
+        for phase in [
+            "mcp_initialize",
+            "mcp_list",
+            "mcp_auth",
+            "mcp_session",
+            "mcp_catalog",
+            "mcp_grants",
+            "mcp_filter",
+            "mcp_definitions",
+            "mcp_schema",
+            "mcp_encode",
+        ] {
+            for family in ["seconds", "mongodb_commands", "mongodb_duration_seconds"] {
+                let line =
+                    format!(r#"nyxid_assistant_phase_{family}_count{{phase="{phase}"}} {count}"#);
+                assert!(scrape.lines().any(|l| l == line), "missing {line}");
+            }
+        }
+        assert!(!scrape.contains(chat.as_str()));
+        if count == 1 {
+            for phase in ["mcp_initialize", "mcp_auth", "mcp_catalog", "mcp_list"] {
+                let label =
+                    format!(r#"nyxid_assistant_phase_mongodb_commands_sum{{phase="{phase}"}} "#);
+                assert!(
+                    scrape
+                        .lines()
+                        .find_map(|l| l.strip_prefix(&label))
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                        > 0
+                );
+            }
+        }
+    }
+    db.drop().await.unwrap();
+}
