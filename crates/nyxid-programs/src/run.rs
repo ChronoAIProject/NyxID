@@ -17,6 +17,15 @@ const STORAGE: Failure = Failure("storage_unavailable");
 const INVALID: Failure = Failure("invalid_input");
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
+// Distinguish a cancelled answer write from a confirmed one that used
+// the last active time. Only a confirmed checkpoint can stand in for a close.
+enum ReceiptStage {
+    Pending,
+    Writing,
+    Answered,
+    Checkpointed,
+}
+
 pub struct Input {
     source: String,
     selector: Selector,
@@ -129,9 +138,14 @@ impl<L> Execution<'_, L> {
         }
         Ok(())
     }
+
+    fn record_time(&mut self, now: u64) {
+        self.history.progress.active_ms = self.active.elapsed(now);
+    }
+
     fn charge_time(&mut self, now: u64) -> Result<u64> {
-        let used = self.active.elapsed(now);
-        self.history.progress.active_ms = used;
+        self.record_time(now);
+        let used = self.history.progress.active_ms;
         if used == self.active.limits.active_ms {
             return Err(TIME);
         }
@@ -469,7 +483,6 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         if refused && (result.is_ok() || r.ended) {
             r.history.counts.changes = r.history.counts.changes.checked_sub(1).ok_or(MISMATCH)?;
         }
-        let _ = r.charge_time(self.clock.now_ms());
         result
     }
 
@@ -477,11 +490,12 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         &self,
         r: &mut Execution<'_, J::Lease>,
         n: u32,
-        check_commit: bool,
+        stage: ReceiptStage,
     ) -> Result<Output> {
         let out = answer::failure(&r.active.limits, r.id(), r.counts(), TIME, Some(n));
+        let mut checkpointed = matches!(stage, ReceiptStage::Checkpointed);
         let close = async {
-            if check_commit {
+            if matches!(stage, ReceiptStage::Writing) {
                 // Cancellation can lose the acknowledgement of a committed
                 // answer. Leave that answer available to the next lease.
                 let stored = self.journal.history(r.lease(), &r.program, r.input).await?;
@@ -493,19 +507,22 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                     return Err(STORAGE);
                 }
             }
-            // Save exhaustion before closing. A stalled final write cannot
-            // turn this read into a catchable lost answer on the next lease.
-            if r.timed_out_read() != Some(n) {
+            // Only a pending read needs a stop in the replay buffer. An
+            // acknowledged answer stays in history and requires a confirmed end.
+            if matches!(stage, ReceiptStage::Pending | ReceiptStage::Writing) {
                 let progress = &mut r.history.progress;
                 progress.active_ms = r.active.limits.active_ms;
                 progress.ready.retain(|(i, _)| *i != n);
                 progress.ready.push((n, Reply::Stopped(Stop::TimeLimit)));
                 self.journal.progress(&r.selected.lease, progress).await?;
+                checkpointed = true;
             }
             self.journal.finish_read_timeout(r.lease(), n, &out).await
         };
-        if let Ok(result) = timeout(CLOSE_GRACE, close).await {
-            result?;
+        match timeout(CLOSE_GRACE, close).await {
+            Ok(result) => result?,
+            Err(_) if checkpointed => {}
+            Err(_) => return Err(STORAGE),
         }
         Ok(out)
     }
@@ -533,7 +550,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
         let remaining = r.active.limits.active_ms - r.active.elapsed(self.clock.now_ms());
         let deadline = Instant::now() + Duration::from_millis(remaining);
         r.position = Some(n);
-        let mut writing = false;
+        let mut stage = ReceiptStage::Pending;
         let result = if remaining == 0 {
             Err(TIME)
         } else {
@@ -552,11 +569,12 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                     _ => return Err(Failure("outcome_unknown")),
                 };
                 r.charge_time(self.clock.now_ms())?;
-                writing = true;
+                stage = ReceiptStage::Writing;
                 self.settle_answer(r, n, &value, refused).await?;
+                stage = ReceiptStage::Answered;
                 r.history.entries.push(Entry::Answer(n, value));
                 r.history.dispatching = None;
-                Ok(())
+                r.charge_time(self.clock.now_ms()).map(|_| ())
             };
             timeout_at(deadline, settle).await.unwrap_or(Err(TIME))
         };
@@ -569,8 +587,16 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                 err,
                 Some(n),
             ))),
-            Err(TIME) if wait.read => self.close_read_timeout(r, n, writing).await.map(Some),
+            Err(TIME) if wait.read => self.close_read_timeout(r, n, stage).await.map(Some),
             Err(err) if wait.read => Err(err),
+            Err(TIME) if matches!(stage, ReceiptStage::Answered) => {
+                // The change is already settled. Its marker no longer exists.
+                let out = answer::failure(&r.active.limits, r.id(), r.counts(), TIME, Some(n));
+                timeout(CLOSE_GRACE, self.journal.finish(r.lease(), &out))
+                    .await
+                    .map_err(|_| STORAGE)??;
+                Ok(Some(out))
+            }
             // The background owner may have sent the change.
             Err(_) => self.close_unknown(r, n, Some(deadline)).await.map(Some),
         }
@@ -775,7 +801,9 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             r.active.prior = r.history.progress.active_ms;
             if let Some(n) = r.timed_out_read() {
                 r.ended = true;
-                return self.close_read_timeout(r, n, false).await;
+                return self
+                    .close_read_timeout(r, n, ReceiptStage::Checkpointed)
+                    .await;
             }
         }
         let mut restored = self.restore(r).await?;
@@ -874,6 +902,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                         r.bytes = charge_bytes(&r.active.limits, r.bytes, answer::bytes(&answer))?;
                         if r.calls[n as usize - 1].effect == Effect::Read {
                             self.settle_answer(r, n, &answer, false).await?;
+                            r.charge_time(self.clock.now_ms())?;
                         }
                         r.history.entries.push(Entry::Answer(n, answer));
                         r.history.progress.reads.retain(|(pos, _)| *pos != n);
@@ -925,7 +954,8 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             counts,
             read: !change,
         };
-        let _ = r.charge_time(self.clock.now_ms());
+        // Persist the wait even at the limit. The next lease checks the balance.
+        r.record_time(self.clock.now_ms());
         let saved = match self
             .journal
             .park(r.lease(), &wait, &r.history.progress)
@@ -1041,6 +1071,7 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
             });
         }
         r.calls[index].state = state;
+        r.charge_time(self.clock.now_ms())?;
         r.history.progress.ready.push((n, reply));
         Ok(None)
     }
@@ -1109,7 +1140,8 @@ impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
                             .ok_or(MISMATCH)?;
                         r.history.progress.ready.push((n, reply));
                         bound_buffer(&r.active.limits, r.bytes, &mut r.history.progress.ready);
-                        let _ = r.charge_time(self.clock.now_ms());
+                        // Drain the whole group before checking the balance below.
+                        r.record_time(self.clock.now_ms());
                         self.journal.progress(lease, &r.history.progress).await?;
                     }
                     Err(e) => failure = Some(e),

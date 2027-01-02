@@ -828,13 +828,21 @@ impl Store<'_> {
                 Box::pin(async move {
                     let i = index(run, position)?;
                     let p = &run.journal[i];
-                    // A late acknowledgement may hide a committed answer.
-                    // Only the still-open receipt at the frontier can time out.
+                    // A confirmed answer can consume the last active time.
+                    // Keep it intact and close only before any further replay.
+                    let current = match p.state {
+                        PositionState::Prepared => at_frontier(run, i),
+                        PositionState::Answered => {
+                            at_frontier(run, i + 1)
+                                && matches!(run.history.last(), Some(Event::Answer(n)) if *n == position)
+                                && run.replays.len() == i + 1
+                        }
+                        _ => false,
+                    };
                     if run.operation_digest.is_some()
                         || p.effect != Effect::Read
-                        || p.state != PositionState::Prepared
                         || p.attempt < 2
-                        || !at_frontier(run, i)
+                        || !current
                         || !store
                             .payload(run, i)
                             .await?

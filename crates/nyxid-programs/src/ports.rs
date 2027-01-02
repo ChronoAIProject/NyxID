@@ -349,7 +349,8 @@ pub trait Journal: Sync {
     async fn answer(&self, lease: &Self::Lease, n: u32, answer: &Answer) -> Result<()>;
     /// Retain the numbered timeout for a resumed read even without changes.
     /// A journal with selective retention must override this method. Close
-    /// only the pending position, preserving any concurrently committed answer.
+    /// the run at the pending or just-answered receipt before further replay.
+    /// Preserve a committed answer when its write used the last active time.
     async fn finish_read_timeout(
         &self,
         lease: &Self::Lease,

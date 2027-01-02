@@ -1581,6 +1581,80 @@ async fn expired_pre_send_wait_releases_the_marker() {
 }
 
 #[tokio::test]
+async fn receipt_timeout_can_close_only_the_just_answered_read() {
+    use nyxid_programs::{
+        Failure,
+        answer::{Counts, failure},
+        limits::DEFAULT,
+    };
+
+    let (one, two) = servers().await;
+    let (a, b) = (Store::new(&one), Store::new(&two));
+    let c = caller(&a);
+    let input = invocation();
+    for advance in [false, true] {
+        let lease = new_run(&a).await;
+        a.checkpoint(&lease, &code_id(), &Ok(replay(1)), &Value::Null)
+            .await
+            .unwrap();
+        for n in 1..=2 {
+            a.record_prepared(&lease, n, &request(Effect::Read))
+                .await
+                .unwrap();
+        }
+        let decision = Decision {
+            background: true,
+            ..decision()
+        };
+        let wait = a
+            .park(&lease, 1, &decision, deadline(), None)
+            .await
+            .unwrap();
+        let lease = b.resume(&c, &input, &wait).await.unwrap();
+        let answer = Ok(data(json!(87)));
+        b.settle_answered(&lease, 1, &answer).await.unwrap();
+        let timeout = failure(
+            &DEFAULT,
+            &lease.id,
+            Counts {
+                calls: 2,
+                ..Default::default()
+            },
+            Failure("time_limit"),
+            Some(1),
+        );
+        if advance {
+            b.checkpoint(&lease, &code_id(), &Ok(replay(2)), &Value::Null)
+                .await
+                .unwrap();
+            assert_eq!(
+                b.finish_read_timeout(&lease, 1, &timeout).await,
+                Err(Error::InvalidTransition)
+            );
+            assert_eq!(
+                a.history(&lease).await.unwrap().entries[2],
+                Entry::Answer(1, answer)
+            );
+            continue;
+        }
+        b.finish_read_timeout(&lease, 1, &timeout).await.unwrap();
+        let run = row(&a, &lease.id).await;
+        assert_eq!(run.journal[0].state, PositionState::Answered);
+        assert_eq!(run.changes, 0);
+        let Selection::Repeated(out) = a
+            .admit_or_select(&c, &input, selected(&lease.id))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a retained timeout");
+        };
+        assert_eq!(out["error"].to_json(), "time_limit");
+        assert_eq!(out["call"].to_json(), 1);
+        assert_eq!(out["repeated"].to_json(), true);
+    }
+}
+
+#[tokio::test]
 async fn reverse_read_arrival_survives_an_approval_wait() {
     let (one, two) = servers().await;
     let (a, b) = (Store::new(&one), Store::new(&two));

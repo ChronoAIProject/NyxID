@@ -87,9 +87,12 @@ A wait returns the earliest pending position and original UTC expiry
 without a partial result or log. Both `waiting` and `done` have
 `isError: false`. Only `done` means completion. A cut value still returns
 `done` with `truncated: true` and `full_bytes` as defined in section 9.
-Errors use `isError: true`. Before admission return `status` and `error`
-plus any applicable validation or source diagnostics. After admission
-include the run ID, counters, `repeated` and, for a numbered failed request, `call`.
+Errors use `isError: true`. Before admission the response includes `status`,
+`error` and any applicable validation or source diagnostics. After admission
+a run error includes the run ID, counters, `repeated` and, for a numbered
+failed request, `call`. If the journal cannot confirm a resumed read timeout,
+the response contains only `status: error` and `error: storage_unavailable`.
+The caller can repeat the same request.
 Both `syntax_error` and `uncaught` include `message` (the first 500 UTF-8
 bytes ending on a character boundary) and 1-based `line` and `column` in
 the original source. Report an unhandled tool rejection as `tool_error`
@@ -361,9 +364,11 @@ approval.
   Renewal starts at lease acquisition. A pending poll costs no active
   time. For the winning poll, the lookup that reads the completed result,
   lease acquisition, projection and settlement share the remaining active time.
-  If a read exhausts that time before settlement, the run ends with
-  `time_limit`, the run ID, counters, `repeated` and the affected `call`.
-  The checkpoint and terminal write share two seconds to record this end.
+  A read can exhaust that time up to and including the answer write.
+  The runner returns a numbered `time_limit` only when the journal confirms
+  an exhaustion checkpoint or the terminal result. These writes share a
+  two-second deadline. If neither is confirmed, the runner returns
+  `storage_unavailable` and the next lease uses the stored state.
   Recovery preserves a committed answer and closes a checkpointed timeout
   without replaying the read or starting another call. A lost read with
   time left rejects with `call_failed`. An unsettled change stays blocked
@@ -673,8 +678,10 @@ The host keeps these bindings and its limits stable for the life of a run.
 For a receipt-only wait, the runner charges `Tools::decision` to the poll
 that acquires the lease for a completed result. The host defers projection
 and any delivery effects to the receipt future. A journal that selectively
-retains answers implements `Journal::finish_read_timeout` to close only
-the open read and retain the numbered error even with zero changes.
+retains answers implements `Journal::finish_read_timeout` for both a pending
+read and a read whose confirmed answer write consumes the last active time.
+It closes the run before further replay, preserves the settled answer and
+retains the numbered error even with zero changes.
 
 The host can lower the [defaults](../crates/nyxid-programs/src/limits.rs).
 Every limit is positive. One byte of source can hold an empty statement.
@@ -954,8 +961,9 @@ field, run, position and revision. Seal source, input, name mappings,
 decision references, arguments, history payloads, logs and final results.
 Use keyed lookup digests. Remove replay payloads at terminal settlement.
 The journal retains the sealed terminal answer for 600 seconds when
-`changes > 0` or a resumed read exhausts its time fetching or settling a
-receipt. A successful read-only run with no save retains no answer.
+`changes > 0` or the run ends with a confirmed resumed read timeout.
+This includes time spent fetching, projecting and storing the receipt.
+A successful read-only run with no save retains no answer.
 Keep terminal metadata for 30 days, then remove it except for the minimal
 unresolved claim.
 Use synthetic or still-authorized retained histories for compatibility

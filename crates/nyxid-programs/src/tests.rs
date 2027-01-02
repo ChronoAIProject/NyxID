@@ -28,6 +28,8 @@ struct Stored {
     advance_at_decision: u64,
     advance_at_receipt: u64,
     durable_limits: Option<Limits>,
+    selective_retention: bool,
+    stall_progress: bool,
     stall_finish: bool,
     advance_at_answer: u64,
     stall_receipt: bool,
@@ -260,6 +262,9 @@ impl Journal for Script {
         })
     }
     async fn progress(&self, _: &(), p: &Progress) -> Result<()> {
+        if self.row.lock().unwrap().stall_progress {
+            std::future::pending::<()>().await;
+        }
         if let Some(release) = &self.held_connection
             && p.ready.len() == 1
         {
@@ -329,11 +334,26 @@ impl Journal for Script {
         }
         Ok(())
     }
+    async fn finish_read_timeout(&self, _: &(), n: u32, out: &Output) -> Result<()> {
+        if self.row.lock().unwrap().stall_finish {
+            std::future::pending::<()>().await;
+        }
+        self.write(|s| {
+            assert!(s.history.prepared[n as usize - 1].binding.read);
+            assert!(s.terminal.replace(out.text.clone()).is_none());
+        })
+    }
     async fn finish(&self, _: &(), out: &Output) -> Result<()> {
         if self.row.lock().unwrap().stall_finish {
             std::future::pending::<()>().await;
         }
-        self.write(|s| assert!(s.terminal.replace(out.text.clone()).is_none()))
+        self.write(|s| {
+            if s.selective_retention && s.history.counts.changes == 0 {
+                s.history = History::default();
+            } else {
+                assert!(s.terminal.replace(out.text.clone()).is_none());
+            }
+        })
     }
 }
 
@@ -2303,6 +2323,77 @@ async fn exhausted_read_receipt_stores_a_numbered_timeout_without_reentry() {
 }
 
 #[tokio::test]
+async fn unconfirmed_read_timeout_returns_storage_error_before_recovery() {
+    let source = "try { await nyx.task_board.read({}) } catch {} return nyx.task_board.edit({})";
+    let s = receipt_script(source).await;
+    {
+        let mut row = s.row.lock().unwrap();
+        row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
+        row.stall_receipt = true;
+        row.stall_progress = true;
+    }
+    let first = tokio::time::timeout(Duration::from_secs(4), s.execute(source))
+        .await
+        .expect("the checkpoint shares the closing deadline");
+    {
+        let mut row = s.row.lock().unwrap();
+        assert_eq!(
+            row.history.progress.active_ms,
+            limits::DEFAULT.active_ms - 30
+        );
+        assert!(row.terminal.is_none());
+        assert_eq!(row.sent, [1]);
+        row.stall_progress = false;
+    }
+    // A retry sees a lost read with time left and can enter the catch block.
+    let retry = s.execute(source).await;
+    assert_eq!(retry["status"], "done", "{retry}");
+    assert_eq!(s.row.lock().unwrap().sent, [1, 2]);
+    assert_eq!(
+        first,
+        json!({"status":"error","error":"storage_unavailable"}),
+        "{first} / {retry}"
+    );
+}
+
+#[tokio::test]
+async fn selective_journal_keeps_read_timeout_during_projection_or_answer() {
+    let source = "await nyx.task_board.read({}); return nyx.task_board.edit({})";
+    for during_answer in [false, true] {
+        let s = receipt_script(source).await;
+        {
+            let mut row = s.row.lock().unwrap();
+            row.selective_retention = true;
+            row.history.progress.active_ms = limits::DEFAULT.active_ms - 20;
+            if during_answer {
+                row.advance_at_answer = 30;
+            } else {
+                row.advance_at_receipt = 30;
+            }
+        }
+        let mut first = s.execute(source).await;
+        assert_eq!(first["error"], "time_limit", "{first}");
+        assert_eq!(first["call"], 1);
+        assert_eq!(first["repeated"], false);
+        first["repeated"] = json!(true);
+        let retry = s.execute(source).await;
+        let row = s.row.lock().unwrap();
+        assert_eq!(row.sent, [1], "{retry}");
+        assert_eq!(retry, first);
+        assert_eq!(row.projections, 1);
+        let answers = &row.history.entries[1..];
+        if during_answer {
+            assert_eq!(
+                answers,
+                &[Entry::Answer(1, Ok(Data::parse(b"87").unwrap()))]
+            );
+        } else {
+            assert!(answers.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn receipt_committed_before_interruption_resumes_without_another_projection() {
     for source in [RECEIPT_SOURCE, "return await nyx.task_board.read({})"] {
         for lost_ack in [false, true] {
@@ -2432,12 +2523,38 @@ async fn resumed_answers_agree_with_their_repeats_for_reads_and_changes() {
         Single,
         Total,
         Timeout,
-        Silent,
+        AnswerAtLimit,
         Lost,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stall {
+        None,
+        Answer,
+        Progress,
+        Finish,
+        AnswerAndFinish,
     }
     use End::*;
     for read in [true, false] {
-        for end in [Known, Refused, Failed, Single, Total, Timeout, Silent, Lost] {
+        for (end, stall) in [
+            (Known, Stall::None),
+            (Refused, Stall::None),
+            (Failed, Stall::None),
+            (Single, Stall::None),
+            (Total, Stall::None),
+            (Timeout, Stall::None),
+            (AnswerAtLimit, Stall::None),
+            (AnswerAtLimit, Stall::Finish),
+            (Lost, Stall::None),
+            (Known, Stall::Answer),
+            (Timeout, Stall::Progress),
+            (Timeout, Stall::Finish),
+            (Known, Stall::AnswerAndFinish),
+        ] {
+            // Changes already have a marker and never checkpoint a read timeout.
+            if !read && stall == Stall::Progress {
+                continue;
+            }
             let (s, source, names) =
                 two_call_receipt(read, if matches!(end, Total) { 171 } else { 2 }).await;
             {
@@ -2448,12 +2565,16 @@ async fn resumed_answers_agree_with_their_repeats_for_reads_and_changes() {
                     Single => Reply::Known(Ok(Data::new(&json!("x".repeat(172))).unwrap())),
                     _ => Reply::Known(Ok(Data::parse(b"123").unwrap())),
                 });
-                if matches!(end, Timeout | Silent) {
+                if matches!(end, Timeout | AnswerAtLimit) || stall != Stall::None {
                     row.history.progress.active_ms = limits::DEFAULT.active_ms - 30;
+                    if matches!(end, AnswerAtLimit) {
+                        row.advance_at_answer = 30;
+                    }
                     row.stall_receipt = matches!(end, Timeout);
-                    row.stall_answer = matches!(end, Silent);
-                    row.stall_finish = matches!(end, Silent);
-                    row.stall_unknown = matches!(end, Silent);
+                    row.stall_answer = matches!(stall, Stall::Answer | Stall::AnswerAndFinish);
+                    row.stall_progress = stall == Stall::Progress;
+                    row.stall_finish = matches!(stall, Stall::Finish | Stall::AnswerAndFinish);
+                    row.stall_unknown = row.stall_finish;
                 }
                 row.lose_renewal = matches!(end, Lost);
             }
@@ -2461,20 +2582,24 @@ async fn resumed_answers_agree_with_their_repeats_for_reads_and_changes() {
             let mut first = tokio::time::timeout(Duration::from_secs(4), execute())
                 .await
                 .expect("bounded receipt");
-            if matches!(end, Lost) {
-                // The old writer cannot publish a terminal answer after losing the lease.
-                assert_eq!(first["error"], "storage_unavailable", "{first}");
-                s.row.lock().unwrap().lose_renewal = false;
-                first = execute().await;
-            }
-            if matches!(end, Silent) {
+            {
                 let mut row = s.row.lock().unwrap();
+                row.lose_renewal = false;
+                row.stall_answer = false;
+                row.stall_progress = false;
                 row.stall_finish = false;
                 row.stall_unknown = false;
             }
+            let unconfirmed_end = matches!(end, AnswerAtLimit) && stall == Stall::Finish;
+            if matches!(end, Lost) || stall == Stall::Progress || unconfirmed_end {
+                // No confirmed end. The next lease decides from durable state.
+                assert_eq!(first["error"], "storage_unavailable", "{first}");
+                assert!(first.get("run").is_none());
+                first = execute().await;
+            }
             let repeated = execute().await;
             assert_eq!(first["repeated"], false, "{first}");
-            if matches!(end, Silent) {
+            if matches!(stall, Stall::Finish | Stall::AnswerAndFinish) && !unconfirmed_end {
                 // This poll finishes the interrupted write. The next is a stored repeat.
                 let stored = execute().await;
                 let mut expected = first.clone();
@@ -2486,15 +2611,24 @@ async fn resumed_answers_agree_with_their_repeats_for_reads_and_changes() {
             for key in ["run", "status", "error", "call", "calls", "changes", "fuel"] {
                 assert_eq!(
                     first[key], repeated[key],
-                    "read={read}, {end:?}: {first} / {repeated}"
+                    "read={read}, {end:?}, {stall:?}: {first} / {repeated}"
                 );
             }
             let error = match end {
+                AnswerAtLimit if unconfirmed_end => Value::Null,
+                AnswerAtLimit => json!("time_limit"),
+                _ if stall == Stall::Progress => json!("call_failed"),
+                _ if matches!(end, Timeout) || stall != Stall::None => {
+                    if read {
+                        json!("time_limit")
+                    } else {
+                        json!("outcome_unknown")
+                    }
+                }
                 Known => Value::Null,
                 Refused => json!("call_failed"),
                 Single => json!("answer_too_large"),
                 Total => json!("answers_too_large"),
-                Timeout | Silent if read => json!("time_limit"),
                 Failed | Lost if read => json!("call_failed"),
                 _ => json!("outcome_unknown"),
             };
