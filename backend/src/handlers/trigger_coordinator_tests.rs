@@ -5,6 +5,7 @@ use crate::models::assistant_conversation::TurnOrigin;
 use crate::models::assistant_direct_handoff::COLLECTION_NAME as HANDOFFS;
 use crate::models::assistant_message::COLLECTION_NAME as MESSAGES;
 use crate::services::trigger_schedule::{continuation as v2, direct, group as work_groups};
+use crate::test_utils::TEST_WAIT_TIMEOUT;
 use futures::TryStreamExt;
 
 #[path = "trigger_scheduled_group_workflow_tests.rs"]
@@ -290,7 +291,7 @@ async fn finish_handoff(state: &AppState, row: &AssistantConversation) {
             .await
             .unwrap()
     );
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             if let Some(reply) = state
                 .db
@@ -512,7 +513,7 @@ async fn v2_barrier_recovers_recorded_terminal_result_and_next_occurrence() {
         .unwrap()
         .unwrap();
     run_job_once(&state, &job).await.unwrap();
-    let next_finished = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    let next_finished = tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             if let Some(run) = state
                 .db
@@ -2343,7 +2344,7 @@ async fn v2_direct_after_turn_keeps_delivery_and_queued_pool_duties() {
     assert_eq!(delivery_audits.len(), 1, "one extra-chat delivery decision");
     let delivery = delivery_audits[0].get_document("event_data").unwrap();
     assert_eq!(delivery.get_str("reason"), Ok("no_destination"));
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
         loop {
             if state
                 .db
