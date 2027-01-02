@@ -3,6 +3,7 @@ use crate::{
     models::{audit_log, coordination},
     services::identity_service::verified_assertion,
 };
+use futures::TryStreamExt;
 use std::{
     collections::HashSet,
     sync::atomic::{AtomicUsize, Ordering},
@@ -38,6 +39,90 @@ impl Fixture {
         assert!(data.is_null());
         outcome.unwrap()
     }
+
+    async fn assert_access_events(&self, expected: &[(bool, &str)]) {
+        let mut rows = self
+            .state
+            .db
+            .collection::<Document>(audit_log::COLLECTION_NAME)
+            .find(doc! {"event_type":"oauth_app_access_requested",
+            "user_id":&self.owner, "event_data.client_id":&self.client})
+            .sort(doc! {"seq":1})
+            .await
+            .unwrap();
+        for &(retry, result) in expected {
+            let row = rows.try_next().await.unwrap().unwrap();
+            let data = row.get_document("event_data").unwrap();
+            assert_eq!(data.get_bool("retry").unwrap(), retry);
+            assert_eq!(data.get_str("result").unwrap(), result);
+        }
+        assert!(rows.try_next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn dropping_approval_while_the_app_holds_the_request_leaves_one_sent_event() {
+    let f = Fixture::new().await;
+    let peer = MockServer::start().await;
+    f.destination(&peer.uri()).await;
+    let call = Mock::given(method("POST"))
+        .and(path(PATH))
+        .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(10)))
+        .expect(1)
+        .mount_as_scoped(&peer)
+        .await;
+    let decision = f.decision().await;
+    // Drop the losing future as soon as the app receives the request.
+    tokio::select! {
+        () = call.wait_until_satisfied() => {}
+        _ = f.post(ALLOW, decision) => panic!("approval finished before cancellation"),
+        () = tokio::time::sleep(Duration::from_secs(30)) => panic!("app received no request"),
+    }
+    f.assert_access_events(&[(false, "sent")]).await;
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_sent_event_blocks_dispatch_until_the_page_retries() {
+    let f = Fixture::new().await;
+    let peer = MockServer::start().await;
+    f.destination(&peer.uri()).await;
+    Mock::given(method("POST"))
+        .and(path(PATH))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&peer)
+        .await;
+    let db = &f.state.db;
+    crate::services::audit_service::log_system_event(db.clone(), "app_access_test_ready", None)
+        .await
+        .unwrap();
+    db.run_command(doc! {
+        "collMod":audit_log::COLLECTION_NAME,
+        "validator":{"event_data.result":{"$ne":"sent"}},
+        "validationAction":"error"
+    })
+    .await
+    .unwrap();
+    let id = f
+        .hint(ALLOW, f.decision().await, StatusCode::NO_CONTENT)
+        .await;
+    assert!(Uuid::parse_str(&id).is_ok());
+    assert!(peer.received_requests().await.unwrap().is_empty());
+    f.assert_access_events(&[(false, "skipped")]).await;
+    let grant = f.grant().await.unwrap();
+    db.run_command(doc! {"collMod":audit_log::COLLECTION_NAME,"validator":{}})
+        .await
+        .unwrap();
+    assert_eq!(
+        f.hint(RETRY, json!({"retry_id":id}), StatusCode::NO_CONTENT)
+            .await,
+        "ready"
+    );
+    assert_eq!(peer.received_requests().await.unwrap().len(), 1);
+    assert_eq!(f.grant().await.unwrap(), grant);
+    f.assert_access_events(&[(false, "skipped"), (true, "sent"), (true, "ready")])
+        .await;
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -111,26 +196,15 @@ async fn refusal_timeout_repeat_and_success_never_log_the_identity_or_downstream
         }
     }
     assert!(!logs.contains(decision["review"].as_str().unwrap()));
-    let audit = f
-        .state
-        .db
-        .collection::<Document>(audit_log::COLLECTION_NAME);
-    assert_eq!(
-        audit
-            .count_documents(doc! {"event_type":"oauth_app_access_requested",
-            "user_id":&f.owner,"event_data.client_id":&f.client})
-            .await
-            .unwrap(),
-        3
-    );
-    assert_eq!(
-        audit
-            .count_documents(doc! {"event_type":"oauth_app_access_requested",
-            "event_data.retry":true,"event_data.result":"ready"})
-            .await
-            .unwrap(),
-        1
-    );
+    f.assert_access_events(&[
+        (false, "sent"),
+        (false, "pending"),
+        (true, "sent"),
+        (true, "pending"),
+        (true, "sent"),
+        (true, "ready"),
+    ])
+    .await;
     f.state.db.drop().await.unwrap();
 }
 
@@ -289,20 +363,8 @@ async fn destination_and_person_limits_apply_without_undoing_approval() {
     f.app = public.merge(private).with_state(f.state.clone());
     let id = f.hint(ALLOW, decision, StatusCode::NO_CONTENT).await;
     assert!(Uuid::parse_str(&id).is_ok());
-    let audit = f
-        .state
-        .db
-        .collection::<Document>(audit_log::COLLECTION_NAME);
-    for outcome in ["not_configured", "skipped"] {
-        assert_eq!(
-            audit
-                .count_documents(doc! {"event_type":"oauth_app_access_requested",
-                "event_data.result":outcome, "event_data.client_id":&f.client})
-                .await
-                .unwrap(),
-            1
-        );
-    }
+    f.assert_access_events(&[(false, "not_configured"), (false, "skipped")])
+        .await;
     f.state
         .db
         .collection::<Document>(session::COLLECTION_NAME)

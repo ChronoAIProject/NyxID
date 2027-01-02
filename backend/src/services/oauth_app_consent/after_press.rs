@@ -50,6 +50,7 @@ enum Delivery {
     Ready,
     Pending,
     NotConfigured,
+    AuditUnavailable,
 }
 
 impl Press {
@@ -87,6 +88,24 @@ impl Press {
             .await
             .ok()?;
         Some(id)
+    }
+
+    async fn record(
+        &self,
+        db: &Database,
+        auth: &AuthUser,
+        result: &str,
+    ) -> Result<(), mongodb::error::Error> {
+        audit_service::log_actor_event(
+            db.clone(),
+            &AuditActor::from_auth_user(auth),
+            "oauth_app_access_requested",
+            Some(serde_json::json!({
+                "client_id":self.client, "service_id":self.service,
+                "retry":self.remaining < RETRIES, "result":result
+            })),
+        )
+        .await
     }
 
     async fn send(&mut self, state: &AppState, auth: &AuthUser) -> AppResult<Delivery> {
@@ -156,15 +175,22 @@ impl Press {
         )
         .await?;
         let header = sensitive_header_value(assertion.as_str())?;
-        if self.expires_at <= bson::DateTime::now() {
-            return Err(denied());
-        }
-        // Never read or format a downstream body, request, response or transport error.
-        let ready = client
+        let request = client
             .post(url)
             .timeout(Duration::from_secs(5))
             .header("X-NyxID-Identity-Token", header)
-            .send()
+            .build()
+            .map_err(|_| denied())?;
+        if self.expires_at <= bson::DateTime::now() {
+            return Err(denied());
+        }
+        // The browser can disconnect while the app holds the signed request.
+        if self.record(db, auth, "sent").await.is_err() {
+            return Ok(Delivery::AuditUnavailable);
+        }
+        // Never read or format a downstream body, request, response or transport error.
+        let ready = client
+            .execute(request)
             .await
             .is_ok_and(|r| r.status() == StatusCode::NO_CONTENT);
         Ok(if ready {
@@ -180,21 +206,12 @@ impl Press {
             Ok(Delivery::Ready) => "ready",
             Ok(Delivery::Pending) => "pending",
             Ok(Delivery::NotConfigured) => "not_configured",
-            Err(_) => "skipped",
+            Ok(Delivery::AuditUnavailable) | Err(_) => "skipped",
         };
-        let _ = audit_service::log_actor_event(
-            state.db.clone(),
-            &AuditActor::from_auth_user(auth),
-            "oauth_app_access_requested",
-            Some(serde_json::json!({
-                "client_id":self.client, "service_id":self.service,
-                "retry":self.remaining < RETRIES, "result":outcome
-            })),
-        )
-        .await;
+        let _ = self.record(&state.db, auth, outcome).await;
         match result {
             Ok(Delivery::Ready) => "ready".into(),
-            Ok(Delivery::Pending) | Err(AppError::RateLimited) => self
+            Ok(Delivery::Pending | Delivery::AuditUnavailable) | Err(AppError::RateLimited) => self
                 .save(&state.db)
                 .await
                 .map_or_else(|| "pending".into(), |id| id.to_string()),
