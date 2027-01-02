@@ -528,8 +528,8 @@ shared, scheduled and webhook turns cannot create access. Neither can an
 Agent Key or a service account.
 
 NyxID checks the client, its rate limit, its settings and serving support
-before it reads the request body. An app can therefore send an empty JSON
-object without a proof to learn whether the exchange is offered to it.
+before it reports errors in the request body. An app can therefore send an
+empty JSON object without a proof to learn whether the exchange is offered to it.
 `400 invalid_request` means it is offered, and `403 exchange_not_allowed`
 means it is not offered at this moment. The request writes no binding. Keep
 the second answer for a few minutes at most, because it also applies while
