@@ -545,7 +545,10 @@ settles. A provisioning request waiting for CMA credentials shows the
 and **Allow**. For a prior all-services grant, show the
 [replacement notice](../OIDC.md#app-consent-inside-nyxid) and **Allow only these**.
 The earlier sign-in ends. Existing app keys keep their services and can
-be revoked under Agent Keys.
+be revoked under Agent Keys. Only an open page repeats the
+[access request](../API.md#post-apiv1usersmeapp-consentretry).
+A retry never repeats an approval or creation. A missed reply leaves
+the approval and progress display in place.
 With caller bindings off, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.

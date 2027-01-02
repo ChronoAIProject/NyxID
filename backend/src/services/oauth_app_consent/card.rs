@@ -178,10 +178,11 @@ pub(crate) async fn allow_card(
     id: &str,
     review: &str,
     actor: &AuditActor,
-) -> AppResult<AssistantAcknowledgement> {
+) -> AppResult<(AssistantAcknowledgement, after_press::Press)> {
     let (plan, parent) = context(state, browser, conversation, id).await?;
     let approval = plan.verify(state, browser, &parent, review)?;
-    acks::approve_cma_creation(&state.db, actor, conversation, id, &approval).await
+    let row = acks::approve_cma_creation(&state.db, actor, conversation, id, &approval).await?;
+    Ok((row, approval.after_press()))
 }
 
 #[cfg(test)]

@@ -102,7 +102,7 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
     retry: false, gcTime: 0,
     onMutate: () => client.cancelQueries({ queryKey: key, exact: true }),
     mutationFn: (data: Review | string | null) => typeof data === "string"
-      ? request(client, board, path + "/consent", schema, { method: "POST", body: { review: data } })
+      ? request(client, board, path + "/consent", schema, { method: "POST", appApproval: true, body: { review: data } })
       : request(client, board, path + (data ? "/review" : "/cancel"), schema, {
       method: "POST", body: data ? { review: data.review, ...(!data.session_only && !data.active_until && { duration_days: data.duration_days }) } : {},
     }),

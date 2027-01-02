@@ -146,12 +146,13 @@ pub(crate) async fn allow(
     review: &str,
     choices: Vec<String>,
     actor: &AuditActor,
-) -> AppResult<()> {
+) -> AppResult<after_press::Press> {
     let mut approval = verify(state, browser, PURPOSE, review)?;
     approval.page_choices = Some(choices);
     let db = &state.db;
     transaction_service::run_db_only(db, &(&approval, db, actor), |tx, &(approval, db, actor)| {
         Box::pin(approval.commit(db, tx, actor))
     })
-    .await
+    .await?;
+    Ok(approval.after_press())
 }

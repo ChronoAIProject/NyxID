@@ -560,9 +560,8 @@ The registration must cover all five caller scopes. The page requests only
 selection in the ordinary OAuth flow.
 
 The page explains that the person's own agents can use this access.
-After approval, the person makes a call with their NyxID sign-in or
-presses Create in a workspace. An agent can then use the app's existing
-access. Approval alone never issues credentials to an agent.
+After approval, NyxID asks the app to pick up access for the person.
+Approval alone never issues credentials to an agent.
 
 The review lasts 15 minutes and belongs to the same personal browser session.
 Allow rechecks the app, its defaults, all proposed connections including
@@ -599,6 +598,31 @@ redirects to the app or issues an authorization code or token.
 [Workspace creation](chat/14-guild.md#personal-cma-agents) and the
 [NyxBot creation card](API.md#cma-creation-consent) use this same explicit
 consent. Review and withdrawal are available under Authorized Applications.
+
+### Receiving access after approval
+
+Every app using in-page approval implements **`POST /api/v1/nyxid-access`**
+under its registered caller service base URL. The request has no body.
+Verify the short-lived `X-NyxID-Identity-Token` for this service, audience
+and issuer and require a person as the principal. Use the same procedure
+as on that person's next signed request to renew access or
+[create a caller binding](#caller-binding-settings) and resume waiting work.
+The endpoint must be safe to repeat. **Only `204` is success.** Return it
+when access is ready. NyxID ignores response bodies and follows no redirects.
+Never log the signed identity, binding handle, token or proof, including
+in error messages, traces and metrics.
+
+NyxID calls once in the approval request after the transaction commits,
+including when the approval widens an explicit grant or leaves it unchanged.
+The call uses the live personal browser session, the normal catalog
+destination checks and per-person limits, and a five-second timeout.
+The `oauth_app_access_requested` activity identifies the app, service,
+repeat flag and outcome. Failure leaves the approval intact. The open
+page can [retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
+within two minutes, with a fresh signed identity each time. A 204 ends
+the attempts. Closing the page ends retries. No background job signs this
+request. If the app hasn't confirmed access, the page explains that the
+app can pick it up on the person's next call.
 
 ## Client keys
 

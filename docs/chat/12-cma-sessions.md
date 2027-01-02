@@ -703,8 +703,10 @@ The setup requirement has `kind: "cma_consent"`, `sandbox_id` and `generation`.
 The review checks the held reservation, creation journal, operation and
 deployment, then uses the current quota list. For an unrestricted grant,
 [Allow only these](../OIDC.md#app-consent-inside-nyxid) replaces access to
-all services with the displayed list. Approval grants access only.
-Polling and timeout rules stay in force. No app URL is sent.
+all services with the displayed list. As on the creation card, approval
+[asks the app to pick up access](../OIDC.md#receiving-access-after-approval)
+in the same request. Polling and timeout rules stay in force. No app URL
+is sent to the browser.
 
 With caller bindings off, when the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating

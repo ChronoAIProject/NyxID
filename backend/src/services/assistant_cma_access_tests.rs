@@ -642,7 +642,7 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         0
     );
     *services.lock().unwrap() = json!(["model"]);
-    let allowed = Box::pin(card::allow_card(
+    let (allowed, press) = Box::pin(card::allow_card(
         &f.state, browser, &f.row.id, id, proof, &actor,
     ))
     .await
@@ -664,6 +664,25 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
             .unwrap()
             .iter()
             .all(|r| r.method.as_str() == "GET")
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/v1/nyxid-access"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let mut auth = crate::test_utils::test_auth_user(&f.owner);
+    auth.auth_method = crate::mw::auth::AuthMethod::Session;
+    auth.session_id = Some(browser.sid);
+    assert_eq!(Box::pin(press.notify(&f.state, &auth)).await, "ready");
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count(),
+        1
     );
     db.drop().await.unwrap();
 }

@@ -319,6 +319,11 @@ Keep the receipt indexes available during recovery. D16 defines the
 
 ### Caller binding settings
 
+Check that the caller service supports
+[access after approval](OIDC.md#receiving-access-after-approval).
+The open page uses the existing replay collection and its expiry index.
+Each retry rechecks the app setting.
+
 Selecting a service or changing the idle limit to a nondefault value in
 [caller binding settings](OIDC.md#caller-binding-settings) requires recorded
 activation and support for `oauth:caller-bindings-v1` on every serving

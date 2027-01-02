@@ -6347,8 +6347,26 @@ an unrestricted grant. Show the [replacement notice](OIDC.md#app-consent-inside-
 and label the action **Allow only these**. The grant must match the reviewed
 fingerprint. The new list preserves scopes and expiry. Success returns 204
 without a redirect. Replaying the same live decision leaves the grant and
-activity unchanged. A changed or expired review returns 409. Prepare again
-with empty boxes after a failed approval.
+its consent activity unchanged. A changed or expired review returns 409.
+Prepare again with empty boxes after a failed approval.
+
+An approval here, in a workspace, on a waiting panel or on a creation
+card triggers the [signed call to the app](OIDC.md#receiving-access-after-approval).
+The approval status and body stay the same for every delivery outcome.
+Read `X-NyxID-App-Access` on the private response. The value `ready`
+means the app returned 204. A UUID allows another attempt. The value
+`pending` ends attempts and leaves pickup to the next personal call.
+Keep a retry ID only in memory on the open page.
+
+#### POST /api/v1/users/me/app-consent/retry
+
+Send only `{"retry_id":"<UUID>"}` from the same first-party browser session.
+NyxID consumes the ID once, checks the session, grant and caller service
+again and sends a newly signed request. A 204 ends retries. A 202 permits
+another attempt only if the header contains a new UUID. Replayed, expired
+or mismatched IDs send nothing. The limit is five repeats in two minutes
+from the original approval. Stop on navigation, sign-out or page close.
+Never resubmit an approval, card or creation to repeat this call.
 
 #### GET /api/v1/users/me/consents
 

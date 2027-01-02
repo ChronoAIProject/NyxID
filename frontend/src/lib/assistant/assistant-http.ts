@@ -1,3 +1,4 @@
+import { afterPress } from "@/lib/app-access-after-press";
 import { apiErrorBody } from "@/lib/api-error";
 import { markConnectionLost, markConnectionOk } from "@/lib/assistant/connection-state";
 import { ApiError, apiUrl, buildFetchConfig } from "@/lib/api-client";
@@ -18,6 +19,8 @@ const DEAD_SESSION_CODES = new Set([1001, 2000, 2001, 2002]);
 type AssistantMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface AssistantHttpRequest {
+  /** Only the person's explicit app approval can start foreground access retries. */
+  readonly appApproval?: boolean;
   /** Explicit CMA adapter opt-in; never inferred from a response body. */
   readonly errorFormat?: "cma";
   readonly apiBaseUrl?: string;
@@ -170,7 +173,12 @@ export async function assistantHttp(
   options.authorityGuard?.();
   markConnectionOk();
 
-  if (response.ok) return response;
+  if (response.ok) {
+    if (options.appApproval && !options.apiBaseUrl && identityRevision === getAssistantIdentityRevision()) {
+      void afterPress(response, options.signal);
+    }
+    return response;
+  }
 
   const { parsed: errorBody, raw } = await parseError(response, options.errorFormat);
   options.authorityGuard?.();

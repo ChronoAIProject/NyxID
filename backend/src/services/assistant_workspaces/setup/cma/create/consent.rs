@@ -152,7 +152,7 @@ pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result
     let mut view = progress(state, h).await?;
     if view["status"] == "waiting" && view["action"] == "sign_in" {
         match waiting(state, p, h).await {
-            Ok(None) => return Ok(view),
+            Ok(None) if parts(h)?.1.consent_stamp.is_none() => return Ok(view),
             Ok(Some((plan, parent))) => {
                 if let Ok(review) = plan.review(state, browser(p), &parent).await {
                     view["consent"] = json!(review);
@@ -160,7 +160,7 @@ pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result
             }
             // Keep status and cancellation available even when no complete
             // selection can be prepared. Never offer an external fallback.
-            Err(_) => {}
+            Ok(None) | Err(_) => {}
         }
         view["login_url"] = Value::Null;
         view["action"] = json!("allow");
@@ -174,7 +174,12 @@ pub(crate) struct Allow {
     review: String,
 }
 
-pub(crate) async fn allow(state: &AppState, p: Person, id: &str, body: Allow) -> Result<Value> {
+pub(crate) async fn allow(
+    state: &AppState,
+    p: Person,
+    id: &str,
+    body: Allow,
+) -> Result<(Value, Press)> {
     gate(state, p).await?;
     let h = load(state, p, id).await?;
     let (plan, parent) = waiting(state, p, &h).await?.ok_or(Error::Changed)?;
@@ -214,5 +219,5 @@ pub(crate) async fn allow(state: &AppState, p: Person, id: &str, body: Allow) ->
     .await
     .map_err(error)?;
     apply::kick(state, id);
-    get(state, p, id, false).await
+    Ok((get(state, p, id, false).await?, approval.after_press()))
 }

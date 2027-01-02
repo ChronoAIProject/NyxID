@@ -16,7 +16,28 @@ impl Case {
     }
 
     async fn replace_all(&self) -> String {
+        self.replace_and_notify().await.0
+    }
+
+    async fn replace_and_notify(&self) -> (String, String) {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
         let f = &self.f;
+        let app = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/nyxid-access"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&app)
+            .await;
+        f.db.collection::<Document>(downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&self.service.id},
+                doc! {"$set":{"base_url":app.uri()}},
+            )
+            .await
+            .unwrap();
         let next = Uuid::new_v4().to_string();
         f.db.collection::<UserService>(USER_SERVICES)
             .insert_one(crate::test_utils::test_user_service(
@@ -65,7 +86,16 @@ impl Case {
             )
             .await;
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
-        next
+        assert_eq!(
+            res.headers()[crate::handlers::oauth_app_consent::ACCESS_HEADER],
+            "ready"
+        );
+        let requests = app.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let identity = requests[0].headers["x-nyxid-identity-token"]
+            .to_str()
+            .unwrap();
+        (next, identity.to_owned())
     }
 
     async fn refresh_record(&self, grant: &consent::Consent, bound: bool) -> (String, String) {
@@ -287,5 +317,59 @@ async fn replacement_keeps_the_apps_existing_key_and_its_original_service() {
             .await
             .is_err()
     );
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn binding_and_exchange_traces_exclude_identity_handle_proof_and_both_tokens() {
+    use tracing::instrument::WithSubscriber;
+    let t = Box::pin(Case::new()).await;
+    t.unrestricted().await;
+    let (next, identity) = t.replace_and_notify().await;
+    let headers = t.headers(Some(&t.key), "POST", CREATE);
+    let proof = headers["dpop"].to_str().unwrap().to_owned();
+    let capture = tempfile::NamedTempFile::new().unwrap();
+    let writer = capture.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let (first, second) = async {
+        tracing::info!("begin captured exchange");
+        let first = read(
+            t.send(
+                "POST",
+                CREATE,
+                headers,
+                json!({"subject_token_type":IDENTITY,"subject_token":identity}),
+            )
+            .await,
+            201,
+        )
+        .await;
+        assert_eq!(first["services"], json!([next]));
+        let handle = first["binding_id"].as_str().unwrap();
+        let second = read(t.rotate(handle, Some(&t.key)).await, 200).await;
+        let refusal = read(t.post(IDENTITY, &identity).await, 409).await;
+        assert_eq!(refusal, json!({"error":"proof_used"}));
+        (first, second)
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    assert!(logs.contains("begin captured exchange"));
+    assert!(!logs.contains(first["binding_id"].as_str().unwrap()));
+    for jwt in [
+        identity.as_str(),
+        proof.as_str(),
+        first["access_token"].as_str().unwrap(),
+        second["access_token"].as_str().unwrap(),
+    ] {
+        for part in jwt.split('.') {
+            assert!(!logs.contains(part));
+        }
+    }
     t.f.db.drop().await.unwrap();
 }

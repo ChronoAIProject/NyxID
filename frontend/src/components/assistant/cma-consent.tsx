@@ -75,7 +75,7 @@ function WaitingApproval({ endpoint, generation }: { endpoint: string; generatio
     if (!access.consent || state !== "ready") return;
     setState("busy");
     try {
-      await assistantJson(endpoint, { method: "POST", body: { generation, review: access.consent.review }, reportErrors: false });
+      await assistantJson(endpoint, { method: "POST", appApproval: true, body: { generation, review: access.consent.review }, reportErrors: false });
       setState("done");
     } catch {
       setState("error");

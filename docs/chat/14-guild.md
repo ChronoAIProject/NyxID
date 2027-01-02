@@ -824,10 +824,14 @@ and their expiry. This is separate from the timed workspace permission.
 
 Commit consent, activity, job and receipt together. Only the mapping digest
 survives on the job. An idempotent replay returns that job without granting
-again. Before submitting, recheck the mapping and live consent. For a missing
+again. A new approval sends the [signed access request](../OIDC.md#receiving-access-after-approval)
+from the browser request after commit. A receipt replay and a job poll
+send no such request. Before submitting, recheck the mapping and live consent. For a missing
 grant or credential wait, show **Allow** in NyxID using the same requirements.
 The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
-deadline, operation and creation key. Continue polling accepted operations.
+deadline, operation and creation key. Continue polling accepted operations
+while the app waits for access. A job with a recorded approval never offers
+an external sign-in, even if the registration changes.
 The sign-in link below applies when caller bindings are off.
 
 The existing leased job uses a distinct `cma_create` pointer. It seals the

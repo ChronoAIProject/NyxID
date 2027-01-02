@@ -21,6 +21,7 @@ use crate::{
     },
 };
 
+mod after_press;
 mod slugs;
 
 const PREPARE: &str = "/api/v1/users/me/app-consent/prepare";
@@ -106,6 +107,15 @@ impl Fixture {
     }
 
     async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let (status, value, _) = self.with_access_header(path, body).await;
+        (status, value)
+    }
+
+    async fn with_access_header(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value, Option<String>) {
         let origin = url::Url::parse(&self.state.config.frontend_url)
             .unwrap()
             .origin()
@@ -125,8 +135,16 @@ impl Fixture {
             .unwrap();
         let status = response.status();
         assert!(!response.headers().contains_key(header::LOCATION));
+        let access = response.headers().get(ACCESS_HEADER).map(|value| {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            value.to_str().unwrap().to_owned()
+        });
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or_default(),
+            access,
+        )
     }
 
     async fn decision(&self) -> Value {

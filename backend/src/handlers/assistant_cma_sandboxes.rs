@@ -177,10 +177,16 @@ pub(crate) async fn consent(
     owner(&state, &auth).await?;
     let waiting = cma::Waiting::load(&state, browser, &id, input.generation).await?;
     if let Some(proof) = input.review {
-        waiting
+        let press = waiting
             .allow(&state, browser, &proof, &AuditActor::from_auth_user(&auth))
             .await?;
-        Ok(StatusCode::NO_CONTENT.into_response())
+        Ok(super::oauth_app_consent::finish(
+            &state,
+            &auth,
+            press,
+            StatusCode::NO_CONTENT.into_response(),
+        )
+        .await)
     } else {
         let review = waiting.review(&state, browser).await?;
         Ok((
