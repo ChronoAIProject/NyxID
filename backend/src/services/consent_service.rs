@@ -304,12 +304,13 @@ pub(super) async fn union_in_session(
     Ok((consent, changed))
 }
 
-/// Narrow only the service list on the live, reviewed grant. The ordinary
+/// Narrow services and add the approved scopes on the live grant. The ordinary
 /// writer rotates authority and compares the entire snapshot on replacement.
 pub(super) async fn replace_all_in_session(
     db: &mongodb::Database,
     session: &mut mongodb::ClientSession,
     existing: &Consent,
+    approved_scopes: &str,
     ids: Vec<String>,
     write_version: Uuid,
 ) -> AppResult<()> {
@@ -321,7 +322,7 @@ pub(super) async fn replace_all_in_session(
         &existing.user_id,
         &existing.client_id,
         Some(existing),
-        &existing.scopes,
+        &format!("{} {approved_scopes}", existing.scopes),
         false,
         Some(ids),
         existing.expires_at,

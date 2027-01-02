@@ -1055,6 +1055,26 @@ pub async fn invalidate_api_key_in_session(
     )
     .await
 }
+pub(super) async fn has_active_oauth_in_session(
+    db: &Database,
+    user: &str,
+    client: &str,
+    session: &mut ClientSession,
+) -> AppResult<bool> {
+    Ok(db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(principal_filter(
+            user,
+            "oauth",
+            "binding.oauth_client_id",
+            client,
+        ))
+        .projection(doc! {"_id":1})
+        .session(&mut *session)
+        .await?
+        .is_some())
+}
+
 pub async fn invalidate_oauth_in_session(
     db: &Database,
     user: &str,

@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const PURPOSE: &str = "app-consent-page-v2";
+const PURPOSE: &str = "app-consent-page-v3";
 const LIMIT: usize = 40;
 
 #[derive(Serialize)]
@@ -61,7 +61,7 @@ pub(super) async fn describe(
     db: &Database,
     tx: &mut ClientSession,
     owner: &str,
-    defaults: &[String],
+    defaults: Option<&[String]>,
     displays: &BTreeMap<String, service_display::ServiceDisplay>,
     services: &mut [Service],
 ) -> AppResult<()> {
@@ -75,7 +75,9 @@ pub(super) async fn describe(
         .filter(|id| *id != owner)
         .collect();
     let mut catalog_defaults = BTreeMap::new();
-    if !catalogs.is_empty() {
+    if let Some(defaults) = defaults
+        && !catalogs.is_empty()
+    {
         let mut filter = retired_service_service::exclusion_filter();
         filter.extend(doc! {"_id":{"$in":catalogs},"is_active":true});
         let mut cursor = db
@@ -113,9 +115,10 @@ pub(super) async fn describe(
     }
     for service in services {
         let row = displays.get(&service.id).ok_or_else(unavailable)?;
-        service.preselected = Some(match &row.catalog_service_id {
-            Some(id) => *catalog_defaults.get(id).ok_or_else(unavailable)?,
-            None => false,
+        service.preselected = Some(match (defaults, &row.catalog_service_id) {
+            (None, _) => true,
+            (Some(_), Some(id)) => *catalog_defaults.get(id).ok_or_else(unavailable)?,
+            (Some(_), None) => false,
         });
         if row.owner_id != owner {
             service.org_name = Some(labels.get(&row.owner_id).ok_or_else(unavailable)?.clone());
@@ -135,7 +138,7 @@ pub(super) fn selected(services: &[Service], choices: &[String]) -> AppResult<Ve
     }
     Ok(services
         .iter()
-        .filter(|s| s.preselected == Some(true) || choices.contains(&s.id))
+        .filter(|s| choices.contains(&s.id))
         .map(|s| s.id.clone())
         .collect())
 }

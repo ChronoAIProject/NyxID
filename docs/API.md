@@ -6324,7 +6324,7 @@ and a trusted frontend Origin. The app must be enabled for caller exchange
 and support its five scopes.
 
 A successful review contains the registered `client_name`, space-separated
-`scopes`, `services`, boolean `replaces_all` and a signed `review`. Each service
+`scopes`, `services`, booleans `replaces_all` and `ends_machine_access` and a signed `review`. Each service
 has a resolved connection `id`, `name`, `slug`, boolean `preselected` and, for
 shared connections, `org_name`. Only proposed connections matching the
 registered catalog defaults are preselected. Show the others unchecked in
@@ -6337,19 +6337,18 @@ or IDs. Show a link to Services.
 
 #### POST /api/v1/users/me/app-consent/allow
 
-Send the signed `review` and `service_ids` containing only the checked extra
-connection IDs, or `[]` for none. Every ID must belong to the signed review.
-NyxID rechecks the entire proposal and adds the signed defaults to the
-choices. Existing explicit permissions stay in force. A new grant with no
+Send the signed `review` and `service_ids` containing all checked
+connection IDs, or `[]` for none. Preselected connections can be unchecked.
+Every ID must belong to the signed review. NyxID rechecks the entire proposal. Existing explicit permissions stay in force. A new grant with no
 connections records an explicit empty list.
 
 Only a signed `replaces_all` decision with a nonempty selection may replace
 an unrestricted grant. Show the [replacement notice](OIDC.md#app-consent-inside-nyxid)
 and label the action **Allow only these**. The grant must match the reviewed
-fingerprint. The new list preserves scopes and expiry. Success returns 204
+fingerprint. Keep the old scopes and expiry and add any missing reviewed scopes. Warn that Machine access ends only when `ends_machine_access` is true. Success returns 204
 without a redirect. Replaying the same live decision leaves the grant and
 activity unchanged. A changed or expired review returns 409. Prepare again
-with empty boxes after a failed approval.
+with the registered defaults after a failed approval.
 
 #### GET /api/v1/users/me/consents
 
@@ -10558,7 +10557,7 @@ call. The ID-specific PUT atomically replaces a login.
 
 These POST routes under `/api/v1/assistant/nyxagent` require the owner's
 browser session and trusted Origin. Preparation returns the same fields as
-[app consent](#post-apiv1usersmeapp-consentprepare). Keep the review in memory.
+[app consent](#post-apiv1usersmeapp-consentprepare). All required services are fixed and preselected. Keep the review in memory.
 A changed selection or expired proof requires a fresh review.
 
 | Route | Prepare | Allow |

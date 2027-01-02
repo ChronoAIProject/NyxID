@@ -571,7 +571,8 @@ NyxID supplies the service names and owners. It preselects only proposed
 connections whose catalog entry appears in the app's
 `default_service_catalog_slugs`. Other connections appear under
 **This link also asks for:** with empty boxes on every opening. The person
-can approve the preselected services without ticking any boxes.
+can uncheck any connection, including a preselected one. The app explains
+which services it needs if the person leaves one out.
 The registration must cover all five caller scopes. The page requests only
 `openid profile email roles proxy`. Machine access requires its own
 selection in the ordinary OAuth flow.
@@ -584,15 +585,17 @@ access. Approval alone never issues credentials to an agent.
 The review lasts 15 minutes and belongs to the same personal browser session.
 Allow rechecks the app, its defaults, all proposed connections including
 unchecked ones, the session and the withdrawal version. A failed approval
-opens a fresh review with empty boxes. An existing explicit grant keeps
+opens a fresh review with the registered defaults. An existing explicit grant keeps
 its earlier permissions and expiry and adds the approved selection.
 
 For a live grant covering all services, a link without services leaves
 access unchanged and offers no approval. **Allow only these** requires
 a nonempty selection. The signed `replaces_all` decision replaces the
-service list with exactly the preselected connections and the checked
-extras. The grant must still match its reviewed fingerprint. Scopes and
-expiry stay the same. NyxID shows this notice before approval.
+service list with exactly the checked connections. The grant must still
+match its reviewed fingerprint. It retains its expiry and earlier scopes
+and adds any missing scopes from the five shown. If the app has active
+Machine access, the review also warns that replacement ends that access.
+NyxID shows this notice before approval.
 
 > You allowed {{app}} to use all your services before. If you continue, it can use only the services listed here.
 >
@@ -615,7 +618,9 @@ redirects to the app or issues an authorization code or token.
 
 [Workspace creation](chat/14-guild.md#personal-cma-agents) and the
 [NyxBot creation card](API.md#cma-creation-consent) use this same explicit
-consent. Review and withdrawal are available under Authorized Applications.
+consent. Review and withdrawal are available under **Access & Authorizations**
+at `/settings/consents`. The app keeps this permission after creation,
+including a failed creation, until withdrawal or expiry.
 
 ## Client keys
 

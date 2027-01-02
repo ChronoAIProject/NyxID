@@ -372,14 +372,14 @@ async fn an_unrestricted_grant_cannot_be_silently_reused_or_shrunk() {
 }
 
 #[tokio::test]
-async fn replacement_preserves_scopes_and_expiry_and_replays_only_its_own_write() {
+async fn replacement_adds_missing_scopes_keeps_expiry_and_replays_only_its_own_write() {
     let f = Fixture::new().await;
     let db = &f.state.db;
     consent_service::grant_consent_with_services(
         db,
         &f.owner,
         &f.client,
-        "openid profile email roles proxy offline_access",
+        "openid profile email roles offline_access",
         None,
     )
     .await
@@ -409,7 +409,10 @@ async fn replacement_preserves_scopes_and_expiry_and_replays_only_its_own_write(
     assert_eq!(after.allowed_service_ids, Some(vec![f.service.clone()]));
     assert_eq!(after.id, before.id);
     assert_ne!(after.revision, before.revision);
-    assert_eq!(after.scopes, before.scopes);
+    assert_eq!(
+        after.scopes,
+        "email offline_access openid profile proxy roles"
+    );
     assert_eq!(after.expires_at, Some(expires.to_chrono()));
     assert_eq!(
         f.post(ALLOW, decision.clone()).await.0,
@@ -508,5 +511,105 @@ async fn a_review_cannot_authorize_an_app_that_cannot_exchange() {
         );
     }
     assert!(f.grant().await.is_none());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn app_consent_rechecks_mfa_on_open_and_approval() {
+    let f = Fixture::new().await;
+    let decision = f.decision().await;
+    let db = &f.state.db;
+    db.collection::<Document>(user::COLLECTION_NAME)
+        .update_one(doc! {"_id":&f.owner}, doc! {"$set":{"mfa_enabled":true}})
+        .await
+        .unwrap();
+    let sessions = db.collection::<Document>(session::COLLECTION_NAME);
+    sessions
+        .update_one(
+            doc! {"_id":&f.sid},
+            doc! {"$set":{"mfa_assured":false},"$unset":{"mfa_exemption":""}},
+        )
+        .await
+        .unwrap();
+    assert!(f.post(PREPARE, f.request()).await.0.is_client_error());
+    assert!(f.post(ALLOW, decision.clone()).await.0.is_client_error());
+    assert!(f.grant().await.is_none());
+    sessions
+        .update_one(doc! {"_id":&f.sid}, doc! {"$set":{"mfa_assured":true}})
+        .await
+        .unwrap();
+    assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn machine_warning_tracks_the_live_app_grant_and_its_replacement() {
+    use crate::models::machine_external_grant as machines;
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    let grant = consent_service::grant_consent_with_services(
+        db,
+        &f.owner,
+        &f.client,
+        "openid profile email roles proxy machine",
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, before) = f.post(PREPARE, f.request()).await;
+    assert_eq!(before["ends_machine_access"], false);
+    let now = chrono::Utc::now();
+    let rows = db.collection::<machines::MachineExternalGrant>(machines::COLLECTION_NAME);
+    rows.insert_one(machines::MachineExternalGrant {
+        id: Uuid::new_v4().to_string(),
+        user_id: f.owner.clone(),
+        binding: machines::ExternalGrantBinding::OAuth {
+            oauth_client_id: f.client.clone(),
+            consent_id: grant.id,
+            consent_revision: grant.revision.unwrap(),
+        },
+        policy: Default::default(),
+        restrictions: Default::default(),
+        revision: 1,
+        status: machines::GrantStatus::Active,
+        admission_fence: 0,
+        user_security_revision: 0,
+        client_security_revision: Some(0),
+        expires_at: now + chrono::Duration::days(1),
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+        revoked_reason: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.post(
+            ALLOW,
+            json!({"review":before["review"],"service_ids":[f.service]})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (_, shown) = f.post(PREPARE, f.request()).await;
+    assert_eq!(shown["ends_machine_access"], true);
+    let decision = json!({"review":shown["review"],"service_ids":[f.service]});
+    for _ in 0..2 {
+        assert_eq!(
+            f.post(ALLOW, decision.clone()).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        rows.count_documents(doc! {"status":"active"})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        f.post(PREPARE, f.request()).await.1["ends_machine_access"],
+        false
+    );
     db.drop().await.unwrap();
 }
