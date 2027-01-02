@@ -9,22 +9,11 @@ import { knownNode, knownStep, releaseFor, safeWorkflowUrl, type Candidate, type
 import { Commit } from "./stopped";
 import { AssistantButton as Button } from "../ui/button";
 import { MapViewport, card, focus } from "../workspace-map/canvas";
-import { choiceLabel, isolate, other, nameOf, status, waiting, words } from "./words";
+import { choiceLabel, currentTemplate, isolate, other, nameOf, outcome, resultLabel, status, stepName, waiting, words } from "./words";
 
 type Props = { graph: Graph; template?: boolean; version?: Version; templateNumber?: number; people: Candidate[]; workspace?: string;
   questions?: ReadonlyMap<string, ReactNode>;
   step?: string; onStep?: (step?: string) => void };
-
-function outcome(step: Step) {
-  if (step.state === "failed") return "failed";
-  const e = step.evidence;
-  if ((e?.kind === "check" || e?.kind === "review") && step.state !== "done" && step.state !== "stale") return;
-  if (step.outcome === "failed" || step.outcome === "canceled") return step.outcome;
-  if (e?.kind === "check" && (e.timed_out || !e.passed || e.exit_code !== 0 ||
-      (step.subject?.commit && step.subject.commit !== e.commit))) return "failed";
-  if (e?.kind === "review" && !e.approved) return "changes";
-  return step.outcome;
-}
 
 function mark(step: Step) {
   switch (step.state) {
@@ -38,19 +27,6 @@ function mark(step: Step) {
     case "stale": return <RotateCcw className="size-4 shrink-0 text-faint" />;
     default: return <Circle className="size-4 shrink-0 text-violet-deep" />;
   }
-}
-
-function currentTemplate(graph: Graph, step: Step, template?: boolean) {
-  return template && (step.version ?? graph.contract.version) === graph.contract.version;
-}
-
-function stepName(g: Graph, s: Step, template?: boolean) {
-  const name = currentTemplate(g, s, template) ? words(s.name) : s.name;
-  return t("{{number}}. {{step}}", { number: s.number, step: isolate(name) });
-}
-
-function resultLabel(step: Step, result: string) {
-  return result === "failed" && step.evidence?.kind === "check" && step.evidence.timed_out ? t("Stopped at the time limit") : status(result);
 }
 
 function caption(step: Step, template?: boolean) {

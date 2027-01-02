@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useWorkspacePages, useWorkspaceRead, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Item } from "@/schemas/assistant_workspaces";
-import { builtIn, graph, type Graph } from "@/schemas/workspace-contracts";
+import { builtIn, graph, safeWorkflowUrl, type Graph } from "@/schemas/workspace-contracts";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import { words } from "./words";
@@ -23,16 +23,20 @@ export function Commit({ value, repository }: { value: string; repository?: stri
 }
 
 function repositoryOf(g?: Graph) {
-  const repositories = new Set<string>();
-  for (const { evidence } of g?.nodes ?? []) {
-    if (evidence?.kind !== "work") continue;
-    for (const value of Object.values(evidence.values)) {
-      if (typeof value !== "string") continue;
-      const match = /^(https:\/\/github\.com\/[a-zA-Z0-9-]+\/([a-zA-Z0-9_.-]+))\/pull\/[1-9]\d*$/.exec(value);
-      if (match && match[2] !== "." && match[2] !== "..") repositories.add(match[1]!);
-    }
+  if (!g || g.partial) return;
+  let repository: string | undefined;
+  for (const { evidence } of g.nodes) {
+    if (evidence?.kind !== "work" || !("link" in evidence.values)) continue;
+    const link = evidence.values.link;
+    if (typeof link !== "string" || !safeWorkflowUrl(link)) return;
+    const url = new URL(link);
+    const match = /^(\/[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+)\/pull\/[1-9]\d*\/?$/.exec(url.pathname);
+    if (url.origin !== "https://github.com" || !match) return;
+    const current = url.origin + match[1];
+    if (repository && repository.toLowerCase() !== current.toLowerCase()) return;
+    repository = current;
   }
-  return repositories.size === 1 ? [...repositories][0] : undefined;
+  return repository;
 }
 
 export function StoppedItem({ board, item }: { board: Board; item: Item }) {

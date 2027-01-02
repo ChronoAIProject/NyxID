@@ -28,12 +28,27 @@ export function templateChains(library: Template[]) {
   return chains;
 }
 
-export function templateVersion(library: Template[], hash?: string) {
-  const chain = templateChains(library).find(rows => rows.length > 1 && rows.some(b => b.version.hash === hash));
-  if (!chain) return;
-  const number = chain.findIndex(b => b.version.hash === hash) + 1;
-  return { number, chain, label: t("Template version {{number}}", { number }) };
+export function templateCatalog(library: Template[]) {
+  const chains = templateChains(library);
+  const byHash = new Map<string, { builtin: Template; chain: Template[]; number: number }>();
+  for (const chain of chains) chain.forEach((builtin, i) => {
+    byHash.set(builtin.version.hash, { builtin, chain, number: i + 1 });
+  });
+  return {
+    chains,
+    reviewed: library.some(b => b.version.outline.reviewed),
+    match(hash?: string) {
+      const found = hash && byHash.get(hash);
+      if (!found) return;
+      return { builtin: found.builtin, version: found.chain.length > 1
+        ? { ...found, label: t("Template version {{number}}", { number: found.number }) } : undefined };
+    },
+    runName({ hash, name }: { hash: string; name: string }) {
+      return byHash.get(hash)?.builtin.name === name ? words(name) : name;
+    },
+  };
 }
+export type Catalog = ReturnType<typeof templateCatalog>;
 
 function visibleName(name: string) {
   return name.replace(/\p{Bidi_Control}/gu, "").replace(/\s+/g, " ").trim();
@@ -45,13 +60,15 @@ function shownNames(name: string) {
 }
 
 // Compare names alone so the ID stays the same even where checks are unknown.
-// A run can show a later name than the directory, so both count for its workflow.
+// A later outline can give unrelated directory entries the same run name.
 export function copyId({ contracts, otherContracts = [], directoryIncomplete }: WorkflowData,
   { id, name }: Pick<Workflow, "id" | "name">, unapproved = false) {
+  if (directoryIncomplete) return id;
   const all = [...contracts, ...otherContracts];
-  const own = new Set([name, ...all.filter(c => c.id === id).map(c => c.name)].flatMap(shownNames));
-  const matches = all.filter(c => c.id !== id && shownNames(c.name).some(label => own.has(label)));
-  if (!unapproved && !directoryIncomplete && !matches.length) return "";
+  const renamed = all.some(c => c.id === id && c.name !== name);
+  const own = new Set(shownNames(name));
+  const matches = all.filter(c => c.id !== id && (renamed || shownNames(c.name).some(label => own.has(label))));
+  if (!unapproved && !renamed && !matches.length) return "";
   let n = 4;
   while (n < id.length && matches.some(c => c.id.slice(-n) === id.slice(-n))) n++;
   return id.slice(-n);
