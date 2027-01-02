@@ -473,6 +473,26 @@ it("shows which role goes without a skill and sends only the chosen suggestion I
   expect((writes[0]!.data.plan as Plan).agents[2]).toEqual({ ...plan.agents[2], skill_ids: ["voice", "second"] });
 });
 
+it("omits suggestions that conflict with an existing skill by name", async () => {
+  current.agents[1]!.existing.skills = [{ id: "local", name: "Brand voice", version: "1.0", disabled: false }];
+  current.agents[1]!.role_skills = [{ name: "Brand voice", id: "other", version: "2.0", state: "suggested" }];
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Pixel.*Lead design/ }));
+  expect(screen.queryAllByText(/select a suggestion in Additional access/)).toHaveLength(0);
+  await u.click(click("Edit"));
+  await u.click(await screen.findByText("Additional access"));
+  expect(screen.queryByLabelText(/Brand voice/)).toBeNull();
+});
+
+it("counts a personal skill of the requested name and explains an unsuccessful lookup", async () => {
+  current.agents[2]!.role_skills = [{ name: "Brand voice", state: "missing" }];
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.queryByText(/will start without/)).toBeNull();
+  expect(dialog.getByText(/Could not be found/)).toBeVisible();
+});
+
 it("keeps leads implicit, blocks reporting cycles and clears removed references", async () => {
   const u = mount();
   await u.click(await screen.findByRole("button", { name: "Edit" }));
@@ -2252,6 +2272,10 @@ it("keeps open roles optional and offers specialists only for roles without a co
       departments: [{ name: "Design", lead: !i }], coordinator: false, needs_computer: !i, can_create_specialist: !!i };
   });
   const original = longWriterTemplate(input);
+  current.agents[2]!.role_skills = [
+    { name: "Editing", id: "edit", version: "1.0", state: "not_selected" },
+    { name: "Proofreading", id: "proof", version: "2.0", state: "suggested" },
+  ];
   const u = mount();
   expect(await screen.findByText("Open roles")).toBeVisible();
   expect(click("Review approval")).toBeEnabled();
@@ -2265,6 +2289,9 @@ it("keeps open roles optional and offers specialists only for roles without a co
   await u.click(screen.getByRole("button", { name: /Writer · Open role/ }));
   await u.selectOptions(screen.getByLabelText("Replace agent"), "new");
   expect(screen.getByLabelText("Agent handle")).toHaveValue("June");
+  await u.click(screen.getByText("Additional access"));
+  expect(screen.getByLabelText(/Editing/)).toBeChecked();
+  await u.click(screen.getByLabelText(/Proofreading/));
   const field = screen.getByLabelText("Private instructions for this workspace");
   expect(field).toHaveValue(original);
   expect(screen.getByRole("alert")).toHaveTextContent("Template instructions are too long");
@@ -2274,6 +2301,7 @@ it("keeps open roles optional and offers specialists only for roles without a co
   expect(screen.queryByRole("alert")).toBeNull();
   await u.click(click("Save new draft"));
   await waitFor(() => expect(writes[0]?.data).toHaveProperty("plan.agents[2].instructions", "Check the copy"));
+  expect(writes[0]?.data).toHaveProperty("plan.agents[2].skill_ids", ["edit", "proof"]);
 });
 
 it("reviews every template finding on the private card and cannot retain credentials", async () => {
@@ -2290,9 +2318,11 @@ it("reviews every template finding on the private card and cannot retain credent
       : Response.json({ template_id: id });
     return Response.json({
       decision: "save", digest: "reviewed", requires_confirmation: true,
+      skill_publishers: { edit: { kind: "organization", label: "Editing studio" } },
       content: {
         plan: { name: "Design", key_prefix: "DES", coordinator: "chief", departments: [],
-          agents: [{ ref: "chief", title: "Director", kind: "nyxbot", job: "Plan", instructions: "Removed", needs: [], skills: [] }] },
+          agents: [{ ref: "chief", title: "Director", kind: "nyxbot", job: "Plan", instructions: "Removed", needs: [],
+            skills: ["Editing"], skill_refs: [{ name: "Editing", id: "edit", version: "1.0" }] }] },
         purpose: "Ask a@example.org and b@example.org", coordinating: ["Review work"], daily_starts: "unlimited",
       },
       findings: [
@@ -2305,6 +2335,7 @@ it("reviews every template finding on the private card and cannot retain credent
   const u = mount();
   const save = await screen.findByRole("button", { name: "Save template" });
   expect(save).toBeDisabled();
+  expect(screen.getByText(/Editing studio/)).toBeVisible();
   expect(screen.getAllByRole("radio")).toHaveLength(4);
   expect(screen.getByText(/Credential removed/)).toBeVisible();
   await u.click(screen.getAllByRole("radio", { name: "Remove" })[0]!);
