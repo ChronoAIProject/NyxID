@@ -527,6 +527,14 @@ qualifies only during the exact running turn started by its owner. Guest,
 shared, scheduled and webhook turns cannot create access. Neither can an
 Agent Key or a service account.
 
+NyxID checks the client, its rate limit, its settings and serving support
+before it reads the request body. An app can therefore send an empty JSON
+object without a proof to learn whether the exchange is offered to it.
+`400 invalid_request` means it is offered, and `403 exchange_not_allowed`
+means it is not offered at this moment. The request writes no binding. Keep
+the second answer for a few minutes at most, because it also applies while
+serving support is still incomplete during an update.
+
 The client and the person's existing consent must cover
 `openid profile email roles proxy`. Each issuance uses those five scopes
 and only the active connections on the explicit list that the person can
@@ -583,9 +591,8 @@ The registration must cover all five caller scopes. The page requests only
 selection in the ordinary OAuth flow.
 
 The page explains that the person's own agents can use this access.
-After approval, the person makes a call with their NyxID sign-in or
-presses Create in a workspace. An agent can then use the app's existing
-access. Approval alone never issues credentials to an agent.
+After approval, NyxID asks the app to pick up access for the person.
+Approval alone never issues credentials to an agent.
 
 The review lasts 15 minutes and belongs to the same personal browser session.
 Allow rechecks the app, its defaults, all proposed connections including
@@ -618,7 +625,11 @@ keys. Withdrawing the grant ends app-issued keys.
 The `oauth_consent_granted` activity records whether this was a replacement.
 
 Approval returns to the originating NyxID screen when the browser supplies a known
-local referrer. Otherwise the page shows completion in place. It never
+local referrer. After the approval response, return as soon as the app
+confirms delivery or ten seconds have elapsed since the press, whichever
+comes first. If delivery is still unconfirmed at return, the destination
+explains that the app can pick up access on the person's next call with
+their own NyxID sign-in. Without a known referrer the page shows completion in place. It never
 redirects to the app or issues an authorization code or token.
 
 [Workspace creation](chat/14-guild.md#personal-cma-agents) and the
@@ -630,10 +641,55 @@ including a failed creation, until withdrawal or expiry.
 Whenever a [CMA creation](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
 waits for the person's access, even if only the CMA sign-in expired, the
 owner can approve the displayed connections in NyxID or sign in to CMA
-again. The form, card and Sandboxes page show both choices together.
+again. The form, card and Sandboxes page show both choices together
+until the workspace job records approval. The sign-in link then stays hidden.
 Signing in preserves the existing grant. If the required services changed
 or the owner withdrew permission, the owner must review the list again
 before creation can continue.
+
+### Receiving access after approval
+
+Every app using in-page approval implements **`POST /api/v1/nyxid-access`**
+under its registered caller service base URL. The request has no body.
+Verify the short-lived `X-NyxID-Identity-Token` for this service, audience
+and issuer and require a person as the principal. Use the same procedure
+as on that person's next signed request to renew access or
+[create a caller binding](#caller-binding-settings) and resume waiting work.
+The endpoint must be safe to repeat. **Only `204` is success.** Return it
+when access is ready. NyxID ignores response bodies and follows no redirects.
+Never log the signed identity, binding handle, token or proof, including
+in error messages, traces and metrics.
+
+NyxID calls once in the approval request after the transaction commits,
+including when the approval widens an explicit grant or leaves it unchanged.
+The call uses the live personal browser session, the normal catalog
+destination checks and per-person limits, and a five-second timeout.
+
+Each `oauth_app_access_requested` activity names the app and caller service
+and indicates whether the request is a retry. After all checks, NyxID records
+`sent` immediately before starting the request. If this write fails, NyxID
+sends nothing, tries to record `skipped` and lets the page retry within
+the usual limits. The `sent` record alone does not
+confirm receipt. It remains if the browser disconnects before the outcome
+can be recorded.
+
+When the request finishes, NyxID records a second activity with `ready`
+for HTTP 204 or `pending` for any other response, timeout or connection
+failure. If a host name resolves to a forbidden address, the connection
+fails and NyxID records `pending`.
+
+If a check prevents the request, NyxID records just one activity. It uses
+`not_configured` for an unsuitable base URL, service type, authentication
+method or identity setting, and `skipped` for other checks such as the
+per-person limit.
+
+Failure leaves the approval intact. The open page can
+[retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
+within two minutes, with a fresh signed identity each time. A 204 ends
+the attempts. Leaving the page ends retries, even if the approval response
+is still on its way. No background job signs this
+request. If the app hasn't confirmed access, the page explains that the
+app can pick it up on the person's next call.
 
 ## Client keys
 

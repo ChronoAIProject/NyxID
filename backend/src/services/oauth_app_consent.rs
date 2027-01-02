@@ -23,6 +23,7 @@ use crate::{
     mw::auth::{AuthMethod, AuthUser, require_first_party_human},
 };
 
+pub(crate) mod after_press;
 pub(crate) mod card;
 pub(crate) mod cma;
 pub(crate) mod page;
@@ -48,7 +49,7 @@ impl Browser {
         })
     }
 
-    async fn check(self, db: &Database, tx: &mut ClientSession) -> AppResult<()> {
+    async fn check(self, db: &Database, tx: &mut ClientSession) -> AppResult<user::User> {
         let owner = self.user.to_string();
         let person = db
             .collection::<user::User>(user::COLLECTION_NAME)
@@ -72,7 +73,7 @@ impl Browser {
         if person.mfa_enabled && !session_authority::satisfies_mfa(&sign_in) {
             return Err(denied());
         }
-        Ok(())
+        Ok(person)
     }
 }
 
@@ -128,17 +129,15 @@ pub(crate) struct Review {
     review: String,
 }
 
-async fn selection(
+async fn caller_target(
     db: &Database,
     tx: &mut ClientSession,
-    browser: Browser,
     client_id: &str,
-    ids: &[String],
-    for_page: bool,
-) -> AppResult<(Selection, Option<Consent>)> {
+) -> AppResult<(
+    oauth_client::OauthClient,
+    downstream_service::DownstreamService,
+)> {
     readiness::require_serving(db, readiness::APP_CONSENT).await?;
-    browser.check(db, tx).await?;
-    let owner = browser.user.to_string();
     let client = db
         .collection::<oauth_client::OauthClient>(oauth_client::COLLECTION_NAME)
         .find_one(doc! {"_id":client_id, "is_active":true,"client_type":"confidential"})
@@ -154,17 +153,32 @@ async fn selection(
         })?;
     let caller_service_id = client
         .caller_service_id
+        .as_ref()
         .filter(|s| !s.is_empty())
         .ok_or_else(grant_changed)?;
-    db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
-        .find_one(doc! {"_id":&caller_service_id, "is_active":true})
+    let service = db
+        .collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"_id":caller_service_id, "is_active":true})
         .session(&mut *tx)
         .await?
         .filter(|s| !retired_service_service::is_retired(s))
         .ok_or_else(grant_changed)?;
 
-    // Caller access has a fixed ceiling. A link cannot request additional
-    // permissions or opt the person into refresh, Machine or broker grants.
+    Ok((client, service))
+}
+
+async fn selection(
+    db: &Database,
+    tx: &mut ClientSession,
+    browser: Browser,
+    client_id: &str,
+    ids: &[String],
+    for_page: bool,
+) -> AppResult<(Selection, Option<Consent>)> {
+    browser.check(db, tx).await?;
+    let owner = browser.user.to_string();
+    let (client, caller_service) = caller_target(db, tx, client_id).await?;
+    let caller_service_id = caller_service.id;
     let scopes = consent_service::normalize_scope_string(caller::SCOPE);
     let keys: Vec<_> = ids.iter().map(String::as_str).collect();
     let displays = service_display::load_in_session(db, &owner, &keys, true, tx).await?;

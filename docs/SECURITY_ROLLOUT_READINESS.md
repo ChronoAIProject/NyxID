@@ -319,6 +319,11 @@ Keep the receipt indexes available during recovery. D16 defines the
 
 ### Caller binding settings
 
+Check that the caller service supports
+[access after approval](OIDC.md#receiving-access-after-approval).
+The open page uses the existing replay collection and its expiry index.
+Each retry rechecks the app setting.
+
 Selecting a service or changing the idle limit to a nondefault value in
 [caller binding settings](OIDC.md#caller-binding-settings) requires recorded
 activation and support for `oauth:caller-bindings-v1` on every serving
@@ -337,7 +342,8 @@ enables the new identity fields immediately.
 The app consent page, CMA confirmation cards and workspace creation stamps
 also require `oauth:app-consent-v1` on every serving replica. Until then,
 CMA uses the existing creation format and sign-in link. Clearing the caller
-service or disabling client key renewal restores that flow for waiting jobs.
+service or disabling client key renewal restores sign-in only for waiting
+jobs without recorded approval. Approved jobs keep polling without a sign-in link.
 Before rolling back, drain creations and chats that use the new format or
 keep compatible readers available.
 

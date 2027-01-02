@@ -550,9 +550,16 @@ Show the five permissions, the app grant's duration even if creation fails,
 and the **Access & Authorizations** destination at `/settings/consents`. Use the
 card language for the full explanation. Whenever creation waits for the
 owner's access, including an expired CMA sign-in, show the verified sign-in
-link below the review. Signing in preserves all-services access. A changed
-service list or withdrawn permission requires another review to continue.
-With caller bindings off, show one sign-in sentence and an
+link below the review until approval is recorded. Signing in preserves
+all-services access. A changed service list or withdrawn permission
+requires another review to continue.
+Only an open page repeats the
+[access request](../API.md#post-apiv1usersmeapp-consentretry).
+A retry never repeats an approval or creation. A missed reply leaves
+the approval and progress display in place. The waiting panel confirms
+approval immediately. If attempts end without confirmation, it adds that
+the app can pick up access on the person's next call with their own NyxID sign-in.
+With caller bindings off and no recorded approval, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.
 Server polling continues independently of the page. Cards restore from

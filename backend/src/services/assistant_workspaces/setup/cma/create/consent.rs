@@ -149,19 +149,47 @@ async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Pl
     )))
 }
 
+fn offers_sign_in(job: &CmaSetup) -> bool {
+    job.consent_stamp.is_none()
+}
+
+/// The reservation and its journal share the workspace step key. Check
+/// that generation even if the worker hasn't saved the operation ID yet.
+pub(crate) async fn sandbox_sign_in_allowed(
+    db: &Database,
+    owner: &str,
+    key: &str,
+    generation: i64,
+) -> AppResult<bool> {
+    #[derive(Deserialize)]
+    struct Job {
+        cma: CmaSetup,
+    }
+    let job = transaction_service::durable_database(db)
+        .collection::<Job>(COLLECTION_NAME)
+        .find_one(doc! {
+            "user_id":owner, "phase":PHASE, "creation.steps.1.key":key,
+            "cma.sandbox_generation":generation,
+        })
+        .projection(doc! {"_id":0, "cma.workspace":1, "cma.consent_stamp":1})
+        .await?;
+    Ok(job.is_none_or(|job| offers_sign_in(&job.cma)))
+}
+
 pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result<Value> {
     let mut view = progress(state, h).await?;
     if view["status"] == "waiting" && view["action"] == "sign_in" {
-        match waiting(state, p, h).await {
-            Ok(None) => return Ok(view),
-            Ok(Some((plan, parent))) => {
-                if let Ok(review) = plan.review(state, browser(p), &parent).await {
-                    view["consent"] = json!(review);
-                    view["action"] = json!("allow");
-                }
-            }
-            // Keep the verified sign-in link when a review is unavailable.
-            Err(_) => {}
+        // Once approved, keep polling the same job even if registration
+        // changes or the review is temporarily unavailable.
+        if !offers_sign_in(parts(h)?.1) {
+            view["login_url"] = Value::Null;
+            view["action"] = json!("allow");
+        }
+        if let Ok(Some((plan, parent))) = waiting(state, p, h).await
+            && let Ok(review) = plan.review(state, browser(p), &parent).await
+        {
+            view["consent"] = json!(review);
+            view["action"] = json!("allow");
         }
     }
     Ok(view)
@@ -173,7 +201,12 @@ pub(crate) struct Allow {
     review: String,
 }
 
-pub(crate) async fn allow(state: &AppState, p: Person, id: &str, body: Allow) -> Result<Value> {
+pub(crate) async fn allow(
+    state: &AppState,
+    p: Person,
+    id: &str,
+    body: Allow,
+) -> Result<(Value, Press)> {
     gate(state, p).await?;
     let h = load(state, p, id).await?;
     let (plan, parent) = waiting(state, p, &h).await?.ok_or(Error::Changed)?;
@@ -213,5 +246,5 @@ pub(crate) async fn allow(state: &AppState, p: Person, id: &str, body: Allow) ->
     .await
     .map_err(error)?;
     apply::kick(state, id);
-    get(state, p, id, false).await
+    Ok((get(state, p, id, false).await?, approval.after_press()))
 }

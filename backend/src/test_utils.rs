@@ -36,6 +36,54 @@ mod pool_schema;
 pub(crate) use dns::{test_public_url_lookup, with_public_test_dns, with_test_dns};
 pub(crate) use pool_schema::connect_service_pool_test_database;
 
+/// Submit a CMA review or approval as the browser that opened it.
+pub(crate) async fn post_cma_consent(
+    state: &AppState,
+    cookie: &str,
+    route: &str,
+    body: serde_json::Value,
+    status: axum::http::StatusCode,
+    access: Option<&str>,
+) -> serde_json::Value {
+    use crate::handlers::oauth_app_consent::ACCESS_HEADER;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+
+    let origin = url::Url::parse(&state.config.frontend_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    let mut request = Request::post(format!("/api/v1/assistant/nyxagent/{route}"))
+        .header(header::ORIGIN, origin)
+        .header(header::COOKIE, format!("nyx_session={cookie}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if route == "workspaces/cma-creations" {
+        request = request.header("idempotency-key", Uuid::new_v4().to_string());
+    }
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let response = private
+        .with_state(state.clone())
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), status);
+    let headers = response.headers();
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        headers.get(ACCESS_HEADER).map(|h| h.to_str().unwrap()),
+        access
+    );
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
 /// Send a live turn callback through the mounted routes and collect its trace
 /// through response headers, before the server starts streaming the body.
 pub(crate) async fn traced_turn_post(

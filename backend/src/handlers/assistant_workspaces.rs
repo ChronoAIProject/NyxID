@@ -311,8 +311,16 @@ pub async fn creation_confirm(
         return reply(Err(Error::Refused));
     }
     match Box::pin(creation::confirm(&state, p, key, form)).await {
-        Ok((true, v)) => private((StatusCode::ACCEPTED, Json(v)).into_response()),
-        other => reply(other.map(|(_, v)| v)),
+        Ok((true, v, press)) => {
+            let response = private((StatusCode::ACCEPTED, Json(v)).into_response());
+            match press {
+                Some(press) => {
+                    super::oauth_app_consent::finish(&state, &auth, press, response).await
+                }
+                None => response,
+            }
+        }
+        other => reply(other.map(|(_, v, _)| v)),
     }
 }
 
@@ -332,7 +340,12 @@ pub async fn creation_allow(
     let Ok(Json(body)) = body else {
         return reply(Err(Error::Invalid));
     };
-    reply(Box::pin(creation::allow(&state, p, &id, body)).await)
+    match Box::pin(creation::allow(&state, p, &id, body)).await {
+        Ok((v, press)) => {
+            super::oauth_app_consent::finish(&state, &auth, press, reply(Ok(v))).await
+        }
+        Err(e) => reply(Err(e)),
+    }
 }
 
 pub async fn creation_review(

@@ -1,4 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from "@tanstack/react-router";
+import { Toaster } from "@/components/ui/toast";
 import type { ReactElement } from "react";
 import {
   act,
@@ -242,20 +244,93 @@ describe("App consent inside NyxID", () => {
     await userEvent.click(button);
     expect(await screen.findByText("Access granted. You can go back to what you were doing.")).toBeInTheDocument();
     const allows = fetch.mock.calls.filter(([url]) => String(url).endsWith("/allow"));
+    expect(screen.queryByText(/on your next call/)).toBeNull();
     expect(allows).toHaveLength(1);
     expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared", service_ids: ["one", "two"] });
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it("accepts the app-only link, names no additional services and explains the first call", async () => {
-    const fetch = mockDisclosureForApp(true);
+  it.each([true, false])("returns on success or ten seconds after the press (answers: %s)", async answers => {
+    vi.spyOn(document, "referrer", "get").mockReturnValue(window.location.origin + "/assistant?c=thread");
+    const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
+    const send = mockDisclosureForApp(false, false, "defaults", false, id);
+    setSearch({ app: "app-id", service: ["one", "two"] });
+    const history = createMemoryHistory({ initialEntries: ["/oauth-consent" + window.location.search] });
+    const root = createRootRoute({ component: () => <><Outlet /><Toaster /></> });
+    const consent = createRoute({ getParentRoute: () => root, path: "/oauth-consent", component: OAuthConsentPage });
+    const chat = createRoute({ getParentRoute: () => root, path: "/assistant", component: () => <h1>Chat</h1> });
+    const router = createRouter({ routeTree: root.addChildren([consent, chat]), history });
+    vi.spyOn(window.location, "replace").mockImplementation(url => history.replace(String(url)));
+    render(<RouterProvider router={router} />);
+    const button = await screen.findByRole("button", { name: "Allow access" });
+    vi.useFakeTimers();
+    try {
+      send.mockImplementationOnce(async () => {
+        await new Promise(resolve => window.setTimeout(resolve, 5000));
+        return new Response(null, { status: 204, headers: { "X-NyxID-App-Access": id } });
+      }).mockImplementationOnce(async (_, init) => {
+        if (answers) return new Response(null, { status: 204 });
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("left page")));
+        });
+      });
+      await act(async () => { fireEvent.click(button); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(history.location.pathname).toBe("/oauth-consent");
+      expect(screen.queryByText(/on your next call/)).toBeNull();
+      if (!answers) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(2999); });
+        expect(history.location.pathname).toBe("/oauth-consent");
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(history.location.href).toBe("/assistant?c=thread");
+      expect(history.length).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      expect(screen.getByRole("heading", { name: "Chat" })).toBeVisible();
+      const fallback = screen.queryByText("Review app will pick up your access on your next call with your own NyxID sign-in.");
+      if (answers) expect(fallback).toBeNull();
+      else expect(fallback).toBeVisible();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      const repeats = send.mock.calls.filter(([url]) => String(url).endsWith("/retry"));
+      expect(repeats).toHaveLength(1);
+      if (!answers) expect(repeats[0]?.[1]?.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the approval while the open page repeats only the access call", async () => {
+    const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
+    const send = mockDisclosureForApp(false, false, "defaults", false, id);
+    setSearch({ app: "app-id", service: ["one", "two"] });
+    render(<OAuthConsentPage />);
+    const button = await screen.findByRole("button", { name: "Allow access" });
+    vi.useFakeTimers();
+    try {
+      await act(async () => { fireEvent.click(button); });
+      expect(screen.getByText(/Access granted/)).toBeVisible();
+      expect(screen.queryByText(/on your next call/)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(screen.queryByText(/on your next call/)).toBeNull();
+      expect(send.mock.calls.filter(([url]) => String(url).endsWith("/allow"))).toHaveLength(1);
+      const repeats = send.mock.calls.filter(([url]) => String(url).endsWith("/retry"));
+      expect(repeats).toHaveLength(1);
+      expect(JSON.parse(String(repeats[0]?.[1]?.body))).toEqual({ retry_id: id });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("explains the next call only if the app has not picked up access", async () => {
+    const fetch = mockDisclosureForApp(true, false, "defaults", false, "pending");
     setSearch({ app: "app-id" });
     render(<OAuthConsentPage />);
     expect(await screen.findByRole("heading", { name: "Allow access for Review app?" })).toBeVisible();
     expect(screen.getByText("No services are included in this request.")).toBeVisible();
     expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ client_id: "app-id", service_ids: [] });
     await userEvent.click(screen.getByRole("button", { name: "Allow access" }));
-    expect(await screen.findByText("Now make one call with your own NyxID sign-in, or press Create in a workspace. After that your agents can use it too.")).toBeVisible();
+    expect(await screen.findByText("Review app will pick up your access on your next call with your own NyxID sign-in.")).toBeVisible();
   });
 
   it("explains which sign-in ends and how to end surviving keys before replacement", async () => {
@@ -400,7 +475,7 @@ describe("App consent inside NyxID", () => {
   });
 });
 
-function mockDisclosureForApp(empty = false, replaces_all = false, mode = "defaults", failPress = false) {
+function mockDisclosureForApp(empty = false, replaces_all = false, mode = "defaults", failPress = false, access = "ready") {
   useAuthStore.setState({ user: {
     id: "viewer", email: "person@example.com", display_name: null, avatar_url: null,
     email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
@@ -415,6 +490,7 @@ function mockDisclosureForApp(empty = false, replaces_all = false, mode = "defau
       ].slice(mode === "only-extra" ? 1 : 0),
     });
     if (failPress && String(input).endsWith("/allow")) return new Response(null, { status: 409 });
+    if (String(input).endsWith("/allow")) return new Response(null, { status: 204, headers: { "X-NyxID-App-Access": access } });
     return new Response(null, { status: 204 });
   });
 }

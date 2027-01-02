@@ -1282,7 +1282,11 @@ impl CatalogCmaGateway {
             .request(method.clone(), url.clone())
             .timeout(Duration::from_secs(20))
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("X-NyxID-Identity-Token", assertion.as_str());
+            .header(
+                "X-NyxID-Identity-Token",
+                super::proxy_service::sensitive_header_value(assertion.as_str())
+                    .map_err(|_| CmaGatewayError::ConfigurationRequired)?,
+            );
         if service.identity_propagation_mode == "both" {
             for (name, value) in
                 &super::identity_service::build_identity_headers(&principal, &service)
@@ -1504,21 +1508,7 @@ fn catalog_http_error(
 }
 
 fn validated_base(raw: &str) -> CmaResult<Url> {
-    if raw.len() > 2048 {
-        return Err(CmaGatewayError::ConfigurationRequired);
-    }
-    let url = Url::parse(raw).map_err(|_| CmaGatewayError::ConfigurationRequired)?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(CmaGatewayError::ConfigurationRequired);
-    }
-    Ok(url)
+    super::proxy_destination::signed_service_base(raw).ok_or(CmaGatewayError::ConfigurationRequired)
 }
 
 fn endpoint_url(base: &Url, segments: &[&str], cursor: Option<&str>) -> CmaResult<Url> {

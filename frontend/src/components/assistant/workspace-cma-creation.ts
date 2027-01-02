@@ -249,6 +249,7 @@ export function useCreation(board: Board) {
         const pending = last.current;
         const data = await request(client, board, "", progress, {
           method: "POST", headers: { "Idempotency-Key": pending.key }, body,
+          appApproval: Boolean(body.consent_review),
         });
         pending.job = data.job;
         try {

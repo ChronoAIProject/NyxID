@@ -2418,12 +2418,18 @@ pub(crate) async fn creation_consent(
     let private = [(axum::http::header::CACHE_CONTROL, "no-store")];
     if let Some(token) = body.review {
         let actor = AuditActor::from_auth_user(&auth);
-        let row = Box::pin(card::allow_card(
+        let (row, press) = Box::pin(card::allow_card(
             &state, browser, &id, &ack_id, &token, &actor,
         ))
         .await?;
         acknowledgements::audit_decision(&state.db, &actor, &row).await;
-        Ok((private, Json(AcknowledgementResponse::from(row))).into_response())
+        Ok(super::oauth_app_consent::finish(
+            &state,
+            &auth,
+            press,
+            (private, Json(AcknowledgementResponse::from(row))).into_response(),
+        )
+        .await)
     } else {
         let review = Box::pin(card::prepare_card(&state, browser, &id, &ack_id)).await?;
         Ok((private, Json(review)).into_response())

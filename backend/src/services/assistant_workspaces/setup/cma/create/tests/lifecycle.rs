@@ -298,7 +298,7 @@ impl Case {
                 serde_json::from_value(body.clone()).unwrap(),
             ))
         };
-        let (created, view) = post().await.unwrap();
+        let (created, view, _) = post().await.unwrap();
         assert!(created);
         let id = view["job"].as_str().unwrap().to_owned();
         assert_eq!(post().await.unwrap().1["job"], id);

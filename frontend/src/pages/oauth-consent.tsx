@@ -1,5 +1,8 @@
+import { afterPress } from "@/lib/app-access-after-press";
+import { useRouter } from "@tanstack/react-router";
+import { toast } from "sonner";
 import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
-import { ApiError, apiClient } from "@/lib/api-client";
+import { ApiError, apiClient, apiFetch } from "@/lib/api-client";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { MachineGrantConsent } from "@/components/shared/machine-grant-consent";
@@ -233,12 +236,33 @@ function AppConsent({ owner, search }: {
   const [status, setStatus] = useState<
     "ready" | "saving" | "done" | "declined" | "failed" | "unavailable" | "unchanged"
   >("ready");
+  const access = useRef<AbortController | null>(null);
+  const returnBy = useRef(0);
+  const router = useRouter({ warn: false });
+  useEffect(() => () => access.current?.abort(), []);
+  const [delivered, setDelivered] = useState<boolean>();
   const [back] = useState(() => appConsentReturn(document.referrer));
   useEffect(() => {
-    if (!back || (status !== "done" && status !== "declined")) return;
-    const timer = window.setTimeout(() => window.location.replace(back), 1500);
+    if (!back || (status !== "declined" && status !== "done")) return;
+    const delay = status === "declined" ? 1500 : delivered ? 0 : Math.max(0, returnBy.current - Date.now());
+    const timer = window.setTimeout(() => {
+      access.current?.abort();
+      if (status === "done" && !delivered && review && router) {
+        // Keep the explanation visible after the local return without
+        // putting the app name or delivery outcome in the URL or storage.
+        void router.navigate({ href: back, replace: true }).then(() => {
+          if (owner && owner === useAuthStore.getState().user?.id) {
+            toast.info(translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", {
+              app: review.client_name,
+            }), { duration: 10_000 });
+          }
+        });
+      } else {
+        window.location.replace(back);
+      }
+    }, delay);
     return () => window.clearTimeout(timer);
-  }, [back, status]);
+  }, [back, status, delivered, review, owner, router]);
   const app = params.get("app");
   const invalid = window.self !== window.top || !app || params.getAll("app").length !== 1
     || params.getAll("service").length > 40
@@ -285,11 +309,19 @@ function AppConsent({ owner, search }: {
   async function allow() {
     if (!review || emptyReplacement || status !== "ready" || window.self !== window.top) return;
     setStatus("saving");
+    const controller = new AbortController();
+    access.current = controller;
+    returnBy.current = Date.now() + 10_000;
     try {
-      await apiClient<void>("/users/me/app-consent/allow", {
+      const approval = apiFetch("/users/me/app-consent/allow", {
         method: "POST", body: { review: review.review, service_ids: choices },
       });
+      const delivery = afterPress(approval, controller.signal);
+      await approval;
       setStatus("done");
+      void delivery.then(ready => {
+        if (!controller.signal.aborted) setDelivered(ready);
+      });
     } catch {
       setReview(undefined);
       setChoices([]);
@@ -312,7 +344,9 @@ function AppConsent({ owner, search }: {
       ) : status === "done" ? (
         <div role="status" className="space-y-3">
           <p>{translateUi("Access granted. You can go back to what you were doing.")}</p>
-          <p>{translateUi("Now make one call with your own NyxID sign-in, or press Create in a workspace. After that your agents can use it too.")}</p>
+          {delivered === false && review && (
+            <p>{translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", { app: review.client_name })}</p>
+          )}
         </div>
       ) : status === "declined" ? (
         <p role="status">{translateUi("Access declined. You can close this page.")}</p>

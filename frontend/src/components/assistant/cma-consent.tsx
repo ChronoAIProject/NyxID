@@ -104,17 +104,31 @@ function WaitingApproval({ endpoint, generation, login, t }: {
 }) {
   const access = useApproval(endpoint, generation);
   const [state, setState] = useState<"ready" | "busy" | "done" | "error">("ready");
+  const [delivered, setDelivered] = useState<boolean>();
   async function allow() {
     if (!access.consent || state !== "ready") return;
+    setDelivered(undefined);
     setState("busy");
     try {
-      await assistantJson(endpoint, { method: "POST", body: { generation, review: access.consent.review }, reportErrors: false });
+      await assistantJson(endpoint, {
+        method: "POST", appApproval: setDelivered,
+        body: { generation, review: access.consent.review }, reportErrors: false,
+      });
       setState("done");
     } catch {
       setState("error");
     }
   }
-  if (state === "done") return <p role="status">{t("Access granted. You can go back to what you were doing.")}</p>;
+  if (state === "done") return <div role="status" className="space-y-2">
+    <p>{t("Access granted. You can go back to what you were doing.")}</p>
+    {delivered === false && access.consent && (
+      <p>{t("{{app}} will pick up your access on your next call with your own NyxID sign-in.", { app: access.consent.client_name })}</p>
+    )}
+  </div>;
+  // A recorded workspace approval can outlive the optional review offer.
+  if (access.failed && !login) return <p role="status">
+    {t("Preparing your environment. This allocation stays in use while the request is being confirmed.")}
+  </p>;
   if (state === "error" || access.failed) return <div role="alert">
     <p>{t("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
     <Button onClick={() => { setState("ready"); access.refresh(); }}>{t("Refresh")}</Button>

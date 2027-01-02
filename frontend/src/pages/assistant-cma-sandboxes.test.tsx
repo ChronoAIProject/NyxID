@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -6,6 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { appI18n } from "@/i18n";
 import * as assistantClient from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
 import {
@@ -640,12 +642,97 @@ it("renders linked CMA Sandboxes with 0 of 1 NyxID allocation used when no NyxID
   expect(screen.queryByText("Room for your next task")).not.toBeInTheDocument();
 });
 
+function waitingConsent(login?: string) {
+  return cmaSandboxSchema.parse({ ...row, cma_sandbox_id: null, admission_state: "creating",
+    observation_state: "unknown", setup_requirement: {
+      kind: "cma_consent", sandbox_id: row.id, generation: row.generation, ...(login && { login_url: login }),
+    },
+  });
+}
+
+it.each([false, true])("handles a withdrawn review offer while waiting (approved = %s)", async approved => {
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const login = "https://cma.example/auth/login";
+  const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ error: "changed" }, { status: 409 }));
+  try {
+    const view = render(<CmaSandboxCard sandbox={waitingConsent(approved ? undefined : login)} />);
+    await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+    expect(send).toHaveBeenCalledTimes(1);
+    if (approved) {
+      expect(screen.queryByText(/couldn’t verify the services/)).toBeNull();
+      expect(screen.getByText(/Preparing your environment/)).toBeVisible();
+      expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+    } else {
+      expect(screen.getByRole("button", { name: "Refresh" })).toBeVisible();
+      expect(screen.getByRole("link", { name: "Sign in to CMA" })).toHaveAttribute("href", login);
+    }
+    view.unmount();
+  } finally {
+    send.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
+});
+
+const pickupCopy = {
+  en: ["Allow", "Access granted. You can go back to what you were doing.",
+    "CMA will pick up your access on your next call with your own NyxID sign-in."],
+  "zh-CN": ["允许", "授权完成，你可以返回继续刚才的操作。", "你下次用自己的 NyxID 登录身份发起调用时，CMA 会获取这项授权。"],
+  "zh-TW": ["允許", "授權完成，你可以返回繼續剛才的操作。", "你下次用自己的 NyxID 登入身分發出呼叫時，CMA 會取得這項授權。"],
+} as const;
+
+it.each([
+  ["en", "pending", 0], ["zh-CN", "pending", 0], ["zh-TW", "pending", 0],
+  ["en", "exhausted", 5], ["en", "ready", 0], ["en", "delivered", 1],
+] as const)("explains pickup in %s only after an unconfirmed delivery (%s)", async (language, outcome, retries) => {
+  const [label, granted, fallback] = pickupCopy[language];
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  await appI18n.changeLanguage(language);
+  const waiting = waitingConsent();
+  const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
+  const send = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+    client_name: "CMA", scopes: "proxy", review: "proof",
+    services: [{ id: "one", name: "Model", slug: "model" }],
+  }, { headers: { "X-NyxID-App-Access": id } })).mockResolvedValueOnce(new Response(null, {
+    status: 204, headers: { "X-NyxID-App-Access": retries ? id : outcome },
+  })).mockImplementation(async () => new Response(null, {
+    status: outcome === "delivered" ? 204 : 202, headers: { "X-NyxID-App-Access": id },
+  }));
+  try {
+    const view = render(<CmaSandboxCard sandbox={waiting} />);
+    const press = await screen.findByRole("button", { name: label });
+    expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(press); });
+    expect(screen.getByText(granted)).toBeVisible();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(send.mock.calls[1]?.[1]?.body))).toEqual({ generation: 2, review: "proof" });
+    if (retries) {
+      expect(screen.queryByText(fallback)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(76_999); });
+      expect(screen.queryByText(fallback)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    }
+    expect(send.mock.calls.slice(2).map(([url]) => url)).toEqual(
+      Array(retries).fill("/api/v1/users/me/app-consent/retry"));
+    expect(screen.getByText(granted)).toBeVisible();
+    if (outcome === "ready" || outcome === "delivered") expect(screen.queryByText(fallback)).toBeNull();
+    else expect(screen.getByText(fallback)).toBeVisible();
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+    send.mockRestore();
+    useAuthStore.setState({ user: original });
+    await appI18n.changeLanguage("en");
+  }
+});
+
 it.each([true, false])("approves the exact waiting creation from Sandboxes (replacement = %s)", async replaces_all => {
   const original = useAuthStore.getState().user;
   useAuthStore.setState({ user: { id: "owner" } as never });
   const login = "https://cma.example/auth/login";
-  const waiting = cmaSandboxSchema.parse({ ...row, cma_sandbox_id: null, admission_state: "creating",
-    observation_state: "unknown", setup_requirement: { kind: "cma_consent", sandbox_id: row.id, generation: row.generation, login_url: login } });
+  const waiting = waitingConsent(login);
   const send = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({
     client_name: "CMA", scopes: "email openid profile proxy roles", review: "proof", replaces_all,
     services: [{ id: "one", name: "Model", slug: "model", preselected: true, org_name: "Shared team" }],

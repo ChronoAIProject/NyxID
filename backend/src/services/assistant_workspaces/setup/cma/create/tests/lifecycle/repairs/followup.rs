@@ -17,7 +17,7 @@ async fn before_reservation(t: &Case, retry: bool) -> Proposal {
     body["parent"] = view["choices"][0]["parent"].clone();
     body["review"] = view["choices"][0]["review"].clone();
     // Take the lease between durable confirmation and the automatic kick.
-    let (accepted, job) = Box::pin(record_confirmation(
+    let (accepted, job, _) = Box::pin(record_confirmation(
         &t.state,
         t.p,
         &Uuid::new_v4().to_string(),

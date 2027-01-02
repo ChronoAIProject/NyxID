@@ -4,14 +4,14 @@ use crate::{
     mw::auth::AuthUser,
     services::{
         audit_service::AuditActor,
-        oauth_app_consent::{Browser, page},
+        oauth_app_consent::{Browser, after_press::Press, page},
     },
 };
 use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 
@@ -78,8 +78,8 @@ pub(crate) async fn allow(
     auth: AuthUser,
     headers: HeaderMap,
     Json(body): Json<Decision>,
-) -> AppResult<StatusCode> {
-    page::allow(
+) -> AppResult<Response> {
+    let press = page::allow(
         &state,
         browser(&state, &auth, &headers)?,
         &body.review,
@@ -87,7 +87,51 @@ pub(crate) async fn allow(
         &AuditActor::from_auth_user(&auth),
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(finish(&state, &auth, press, StatusCode::NO_CONTENT.into_response()).await)
+}
+
+pub(crate) const ACCESS_HEADER: &str = "x-nyxid-app-access";
+
+fn with_access(mut response: Response, outcome: String) -> Response {
+    if let Ok(mut value) = outcome.parse::<axum::http::HeaderValue>() {
+        value.set_sensitive(true);
+        response.headers_mut().insert(ACCESS_HEADER, value);
+    }
+    crate::mw::browser_cookies::private_response(response)
+}
+
+pub(crate) async fn finish(
+    state: &AppState,
+    auth: &AuthUser,
+    press: Press,
+    response: Response,
+) -> Response {
+    with_access(response, Box::pin(press.notify(state, auth)).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Retry {
+    retry_id: uuid::Uuid,
+}
+
+pub(crate) async fn retry(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Json(body): Json<Retry>,
+) -> AppResult<Response> {
+    let browser = browser(&state, &auth, &headers)?;
+    let outcome = match Press::take(&state.db, browser, body.retry_id).await {
+        Ok(press) => Box::pin(press.notify(&state, &auth)).await,
+        Err(_) => "pending".into(),
+    };
+    let status = if outcome == "ready" {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok(with_access(status.into_response(), outcome))
 }
 
 #[cfg(test)]

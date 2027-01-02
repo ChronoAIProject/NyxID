@@ -804,6 +804,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::oauth_app_consent::allow),
         )
         .route(
+            "/me/app-consent/retry",
+            post(handlers::oauth_app_consent::retry),
+        )
+        .route(
             "/me/oauth-machine-consent-requests",
             post(handlers::oauth::prepare_machine_consent),
         )

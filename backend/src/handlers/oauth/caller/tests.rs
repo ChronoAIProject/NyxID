@@ -574,6 +574,50 @@ async fn client_and_replica_switches_and_subject_errors_are_disjoint() {
 }
 
 #[tokio::test]
+async fn an_empty_request_tells_an_app_whether_the_exchange_is_offered() {
+    let t = Box::pin(Case::new()).await;
+    let ask = || t.send("POST", CREATE, t.headers(None, "POST", CREATE), json!({}));
+    assert_eq!(read(ask().await, 400).await["error"], "invalid_request");
+    let clients = t.f.db.collection::<Document>(oauth_client::COLLECTION_NAME);
+    for update in [
+        doc! {"client_key_renewal_enabled":false},
+        doc! {"caller_service_id":null,"client_key_renewal_enabled":true},
+    ] {
+        clients
+            .update_one(doc! {"_id":&t.f.client.id}, doc! {"$set":update})
+            .await
+            .unwrap();
+        assert_eq!(
+            read(ask().await, 403).await["error"],
+            "exchange_not_allowed"
+        );
+    }
+    clients
+        .replace_one(
+            doc! {"_id":&t.f.client.id},
+            bson::to_document(&t.f.client).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read(ask().await, 400).await["error"], "invalid_request");
+    let other = readiness::overlapping_test_replica(&t.f.db).await;
+    readiness::remove_test_replica_capability(&t.f.db, &other, readiness::CALLER_BINDINGS).await;
+    assert_eq!(
+        read(ask().await, 403).await["error"],
+        "exchange_not_allowed"
+    );
+    assert_eq!(
+        t.f.db
+            .collection::<Document>(bindings::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_live_sign_in_and_this_clients_token_are_personal_but_another_app_and_derivatives_are_not()
  {
     let t = Box::pin(Case::new()).await;
