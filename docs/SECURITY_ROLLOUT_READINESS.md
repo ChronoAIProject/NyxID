@@ -317,6 +317,44 @@ verified, including the database-clock purge grace of two minutes and TTL lag.
 Keep the receipt indexes available during recovery. D16 defines the
 [saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
+### Caller binding settings
+
+Selecting a service or changing the idle limit to a nondefault value in
+[caller binding settings](OIDC.md#caller-binding-settings) requires recorded
+activation and support for `oauth:caller-bindings-v1` on every serving
+replica. Keeping the same settings, clearing the service and restoring the
+7-day default work during a mixed deployment. Older servers may accept
+an update and ignore the two fields. Read back both `caller_service_id`
+and `binding_idle_days` from an updated server after every change.
+Confirm the saved values before continuing.
+
+Before selecting the service, enable client key renewal and verify both
+capabilities across the fleet. Every receiving server must accept both
+`owner_turn` and `owner_session` in signed identities. Deploy and verify
+the `/oauth-consent?app=…` page before activation. Selecting the service
+enables the new identity fields immediately.
+
+To roll back, follow these steps in order.
+
+1. Stop new issuance, clear the service, restore the 7-day default, disable
+   renewal and drain in-flight requests. Read back the settings. End the
+   remaining app keys.
+2. Wait out the last token's full five-minute lifetime plus the allowed
+   clock difference (60 seconds by default). Measure from the last possible
+   issuance, including in-flight exchanges. Neither count tracks issued tokens.
+3. Read `GET /api/v1/admin/oauth-clients/{client_id}/consents` as an admin.
+   Require both `live_caller_bindings` and `active_app_keys` to be zero.
+   An unavailable read cannot establish this.
+4. Only after the wait and the zero counts may older servers return to
+   service, subject to the additional rollback requirements below.
+
+The counts include handles within their time window even during a
+temporary suspension, keys within 90 days of expiry that can still be
+renewed, and admitted creations and renewals. A successful issuance
+replaces its pending count with a key atomically. After interruption the
+pending count may remain for five minutes plus TTL cleanup. Wait for it
+to clear. Follow the additional server rollback requirements below.
+
 ### OAuth client keys
 
 Turning on [client key renewal](OIDC.md#client-keys) for a confidential

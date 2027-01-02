@@ -695,6 +695,39 @@ const ALLOWLIST: &[Verifier] = &[
         "token_type refresh and jti equal to the binding's refresh_token_jti; callers \
          load the live binding and reject a revoked stored refresh token",
     ),
+    v(
+        "services/oauth_broker_service/caller/subject.rs",
+        "access",
+        "verify_token",
+        1,
+        "a person's own sign-in or the app's own access token at POST /oauth/bindings",
+        "kid-selected key, issuer and audience; token_type access; sender-bound, \
+         delegated, relay and service-account tokens and another app's token refused; \
+         active person; oauth_token_authority_service::validate_access (consent \
+         revision, source session; outage -> 503); the issuing transaction reads the \
+         live session with its MFA state, or the exact consent revision, again",
+    ),
+    v(
+        "services/oauth_broker_service/caller/subject.rs",
+        "identity",
+        "decoding_key",
+        1,
+        "60-second signed service identity of the app's own catalog service at POST \
+         /oauth/bindings",
+        "RS256 key selected by kid; an unknown or missing kid is refused",
+    ),
+    v(
+        "services/oauth_broker_service/caller/subject.rs",
+        "identity",
+        "jsonwebtoken::decode",
+        1,
+        "60-second signed service identity of the app's own catalog service at POST \
+         /oauth/bindings",
+        "issuer and audience of exactly that active service, zero leeway, 60-second \
+         lifetime; the issuing transaction reads the service, the active person and \
+         the live session or owner turn with its key again and spends the jti once; \
+         outage -> 503",
+    ),
     // Relay and callback receivers.
     v(
         "handlers/channel_relay.rs",

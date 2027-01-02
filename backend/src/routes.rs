@@ -1941,11 +1941,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/browser-sso/status", post(handlers::browser_sso::status))
         .route(
             "/bindings",
-            get(handlers::oauth::list_bindings_by_external_subject),
+            get(handlers::oauth::list_bindings_by_external_subject)
+                .post(handlers::oauth::caller::create),
         )
         .route(
             "/bindings/{binding_id}",
-            get(handlers::oauth::get_binding).delete(handlers::oauth::delete_binding),
+            get(handlers::oauth::get_binding).delete(handlers::oauth::caller::delete),
         )
         .route(
             "/userinfo",
