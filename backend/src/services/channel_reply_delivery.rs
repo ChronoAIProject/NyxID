@@ -362,17 +362,16 @@ pub async fn send_parts(
         let sent = Box::pin(async {
             super::ownership_transfer_service::require_current_bot(db, bot).await?;
             let now = bson::DateTime::now();
-            if db
+            let key = db
                 .collection::<bson::Document>(crate::models::api_key::COLLECTION_NAME)
                 .find_one(doc! {"_id": attributed_key, "is_active": true,
                 "$or": [{"expires_at": bson::Bson::Null}, {"expires_at": {"$gt": now}}]})
+                .projection(doc! {"user_id":1,"client_ownership.client_id":1})
                 .await?
-                .is_none()
-            {
-                return Err(AppError::Unauthorized(
-                    "Reply authority is no longer active".into(),
-                ));
-            }
+                .ok_or_else(|| {
+                    AppError::Unauthorized("Reply authority is no longer active".into())
+                })?;
+            crate::services::key_service::client_keys::require_current(db, &key).await?;
             delivery.attempting(db, index).await?;
             if original.guest_relay.is_some() {
                 use crate::models::channel_conversation::{COLLECTION_NAME, ChannelConversation};

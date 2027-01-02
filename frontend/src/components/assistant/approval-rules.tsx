@@ -1,3 +1,4 @@
+import { canAddApprovalKey } from "@/lib/approval-policies";
 import { StoredApprovalPolicyDialog } from "./stored-approval-policy-dialog";
 import { ApprovalTelegramSetup } from "./approval-telegram-setup";
 import { useEffect, useId, useMemo, useState, type KeyboardEvent } from "react";
@@ -936,7 +937,7 @@ export function ProtectionSetupDialog({
                                             !rulesReady ||
                                             taken ||
                                             (!checked &&
-                                              draft.keyIds.length >= 20)
+                                              !canAddApprovalKey(draft.keyIds, key.id, keys))
                                           }
                                           onCheckedChange={(next) =>
                                             setEdited(

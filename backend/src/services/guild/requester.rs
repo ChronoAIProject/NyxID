@@ -42,6 +42,8 @@ mod delivery;
 pub(crate) mod goals;
 mod outgoing;
 mod part;
+mod revisions;
+pub(super) use revisions::reconcile_list;
 mod render;
 mod store;
 #[cfg(test)]
@@ -86,7 +88,7 @@ use uuid::Uuid;
 
 pub(super) use access::department_member;
 pub(crate) use access::report_only;
-pub(crate) use children::Batch;
+pub(crate) use children::{Batch, carry};
 pub(super) use children::{actionable, consume, resume};
 pub(crate) use delivery::{Admission, admit, before_publish, check_turn, settled, steering};
 pub(super) use render::directed;
@@ -103,6 +105,18 @@ fn deferred() -> AppError {
 pub(crate) async fn live(db: &Database) -> AppResult<bool> {
     registration::capability_ready(db, super::LIVE_READINESS).await
 }
+async fn ready_parts(db: &Database) -> AppResult<bool> {
+    #[cfg(test)]
+    if registration::TEST_READY.try_with(|_| ()).is_ok() {
+        return Ok(true);
+    }
+    crate::services::security_readiness_service::require_with_optional(
+        db,
+        super::REQUESTER_READINESS,
+        super::PART_REVISIONS_READINESS,
+    )
+    .await
+}
 async fn ready(db: &Database) -> AppResult<()> {
     #[cfg(test)]
     if registration::TEST_READY.try_with(|_| ()).is_ok() {
@@ -114,7 +128,12 @@ async fn ready(db: &Database) -> AppResult<()> {
 
 pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &dyn worker::Engine) {
     let work = async {
-        ready(db).await?;
+        let revisions = if row.parent.is_some() && row.communication.is_none() {
+            ready_parts(db).await?
+        } else {
+            ready(db).await?;
+            false
+        };
         if row.communication.is_some() {
             if !live(db).await? {
                 return Err(deferred());
@@ -131,7 +150,7 @@ pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &d
                 .await
                 .map(|(retry, _)| retry);
         }
-        Box::pin(delivery::process(state, db, &row, engine)).await
+        Box::pin(delivery::process(state, db, &row, engine, revisions)).await
     };
     let renew = async {
         loop {

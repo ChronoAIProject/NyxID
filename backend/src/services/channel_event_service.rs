@@ -449,6 +449,7 @@ async fn prepare_device_event(
         .find_one(doc! { "_id": api_key_id, "is_active": true })
         .await?
         .ok_or_else(|| AppError::NotFound("API key not found".to_string()))?;
+    super::key_service::client_keys::require_current(db, &retained.key).await?;
     retained.require_broad_access(db).await?;
     let api_key = retained.key;
     let callback_url = api_key.callback_url.clone().ok_or_else(|| {
@@ -859,6 +860,7 @@ mod tests {
             is_active: true,
             created_at: Utc::now(),
             rotation_predecessor_id: None,
+            client_ownership: None,
             machine_external_grants_present: false,
             state_version: 1,
             updated_at: Some(Utc::now()),

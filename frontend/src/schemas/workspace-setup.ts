@@ -8,7 +8,7 @@ export const tools = z.enum(["off", "read", "read_and_create"]);
 export type Assignment = z.infer<typeof assignment>;
 const id = z.string().min(1);
 const named = z.object({ id, name: z.string() });
-const kind = z.enum(["nyxbot", "specialist", "new_specialist", "connected", "cma"]);
+const kind = z.enum(["nyxbot", "specialist", "new_specialist", "connected", "cma", "workspace_agent"]);
 const ref = z.string().regex(/^[A-Za-z0-9_-]{1,40}$/);
 const version = z.number().int().positive();
 
@@ -70,12 +70,18 @@ export const inventory = resources.extend({
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({
-  open: z.boolean().optional(), ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
+  open: z.boolean().optional(), ref, kind, organization, name: id.nullable(), job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
+  owner: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("you") }),
+    z.object({ type: z.literal("member"), name: id.optional() }),
+    z.object({ type: z.literal("workspace") }),
+  ]).optional(),
   appointment: z.object({ replaces: id.nullable(), replaces_unnamed: z.literal(true).optional() }).optional(),
   department: named.optional(), assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
-});
+}).refine(row => row.name || (row.kind === "workspace_agent" && row.id))
+  .transform(row => ({ ...row, name: row.name ?? row.id! }));
 const progress = z.object({
   removal_review: id.optional(), coordinator_unavailable: z.boolean().optional(), coordinator_missing: z.boolean().optional(),
   suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
@@ -85,7 +91,7 @@ const progress = z.object({
     live_coordinator: z.boolean().optional(), share_pending: z.boolean().optional(),
     active_share: z.object({ access: assignment, tools }).optional(),
     computer_agent: z.string().regex(/^agt_[0-7][0-9a-hjkmnp-tv-z]{25}$/).optional(),
-    kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","department_membership","hire_ready","department","coordinator","limits","goal"]),
+    kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","workspace_agent","department_membership","hire_ready","department","coordinator","limits","goal"]),
     index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),
     reason: z.enum(["removed","unknown","limit","changed","access","conflict","prefix_taken","publishing","unavailable","cma_waiting","cma_paused"]).or(z.templateLiteral(["limit_", z.string()])).nullish(),
   })).max(131),
@@ -140,8 +146,15 @@ export const proposal = reference.extend({
       (!card.progress?.workspace_id || card.progress.workspace_id === card.plan.workspace_id) &&
       card.plan.agents.every((a, i) => {
         const row = card.agents[i];
-        if (!row || row.kind !== a.kind || a.ref !== row.ref || row.job !== a.job || row.organization ||
-            row.payer !== card.payer || !a.access || row.access !== a.access) return false;
+        if (!row || row.kind !== a.kind || a.ref !== row.ref || row.job !== a.job || row.organization) return false;
+        if (a.kind === "workspace_agent") {
+          return a.ref === card.plan.coordinator && !!row.appointment && !!a.id && a.id === row.id &&
+            /^agt_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(a.id) && (row.payer === card.payer || row.payer === "agent_owner") &&
+            !a.name && !a.department_id && !a.access && !a.tools && !a.mode && !a.model &&
+            !a.services.length && !a.skill_ids.length && !a.machine_ids.length &&
+            !row.department && !row.access && !row.sharing && !row.mode && !row.model && !row.assigners.length;
+        }
+        if (row.payer !== card.payer || !a.access || row.access !== a.access) return false;
         const fresh = a.kind === "new_specialist" && !a.id && row.id === null && a.name === row.name;
         if (a.ref === card.plan.coordinator) {
           return !!row.appointment && !row.department && !a.department_id && !a.tools &&
@@ -156,7 +169,7 @@ export const proposal = reference.extend({
   if (card.confirm_team && (!card.prepared_by ||
     !card.agents.every(a => a.id && (a.kind === "nyxbot" || a.kind === "connected")))) return false;
   return !card.can_return && !!card.plan.name && !!card.plan.key_prefix && refs.has(card.plan.coordinator) &&
-    card.plan.agents.every(a => !a.department_id && !a.tools) && card.agents.every(a => !a.appointment) &&
+    card.plan.agents.every(a => a.kind !== "workspace_agent" && !a.department_id && !a.tools) && card.agents.every(a => !a.appointment) &&
     card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&
     card.plan.agents.every(a => card.agents.some(row => row.ref === a.ref && row.kind === a.kind &&
       row.id === (a.id ?? null) && row.job === a.job &&

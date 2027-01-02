@@ -19,6 +19,38 @@ impl Write for HoldTrace {
 }
 
 impl HoldTrace {
+    pub(in crate::services::billing::sandbox_runtime::tests) fn assert_debit_transitions(
+        &self,
+        reason: &str,
+    ) {
+        let bytes = self.0.lock().unwrap();
+        let transitions: Vec<_> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| {
+                matches!(
+                    line["fields"]["message"].as_str(),
+                    Some("Sandbox debit paused" | "Sandbox debit resumed")
+                )
+            })
+            .map(|line| (line["level"].clone(), line["fields"].clone()))
+            .collect();
+        assert_eq!(
+            transitions,
+            [
+                (
+                    serde_json::json!("ERROR"),
+                    serde_json::json!({"message":"Sandbox debit paused","reason":reason})
+                ),
+                (
+                    serde_json::json!("INFO"),
+                    serde_json::json!({"message":"Sandbox debit resumed"})
+                ),
+            ]
+        );
+    }
+
     pub(in crate::services::billing::sandbox_runtime::tests) fn subscriber(
         &self,
     ) -> impl tracing::Subscriber + Send + Sync + 'static {

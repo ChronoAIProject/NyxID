@@ -5,7 +5,7 @@ use crate::{
         security_capability_activation::COLLECTION_NAME as ROLLOUTS,
     },
     services::{
-        billing::sandbox_usage::{self, Config, Error, fleet::CAPABILITY, validation},
+        billing::sandbox_usage::{self, Config, fleet::CAPABILITY, validation},
         security_readiness_service as readiness,
     },
 };
@@ -27,7 +27,7 @@ async fn raw_usage_defaults_off_without_workers_or_provider_requests() {
         lago,
     ));
 
-    billing.prepare_sandbox_usage_debit().await.unwrap();
+    billing.check_sandbox_usage_debit().await.unwrap();
     assert!(validation::spawn(&f.db, &config).is_none());
     assert!(!config.sandbox_usage.debit_enabled());
     assert!(server.received_requests().await.unwrap().is_empty());
@@ -54,7 +54,7 @@ async fn first_debit_starts_ten_minutes_after_activation_before_the_receiver() {
     let mut f = fixture("sandbox_first_debit").await;
     Arc::make_mut(&mut f.billing.config).sandbox_usage =
         Config::test_ingest(raw_custody::NAMESPACE);
-    f.billing.prepare_sandbox_usage_debit().await.unwrap();
+    f.billing.check_sandbox_usage_debit().await.unwrap();
     readiness::ready_test_replica(&f.db).await;
     readiness::stop_test_replica(&f.db).await;
     set_activation_lead(&f, 600_000).await;
@@ -62,7 +62,7 @@ async fn first_debit_starts_ten_minutes_after_activation_before_the_receiver() {
     raw_finance::setup_epoch(&f, &Uuid::new_v4().to_string(), &"a".repeat(64)).await;
 
     Arc::make_mut(&mut f.billing.config).sandbox_usage.debit = true;
-    f.billing.prepare_sandbox_usage_debit().await.unwrap();
+    f.billing.check_sandbox_usage_debit().await.unwrap();
     assert_eq!(f.provider.wallet_checks.load(Ordering::SeqCst), 1);
     let (f, router, token) = standing::configure(f).await;
     let path = format!("/standing/{}", f.owner);
@@ -95,26 +95,30 @@ async fn debit_start_requires_activation_and_checks_the_first_epoch_across_produ
 
     let before = SettlementState::capture(&f).await;
     set_activation_lead(&f, 599_999).await;
-    assert!(matches!(
-        billing.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        billing.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry(
+            "fleet activation or epoch cutoff"
+        ))
+    );
     assert_eq!(f.provider.wallet_checks.load(Ordering::SeqCst), 0);
 
     // The same timeline passes at equality. Removing only the v5 record
-    // must refuse the next start before a second provider check.
+    // must block debit before a second provider check.
     set_activation_lead(&f, 600_000).await;
-    billing.prepare_sandbox_usage_debit().await.unwrap();
+    billing.check_sandbox_usage_debit().await.unwrap();
     let removed =
         f.db.collection::<Document>(ROLLOUTS)
             .delete_one(doc! {"capability":CAPABILITY})
             .await
             .unwrap();
     assert_eq!(removed.deleted_count, 1);
-    assert!(matches!(
-        billing.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        billing.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry(
+            "fleet activation or epoch cutoff"
+        ))
+    );
     assert_eq!(f.provider.wallet_checks.load(Ordering::SeqCst), 1);
     before.assert_unchanged(&f).await;
     f.db.drop().await.unwrap();
@@ -130,16 +134,18 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
     let original = SettlementState::capture(&f).await;
     let disabled =
         BillingService::new_with_lago(f.db.clone(), Arc::new(config.clone()), lago.clone());
-    disabled.prepare_sandbox_usage_debit().await.unwrap();
+    disabled.check_sandbox_usage_debit().await.unwrap();
     original.assert_unchanged(&f).await;
 
     config.sandbox_usage.debit = true;
     select_payer(&f).await;
     let enabled = BillingService::new_with_lago(f.db.clone(), Arc::new(config), lago);
-    assert!(matches!(
-        enabled.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        enabled.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry(
+            "effective policy or payer"
+        ))
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
     original.assert_unchanged(&f).await;
 
@@ -170,10 +176,10 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         .expect(1)
         .mount_as_scoped(&server)
         .await;
-    assert!(matches!(
-        enabled.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        enabled.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry("provider wallet"))
+    );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     original.assert_unchanged(&f).await;
     drop(wrong_currency);
@@ -231,7 +237,7 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         .expect(1)
         .mount_as_scoped(&server)
         .await;
-    enabled.prepare_sandbox_usage_debit().await.unwrap();
+    enabled.check_sandbox_usage_debit().await.unwrap();
     original.assert_unchanged(&f).await;
     drop(exact);
 
@@ -242,10 +248,10 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         .expect(1)
         .mount(&server)
         .await;
-    assert!(matches!(
-        enabled.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        enabled.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry("provider prices"))
+    );
     original.assert_unchanged(&f).await;
     let changed_card = super::super::super::sandbox_rates::effective(&f.db, Utc::now())
         .await

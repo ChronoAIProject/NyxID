@@ -167,6 +167,7 @@ pub async fn insights(
         .max_time(Duration::from_secs(3))
         .await?.try_collect().await?;
     let keys_truncated = keys.len() > KEY_LIMIT;
+    crate::services::key_service::client_keys::retain_current(db, &mut keys, None).await?;
     keys.truncate(KEY_LIMIT);
     let ids: Vec<_> = visible.iter().map(|s| s.id.as_str()).collect();
     let key_ids: Vec<_> = keys.iter().map(|k| k.id.as_str()).collect();

@@ -1761,6 +1761,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_sandbox_settings::get).put(handlers::admin_sandbox_settings::put),
         )
         .route(
+            "/billing/services/{id}/sandbox/policies",
+            get(handlers::admin_sandbox_policies::list)
+                .post(handlers::admin_sandbox_policies::publish),
+        )
+        .route(
+            "/billing/services/{id}/sandbox/policies/preview",
+            post(handlers::admin_sandbox_policies::preview),
+        )
+        .route(
             "/billing/services/{id}",
             get(handlers::admin_billing::get_service)
                 .put(handlers::admin_billing::update_service_billing),
@@ -1947,6 +1956,19 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/organization-memberships",
             post(handlers::oauth::organization_memberships)
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/client-keys", post(handlers::oauth::client_keys::create))
+        .route(
+            "/client-keys/{key_id}/renew",
+            post(handlers::oauth::client_keys::renew),
+        )
+        .route(
+            "/client-keys/{key_id}/confirm",
+            post(handlers::oauth::client_keys::confirm),
+        )
+        .route(
+            "/client-keys/{key_id}",
+            axum::routing::delete(handlers::oauth::client_keys::end),
         )
         .route("/introspect", post(handlers::oauth::introspect))
         .route("/revoke", post(handlers::oauth::revoke));

@@ -112,11 +112,13 @@ pub(super) async fn read(
     let request: retained::ReadRequest = match serde_json::from_value(arguments.clone()) {
         Ok(value) => value,
         Err(_) => {
-            return tool_result(
-                id,
-                "Use ref and a zero-based nonnegative integer part",
-                true,
+            let general = "Use ref and a zero-based nonnegative integer part";
+            let message = crate::services::assistant_team_tools::argument_message(
+                general,
+                arguments,
+                &retained::definition().input_schema,
             );
+            return tool_result(id, message.as_deref().unwrap_or(general), true);
         }
     };
     match retained::read_with_outcome(

@@ -1,6 +1,7 @@
 //! Schedule one fact at a time, then atomically apply its validated metrics.
 use chrono::Utc;
 use mongodb::{ClientSession, Database, bson::doc};
+use tokio::time::Instant;
 
 use crate::{
     models::{
@@ -42,7 +43,7 @@ pub(in crate::services::billing) async fn debit_payer(
     db: &Database,
     service: &str,
     mut tx: Option<&mut ClientSession>,
-) -> Result<String, Error> {
+) -> Result<Option<String>, Error> {
     require_policy(
         db,
         service,
@@ -61,45 +62,124 @@ async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
     Ok(())
 }
 
+/// The check asks the provider, so an outage must not bring it back every pass.
+pub(in crate::services::billing) const DEBIT_RECHECK: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+pub(in crate::services::billing) enum DebitCheck {
+    Configuration,
+    Retry(&'static str),
+}
+
 impl BillingService {
     pub(crate) async fn prepare_sandbox_usage_debit(&self) -> Result<(), Error> {
+        match self.check_sandbox_usage_debit().await {
+            Ok(()) => Ok(()),
+            Err(DebitCheck::Configuration) => Err(Error::Unavailable),
+            Err(DebitCheck::Retry(reason)) => {
+                self.pause_sandbox_debit();
+                tracing::error!(reason = reason, "Sandbox debit paused");
+                Ok(())
+            }
+        }
+    }
+
+    fn pause_sandbox_debit(&self) {
+        *self.sandbox_debit_retry.lock().unwrap() = Some(Instant::now() + DEBIT_RECHECK);
+    }
+
+    /// One deadline shared by all application passes in this process. After
+    /// startup succeeds, each fact still needs its own live proof.
+    pub(in crate::services::billing) async fn sandbox_debit_ready(&self) -> bool {
+        let next = *self.sandbox_debit_retry.lock().unwrap();
+        let Some(next) = next else { return true };
+        if Instant::now() < next {
+            return false;
+        }
+        // Only the leased worker gets here, so one check runs at a time. The
+        // lock is free meanwhile, other billing work goes on.
+        if self.check_sandbox_usage_debit().await.is_err() {
+            self.pause_sandbox_debit();
+            return false;
+        }
+        *self.sandbox_debit_retry.lock().unwrap() = None;
+        tracing::info!("Sandbox debit resumed");
+        true
+    }
+
+    pub(in crate::services::billing) async fn check_sandbox_usage_debit(
+        &self,
+    ) -> Result<(), DebitCheck> {
+        use DebitCheck::{Configuration, Retry};
         if !self.config.sandbox_usage.debit {
             return Ok(());
         }
-        super::schema::require_ready(&self.db).await?;
-        exact_migration::require_ready(&self.db).await?;
-        let service = sandbox_settings::resolve_service(&self.db).await?;
-        let namespace = self.config.sandbox_usage.namespace()?;
-        let payer = debit_payer(&self.db, &service.id, None).await?;
+        let namespace = self
+            .config
+            .sandbox_usage
+            .namespace()
+            .map_err(|_| Configuration)?;
+        let lago = self
+            .lago
+            .as_deref()
+            .filter(|_| !self.config.billing_fail_closed)
+            .ok_or(Configuration)?;
+        super::schema::require_ready(&self.db)
+            .await
+            .map_err(|_| Retry("usage schema"))?;
+        exact_migration::require_ready(&self.db)
+            .await
+            .map_err(|_| Retry("exact accounting"))?;
+        let service = sandbox_settings::resolve_service(&self.db)
+            .await
+            .map_err(|_| Retry("catalog service"))?;
+        let payer = debit_payer(&self.db, &service.id, None)
+            .await
+            .map_err(|_| Retry("effective policy or payer"))?
+            .ok_or(Retry("payer selection or low limit"))?;
         let db = durable_database(&self.db);
-        let epoch = epoch::readiness_sample(&db, &service.id, namespace, &payer).await?;
-        let card = sandbox_rates::effective(&self.db, Utc::now()).await?;
-        if self.config.billing_fail_closed
-            || self.lago.is_none()
-            || card.sync_status != crate::models::service_billing::PricingSyncStatus::Synced
+        let epoch = epoch::readiness_sample(&db, &service.id, namespace, &payer)
+            .await
+            .map_err(|_| Retry("fleet activation or epoch cutoff"))?;
+        let card = sandbox_rates::effective(&self.db, Utc::now())
+            .await
+            .map_err(|_| Retry("rate card"))?;
+        if card.sync_status != crate::models::service_billing::PricingSyncStatus::Synced
             || card.plan_code != self.config.lago_plan_code
         {
-            return Err(Error::Unavailable);
+            return Err(Retry("rate card sync or plan"));
         }
-        let policy = require_policy(&self.db, &service.id, epoch.effective_at_ms, None).await?;
+        let policy = require_policy(&self.db, &service.id, epoch.effective_at_ms, None)
+            .await
+            .map_err(|_| Retry("prepaid policy at cutoff"))?;
         policy
             .require_selected(&self.db, &epoch.account_ref, None)
-            .await?;
+            .await
+            .map_err(|_| Retry("payer or buffer recheck"))?;
         let wallet = self
             .db
             .collection::<BillingWallet>(WALLETS)
             .find_one(doc! {"owner_id":&epoch.account_ref})
-            .await?
-            .ok_or(Error::Unavailable)?;
-        let target = provider::target(&wallet, &self.config.lago_plan_code)?;
-        let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
-        provider::verify_wallet(lago, &target).await?;
-        provider::verify_card(&self.db, lago, &target, &card).await?;
+            .await
+            .map_err(|_| Retry("wallet"))?
+            .ok_or(Retry("wallet"))?;
+        let target = provider::target(&wallet, &self.config.lago_plan_code)
+            .map_err(|_| Retry("wallet configuration"))?;
+        provider::verify_wallet(lago, &target)
+            .await
+            .map_err(|_| Retry("provider wallet"))?;
+        provider::verify_card(&self.db, lago, &target, &card)
+            .await
+            .map_err(|_| Retry("provider prices"))?;
         Ok(())
     }
 
     #[cfg(test)]
     pub(in crate::services::billing) async fn apply_sandbox_usage(&self) -> Result<bool, Error> {
+        if !self.sandbox_debit_ready().await {
+            return Ok(false);
+        }
         self.apply_sandbox_usage_in_pass(&mut ApplicationPass::default())
             .await
     }

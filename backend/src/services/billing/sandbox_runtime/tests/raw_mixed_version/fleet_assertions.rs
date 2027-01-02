@@ -42,7 +42,7 @@ pub(super) async fn assert_held(
 ) {
     make_fact_due(f, event_id).await;
     let readiness = report(&f.db, fleet::CAPABILITY).await.unwrap();
-    assert!(!(readiness.ready && readiness.activated), "{label}");
+    assert!(!readiness.raw_finance_ready(), "{label}");
     assert!(
         matches!(
             billing.apply_sandbox_usage().await,

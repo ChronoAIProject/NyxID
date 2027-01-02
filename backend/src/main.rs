@@ -1298,7 +1298,7 @@ async fn server_run(cli: Cli) {
     billing
         .prepare_sandbox_usage_debit()
         .await
-        .expect("Sandbox usage debit prerequisites are not ready");
+        .expect("Invalid Sandbox debit configuration");
     let broker_policy_verified_at = tokio::time::Instant::now();
     let broker_policy = services::platform_settings_service::load_broker_policy(&db, &config)
         .await
@@ -1926,6 +1926,7 @@ async fn server_run(cli: Cli) {
     let telemetry_for_expiry = state.telemetry.clone();
     let expiry_interval_secs = config.approval_expiry_interval_secs;
     services::shutdown::process().spawn_recurring(DbJob::Approvals, async move {
+        let mut after = String::new();
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(expiry_interval_secs));
         // Prevent rapid-fire catch-up sweeps when a tick is delayed (e.g. under
@@ -1948,6 +1949,18 @@ async fn server_run(cli: Cli) {
             .await
             {
                 tracing::warn!("Approval expiry task error: {e}");
+            }
+            if services::key_service::client_keys::expire_overlaps(&db_for_expiry)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Client key overlap cleanup will retry");
+            }
+            if services::key_service::client_keys::clean_withdrawn(&db_for_expiry, &mut after)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Withdrawn client key cleanup will retry");
             }
         }
     });

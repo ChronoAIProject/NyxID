@@ -644,6 +644,9 @@ impl Remote {
             if !query.contains("cursor=parts") {
                 return Json(json!({"items":[],"next_cursor":"parts"})).into_response();
             }
+            if let Some(page) = self.ask_data.lock().unwrap().get(&format!("{path}/parts")) {
+                return Json(page.clone()).into_response();
+            }
             let mut child = work();
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));
@@ -1054,6 +1057,8 @@ pub(in crate::services::guild) struct Driver {
     pub(in crate::services::guild) guidance: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
     pub(in crate::services::guild) steers: AtomicUsize,
+    finish_before_dispatch: Mutex<Option<AssistantConversation>>,
+    restart_before_correction: Mutex<Option<Value>>,
     check_discussion: Option<(bool, String)>,
     started: tokio::sync::Notify,
     steered: tokio::sync::Notify,
@@ -1142,6 +1147,12 @@ impl Engine for Driver {
         )
         .await?;
         if let steering::Admission::Dispatch(m) = receipt {
+            let finish = self.finish_before_dispatch.lock().unwrap().take();
+            if let Some(thread) = finish {
+                Box::pin(modes::finish_model(&state.db, &thread, "Waiting")).await;
+                steering::requester_before_dispatch(&state.db, &m).await?;
+                panic!("settled execution should reject the post-reservation read");
+            }
             self.guidance.lock().unwrap().push(text);
             assert_eq!(m.role, "event");
             assert!(m.author.is_none());
@@ -1168,6 +1179,12 @@ impl Engine for Driver {
             .or_else(|| claim.part_notice.map(str::to_owned));
         start.title = Some("Workspace task".into());
         start.text = text;
+        if claim.correction() {
+            let restart = self.restart_before_correction.lock().unwrap().take();
+            if let Some(event) = restart {
+                Box::pin(push(state, 12, "work_item.moved", event)).await;
+            }
+        }
         start.guild = Some(crate::services::guild::Start::Worker(Box::new(claim)));
         let thread = Box::pin(engine::begin_turn(
             &state.db,
@@ -2366,17 +2383,22 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
                 .unwrap();
             assert!(!remote::children_closed(db, &row, &current).await.unwrap());
             let mut child = work();
-            child["status"] = json!("completed");
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));
             child["depth"] = json!(1);
-            push(
-                &state,
-                2,
-                "work_item.moved",
-                json!({"work_item":child,"from":"working","cause":"submit"}),
-            )
-            .await;
+            // A failed part that was started again is still open.
+            for (n, status) in [(2, "failed"), (3, "queued"), (4, "completed")] {
+                child["status"] = json!(status);
+                child["revision"] = json!(n);
+                assert!(n != 4 || !remote::children_closed(db, &row, &current).await.unwrap());
+                push(
+                    &state,
+                    n,
+                    "work_item.moved",
+                    json!({"work_item":child,"from":"working","cause":"submit"}),
+                )
+                .await;
+            }
             assert!(remote::children_closed(db, &row, &current).await.unwrap());
             // A goal can take longer than an answer can be repeated.
             jobs(db)

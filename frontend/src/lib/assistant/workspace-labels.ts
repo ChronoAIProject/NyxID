@@ -1,5 +1,15 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Agent } from "@/schemas/assistant_workspaces";
+import type { Candidate } from "@/schemas/workspace-contracts";
+
+// Isolate interpolated labels and remove embedded direction controls from display text only.
+export function isolate(value: string) {
+  return "\u2068" + value.replace(/\p{Bidi_Control}/gu, "") + "\u2069";
+}
+
+export function candidateName(person: Candidate) {
+  return person.owner ? t("{{agent}}, owned by {{owner}}", { agent: isolate(person.name), owner: isolate(person.owner) }) : person.name;
+}
 
 // Use text only. A member's chosen name never determines whose agent this is.
 function displayName(raw?: string) {
