@@ -1308,7 +1308,8 @@ fn reviewed_native_update_refreshes_expired_same_epoch_oauth_without_invalidatin
                 .copied()
                 .chain(scopes.first().copied())
                 .collect::<Vec<_>>()
-                .join("  ");
+                .join("  ")
+                .replace("media.write", "media");
             Mock::given(method("POST")).and(path("/token")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
         "access_token":"synthetic-refreshed-token","refresh_token":"synthetic-successor-refresh","expires_in":3600,"scope":reordered}))).expect(1).mount(&fixture.server).await;
             fixture

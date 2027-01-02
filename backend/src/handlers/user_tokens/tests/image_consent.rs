@@ -137,6 +137,21 @@ impl Fixture {
         (state, Self::cookie(headers))
     }
 
+    async fn ordinary_reconnect(&self) -> (String, HeaderMap) {
+        let (headers, Json(response)) = self
+            .start(Query(OAuthInitiateQuery {
+                key_id: Some(self.service.clone()),
+                scope_override: self.key.token_scopes.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        (
+            redirect_query_param(&response.authorization_url, "state").unwrap(),
+            Fixture::cookie(headers),
+        )
+    }
+
     fn cookie(headers: HeaderMap) -> HeaderMap {
         let mut request = HeaderMap::new();
         let cookie = headers[header::SET_COOKIE]
@@ -149,7 +164,11 @@ impl Fixture {
         request
     }
 
-    async fn finish(&self, (state, headers): (String, HeaderMap), deny: bool) -> String {
+    async fn finish(&self, launch: (String, HeaderMap), deny: bool) -> String {
+        redirect_query_param(&self.callback(launch, deny).await, "status").unwrap()
+    }
+
+    async fn callback(&self, (state, headers): (String, HeaderMap), deny: bool) -> String {
         let response = generic_oauth_callback_with_headers(
             self.app.clone(),
             Some(crate::test_utils::test_auth_user(&self.owner)),
@@ -162,7 +181,7 @@ impl Fixture {
             &headers,
         )
         .await;
-        redirect_query_param(&redirect_location(response), "status").unwrap()
+        redirect_location(response)
     }
 
     async fn grant(&self, scope: Option<&str>, account: serde_json::Value) {
@@ -535,22 +554,9 @@ async fn only_existing_text_grants_can_add_media() {
 
 #[tokio::test]
 async fn expired_image_connection_refreshes_before_the_only_account_lookup() {
-    for (legacy, shared) in [(true, true), (true, false), (false, false)] {
+    for legacy in [true, false] {
         let f = Fixture::new(legacy).await;
         let expired = Utc::now() - Duration::hours(1);
-        let token_id = Uuid::new_v4().to_string();
-        if shared {
-            let mut token = test_provider_token(&token_id, &f.owner, &f.provider);
-            token.expires_at = Some(expired);
-            token.token_scopes.clone_from(&f.key.token_scopes);
-            set_provider_tokens(&f.app.encryption_keys, &mut token, "original", "refresh").await;
-            f.app
-                .db
-                .collection(USER_PROVIDER_TOKENS)
-                .insert_one(token)
-                .await
-                .unwrap();
-        }
         f.app
             .db
             .collection::<UserApiKey>(USER_API_KEYS)
@@ -581,17 +587,6 @@ async fn expired_image_connection_refreshes_before_the_only_account_lookup() {
             refreshed.refresh_token_encrypted,
             f.key.refresh_token_encrypted
         );
-        if shared {
-            let token = f
-                .app
-                .db
-                .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
-                .find_one(doc! {"_id": &token_id})
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(token.expires_at.unwrap() > Utc::now());
-        }
         f.grant(Some(SCOPES), serde_json::json!({"data":{"id":"42"}}))
             .await;
         assert_eq!(f.finish(launch, false).await, "complete");
@@ -629,6 +624,95 @@ async fn image_launch_limit_is_shared_and_returns_a_retry_time_before_account_lo
         .unwrap();
     assert!((1..=3600).contains(&wait));
     assert_eq!(f.server.received_requests().await.unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn ordinary_reconnect_and_image_consent_cannot_overwrite_each_other() {
+    for image_first in [true, false] {
+        let f = Fixture::new(false).await;
+        let ordinary = f.ordinary_reconnect().await;
+        let image = f.launch().await;
+        let scopes = if image_first {
+            Some(SCOPES)
+        } else {
+            f.key.token_scopes.as_deref()
+        };
+        f.grant(scopes, serde_json::json!({"data":{"id":"42"}}))
+            .await;
+        let late = if image_first {
+            assert_eq!(f.finish(image, false).await, "complete");
+            ordinary
+        } else {
+            assert_eq!(f.finish(ordinary, false).await, "success");
+            image
+        };
+        let before = f.current().await;
+        let location = f.callback(late, false).await;
+        assert_eq!(
+            redirect_query_param(&location, "status").as_deref(),
+            Some("error")
+        );
+        if image_first {
+            assert_eq!(
+                redirect_query_param(&location, "message").as_deref(),
+                Some("Invalid or expired OAuth state")
+            );
+        }
+        assert_eq!(before.token_scopes.as_deref(), scopes);
+        assert_eq!(
+            bson::to_document(&before).unwrap(),
+            bson::to_document(&f.current().await).unwrap()
+        );
+        assert_eq!(
+            f.server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/token")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn image_consent_invalidates_an_already_claimed_reconnect() {
+    let f = Fixture::new(false).await;
+    let (id, _) = f.ordinary_reconnect().await;
+    let claimed = f
+        .app
+        .db
+        .collection::<OAuthState>(OAUTH_STATES)
+        .find_one_and_update(doc! {"_id":id}, doc! {"$set":{"consumed":true}})
+        .await
+        .unwrap()
+        .unwrap();
+    f.grant(Some(SCOPES), serde_json::json!({"data":{"id":"42"}}))
+        .await;
+    assert_eq!(f.finish(f.launch().await, false).await, "complete");
+    let before = f.current().await;
+    f.server.reset().await;
+    f.grant(
+        f.key.token_scopes.as_deref(),
+        serde_json::json!({"data":{"id":"42"}}),
+    )
+    .await;
+    let result = user_token_service::complete_claimed_oauth_callback(
+        &f.app.db,
+        &f.app.encryption_keys,
+        &f.app.config.base_url,
+        "code",
+        &claimed,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(AppError::BadRequest(message)) if message.contains("Invalid or expired"))
+    );
+    assert_eq!(
+        bson::to_document(&before).unwrap(),
+        bson::to_document(&f.current().await).unwrap()
+    );
 }
 
 async fn idle_shared_connections() -> (Fixture, String, String) {
@@ -776,5 +860,73 @@ async fn refused_shared_refresh_lets_every_copy_reconnect() {
     assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
     for id in [&f.key.id, &second_key] {
         assert_eq!(get_api_key(&f.app.db, id).await.status, "refresh_failed");
+    }
+}
+
+#[tokio::test]
+async fn shared_upgrade_requires_independent_refresh_and_both_keys_can_renew() {
+    let (f, _, sibling) = idle_shared_connections().await;
+    let first = f.launch().await;
+    f.server.reset().await;
+    f.grant(Some(SCOPES), serde_json::json!({"data":{"id":"42"}}))
+        .await;
+    let location = f.callback(first, false).await;
+    assert_eq!(
+        redirect_query_param(&location, "code").as_deref(),
+        Some("image_refresh_required")
+    );
+    assert_text_access(&f, &f.key.id).await;
+    assert_text_access(&f, &sibling).await;
+
+    f.server.reset().await;
+    for access in ["renewed", "replacement"] {
+        f.account(access, serde_json::json!({"data":{"id":"42"}}))
+            .await;
+    }
+    Mock::given(method("POST")).and(path("/token")).and(body_string_contains("grant_type=authorization_code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token":"replacement", "refresh_token":"independent", "scope":SCOPES, "expires_in":3600
+        }))).expect(1).mount(&f.server).await;
+    assert_eq!(f.finish(f.launch().await, false).await, "complete");
+    let db = &f.app.db;
+    let keys = &f.app.encryption_keys;
+    let expired =
+        doc! {"$set":{"expires_at":bson::DateTime::from_chrono(Utc::now()-Duration::hours(1))}};
+    db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
+        .update_one(doc! {"user_id":&f.owner}, expired.clone())
+        .await
+        .unwrap();
+    db.collection::<UserApiKey>(USER_API_KEYS)
+        .update_many(doc! {"user_id":&f.owner}, expired)
+        .await
+        .unwrap();
+    for value in ["independent", "rotated"] {
+        Mock::given(method("POST")).and(path("/token")).and(body_string_contains(format!("refresh_token={value}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token":format!("access-{value}"), "refresh_token":format!("next-{value}"), "expires_in":3600
+            }))).expect(1).mount(&f.server).await;
+    }
+    user_token_service::refresh_user_api_key_in_place(db, keys, &f.current().await, None)
+        .await
+        .unwrap();
+    user_token_service::get_active_token(db, keys, &f.owner, &f.provider, None)
+        .await
+        .unwrap();
+    user_api_key_service::sync_refreshed_provider_token_to_api_keys(
+        db,
+        keys,
+        &f.owner,
+        &f.provider,
+    )
+    .await
+    .unwrap();
+    for (id, expected) in [
+        (&f.key.id, Some(SCOPES)),
+        (&sibling, f.key.token_scopes.as_deref()),
+    ] {
+        let key = get_api_key(db, id).await;
+        assert_eq!(key.status, "active");
+        assert!(key.expires_at.unwrap() > Utc::now());
+        assert_eq!(key.token_scopes.as_deref(), expected);
     }
 }

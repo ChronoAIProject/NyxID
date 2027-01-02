@@ -1508,7 +1508,15 @@ describe("AddKeyDialog — managed OAuth popup", () => {
       expect(await screen.findByText("Failed to start OAuth flow")).toBeVisible();
       expect(screen.queryByRole("link", { name: /Open X/i })).toBeNull();
     } else {
-      expect(await screen.findByRole("link", { name: /Open X/i })).toHaveAttribute("href", url);
+      const link = await screen.findByRole("link", { name: /Open X/i });
+      expect(link).toHaveAttribute("href", url);
+      expect(screen.queryByRole("button", { name: "Start again" })).toBeNull();
+      link.addEventListener("click", (event) => event.preventDefault());
+      await userEvent.click(link);
+      await userEvent.click(screen.getByRole("button", { name: "Start again" }));
+      expect(screen.queryByRole("link", { name: /Open X/i })).toBeNull();
+      await userEvent.click(screen.getByRole("button", { name: "Allow images" }));
+      expect(initiateOAuthMutateAsync).toHaveBeenCalledTimes(2);
     }
     expect(mockApiDelete).not.toHaveBeenCalled();
   });
@@ -1579,6 +1587,8 @@ describe("AddKeyDialog — managed OAuth popup", () => {
     expect(initiateOAuthMutateAsync).toHaveBeenCalledTimes(1);
     freshReconnectRead.value.api_key_id = key.api_key_id;
     view.rerender(dialog());
+    expect(screen.getByRole("link", { name: /grant agents permanent permissions again/i }))
+      .toHaveAttribute("href", "/assistant/approvals");
     await userEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(close).toHaveBeenCalledWith(false);
     expect(createKeyMutateAsync).not.toHaveBeenCalled();

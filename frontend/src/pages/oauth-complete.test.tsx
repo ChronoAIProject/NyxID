@@ -106,6 +106,7 @@ describe("OAuth completion page", () => {
     ["state_invalid", "Authorization is no longer valid"],
     ["session_mismatch", "Different NyxID account"],
     ["session_required", "NyxID session required"],
+    ["image_refresh_required", "X did not grant lasting access"],
     ["exchange_failed", "Connection could not be saved"],
     ["server_error", "Connection could not be completed"],
   ] as const)("maps %s to specific failure copy", (code, title) => {

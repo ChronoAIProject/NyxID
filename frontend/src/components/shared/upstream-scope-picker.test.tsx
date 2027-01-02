@@ -271,6 +271,27 @@ describe("UpstreamScopePicker", () => {
     expect(screen.getByText(/may stop apps that rely on it/i)).toBeInTheDocument();
   });
 
+  it("shows one selected media permission for X and preserves its recorded spelling on edits", async () => {
+    const onChange = vi.fn();
+    const props = {
+      catalogSlug: "api-twitter", catalog: CATALOG, defaultScopes: ["media.write"],
+      grantedScopes: ["media.write"], value: ["media"], onChange,
+    };
+    const view = render(<UpstreamScopePicker {...props} />);
+    const media = screen.getByRole("button", { name: /Upload media/i });
+    expect(media).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: /^media$/ })).toBeNull();
+    expect(screen.queryByText(/Removing:/i)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /Read posts/i }));
+    expect(onChange).toHaveBeenLastCalledWith(["tweet.read", "media"]);
+    await userEvent.click(media);
+    expect(onChange).toHaveBeenLastCalledWith([]);
+    view.rerender(<UpstreamScopePicker {...props} lockedScopes={["media"]} />);
+    expect(screen.getByRole("button", { name: /Upload media/i })).toBeDisabled();
+    view.rerender(<UpstreamScopePicker {...{ ...props, catalogSlug: "other" }} />);
+    expect(screen.getByRole("button", { name: /Upload media/i })).toHaveAttribute("aria-pressed", "false");
+  });
+
   it("allows deselecting a granted scope when it is not locked", async () => {
     const onChange = vi.fn();
     const user = userEvent.setup();
