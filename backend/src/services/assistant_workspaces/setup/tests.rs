@@ -1052,7 +1052,8 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
     let (f, person) = fixture().await;
     let db = &f.state.db;
     set_agent_operation_scopes_enabled(db, &f.owner, true).await;
-    let catalog = crate::test_utils::test_auto_connected_catalog_service();
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.identity_include_principal = true;
     db.collection::<crate::models::downstream_service::DownstreamService>(
         crate::models::downstream_service::COLLECTION_NAME,
     )
@@ -1090,6 +1091,19 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
     assert_eq!(grant["operations"].as_array().unwrap().len(), 1);
     assert_eq!(grant["operations"][0]["id"], read.id);
     assert_eq!(grant["operations"][0]["method"], "GET");
+    for enabled in [false, true, false] {
+        db.collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &catalog.id},
+                doc! {"$set":{"identity_include_client":enabled}},
+            )
+            .await
+            .unwrap();
+        let current = human(&f.state, person, id, Request::Read(None))
+            .await
+            .unwrap();
+        assert_eq!(current["needs_review"], enabled);
+    }
     endpoints
         .update_one(doc! {"_id":&read.id}, doc! {"$set":{"is_active":false}})
         .await

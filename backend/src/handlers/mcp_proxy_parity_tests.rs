@@ -37,6 +37,7 @@ async fn legacy_fixture() -> Fixture {
 async fn session_headers(
     f: &Fixture,
     actor: &str,
+    service_id: &str,
     fallback: bool,
     mut headers: HeaderMap,
 ) -> HeaderMap {
@@ -49,7 +50,7 @@ async fn session_headers(
         .unwrap();
     f.state
         .mcp_sessions
-        .activate_services(&sid, std::slice::from_ref(&f.catalog))
+        .activate_services(&sid, &[service_id.to_owned()])
         .await
         .unwrap();
     headers.insert("mcp-session-id", sid.parse().unwrap());
@@ -86,7 +87,7 @@ async fn service_account(f: &Fixture, owner: &str) -> (String, HeaderMap) {
     .await
     .unwrap()
     .access_token;
-    let headers = session_headers(f, &sa.id, false, bearer(&token)).await;
+    let headers = session_headers(f, &sa.id, &f.catalog, false, bearer(&token)).await;
     (sa.id, headers)
 }
 
@@ -141,13 +142,220 @@ async fn bind_node(f: &Fixture, actor: &str) {
         .unwrap();
 }
 
+pub(super) const AUDIENCE: &str = "urn:example:login";
+
+impl Fixture {
+    pub(super) async fn app_headers(&self) -> (String, HeaderMap) {
+        use crate::services::{consent_service, oauth_client_service};
+        let scope = "openid proxy";
+        let (client, _) = oauth_client_service::create_client(
+            &self.state.db,
+            "Test app",
+            &[],
+            "public",
+            &self.owner,
+            "",
+            scope,
+            crate::models::oauth_client::ScopeProvenance::Explicit,
+            false,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        let consent = consent_service::grant_consent_with_services(
+            &self.state.db,
+            &self.owner,
+            &client.id,
+            scope,
+            None,
+        )
+        .await
+        .unwrap();
+        let reference = consent_service::protected_reference(&consent).unwrap();
+        let token = jwt::generate_oauth_access_token_with_consent(
+            &self.state.jwt_keys,
+            &self.state.config,
+            &uuid::Uuid::parse_str(&self.owner).unwrap(),
+            scope,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &client.id,
+            Some(&reference),
+        )
+        .unwrap();
+        (client.id, bearer(&token))
+    }
+
+    pub(super) async fn signed_identity(&self, principal: bool, client: bool) {
+        self.state
+            .db
+            .collection::<UserService>("user_services")
+            .update_one(
+                doc! {"_id": &self.service},
+                doc! {"$set": {"identity_propagation_mode": "jwt", "identity_jwt_audience": AUDIENCE,
+                "identity_include_principal": true, "identity_include_client": true}},
+            )
+            .await
+            .unwrap();
+        self.state
+            .db
+            .collection::<DownstreamService>("downstream_services")
+            .update_one(
+                doc! {"_id": &self.catalog},
+                doc! {"$set": {"identity_include_principal": principal, "identity_include_client": client}},
+            )
+            .await
+            .unwrap();
+    }
+
+    pub(super) fn assert_legacy_identity(&self, sent: &HeaderMap, claims: &Value, person: bool) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let caller = if person {
+            r#","principal_kind":"person""#
+        } else {
+            ""
+        };
+        let expected = format!(
+            r#"{{"sub":"{}","iss":"{}","aud":"{AUDIENCE}","exp":{},"iat":{},"jti":{},"nyx_service_id":"{}","roles":[],"groups":[],"permissions":[]{caller}}}"#,
+            self.owner,
+            self.state.config.jwt_issuer,
+            claims["exp"],
+            claims["iat"],
+            claims["jti"],
+            self.catalog,
+        );
+        let payload = sent["x-nyxid-identity-token"]
+            .to_str()
+            .unwrap()
+            .split('.')
+            .nth(1)
+            .unwrap();
+        assert!(
+            payload == URL_SAFE_NO_PAD.encode(expected),
+            "signed payload changed"
+        );
+    }
+}
+
+async fn check_app_identity(mcp: bool) {
+    let f = Box::pin(Fixture::new()).await;
+    let (client, mut headers) = f.app_headers().await;
+    if mcp {
+        headers = session_headers(&f, &f.owner, &f.service, false, headers).await;
+    }
+    for (principal, include_client) in [(false, false), (false, true), (true, true), (true, false)]
+    {
+        f.signed_identity(principal, include_client).await;
+        Box::pin(f.call(mcp, false, &headers)).await;
+        let sent = f.headers.lock().unwrap().pop().unwrap();
+        let claims =
+            crate::services::identity_service::verified_assertion(&f.state, &sent, AUDIENCE);
+        assert_eq!(claims["sub"], f.owner);
+        if principal && include_client {
+            assert_eq!(claims["principal_kind"], "person");
+            assert_eq!(claims["client_id"], client);
+        } else {
+            f.assert_legacy_identity(&sent, &claims, principal);
+        }
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn rest_identity_names_the_app_only_with_both_settings() {
+    check_app_identity(false).await;
+}
+
+#[tokio::test]
+async fn mcp_identity_names_the_app_only_with_both_settings() {
+    check_app_identity(true).await;
+}
+
+#[tokio::test]
+async fn rest_and_mcp_keep_app_identity_separate_from_owner_session() {
+    use crate::models::oauth_client;
+    use crate::services::{
+        identity_service, oauth_broker_service::caller, oauth_client_service,
+        security_readiness_service, token_service,
+    };
+
+    let f = Box::pin(Fixture::new()).await;
+    let db = &f.state.db;
+    security_readiness_service::ready_test_replica(db).await;
+    let (mut receiver, _) = oauth_client_service::create_client(
+        db,
+        "Receiving app",
+        &[],
+        "confidential",
+        &f.owner,
+        "",
+        caller::SCOPE,
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    receiver.client_key_renewal_enabled = true;
+    receiver.caller_service_id = Some(f.catalog.clone());
+    db.collection::<oauth_client::OauthClient>(oauth_client::COLLECTION_NAME)
+        .replace_one(doc! {"_id": &receiver.id}, &receiver)
+        .await
+        .unwrap();
+    caller::enabled(db, &receiver).await.unwrap();
+
+    let (client, app) = f.app_headers().await;
+    let login = token_service::create_session_and_issue_tokens(
+        db,
+        &f.state.config,
+        &f.state.jwt_keys,
+        &f.owner,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    for (headers, through_app) in [(bearer(&login.access_token), false), (app, true)] {
+        let headers = session_headers(&f, &f.owner, &f.service, false, headers).await;
+        for (principal, include_client) in [(true, true), (true, false), (false, false)] {
+            f.signed_identity(principal, include_client).await;
+            for mcp in [false, true] {
+                Box::pin(f.call(mcp, false, &headers)).await;
+                let sent = f.headers.lock().unwrap().pop().unwrap();
+                let claims = identity_service::verified_assertion(&f.state, &sent, AUDIENCE);
+                if !principal || (through_app && !include_client) {
+                    f.assert_legacy_identity(&sent, &claims, principal);
+                    continue;
+                }
+                assert_eq!(claims["principal_kind"], "person");
+                assert!(claims.get("owner_turn").is_none());
+                if through_app {
+                    assert_eq!(claims["client_id"], client);
+                    assert!(claims.get("owner_session").is_none());
+                } else {
+                    assert_eq!(claims["owner_session"].as_str().unwrap().len(), 64);
+                    assert!(claims.get("client_id").is_none());
+                }
+            }
+        }
+    }
+    db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn login_child_assertions_keep_parent_and_legacy_claim_bytes() {
     use crate::models::api_key_credential::{
         ApiKeyCredential, ApiKeyCredentialKind, COLLECTION_NAME,
     };
     use crate::services::identity_service::verified_assertion;
-    use base64::Engine;
     let f = Box::pin(Fixture::new()).await;
     let secret = crate::services::api_key_credential_service::generate_secret();
     let child = ApiKeyCredential {
@@ -174,27 +382,12 @@ async fn login_child_assertions_keep_parent_and_legacy_claim_bytes() {
     let mut headers = HeaderMap::new();
     headers.insert("x-api-key", secret.as_str().parse().unwrap());
     headers.insert("x-nyxid-identity-token", "spoof".parse().unwrap());
-    let audience = "urn:example:login";
-    db.collection::<UserService>("user_services")
-        .update_one(
-            doc! {"_id":&f.service},
-            doc! {"$set":{"identity_propagation_mode":"jwt", "identity_jwt_audience":audience,
-            "identity_include_principal":true}},
-        )
-        .await
-        .unwrap();
     for enabled in [false, true, false] {
-        db.collection::<DownstreamService>("downstream_services")
-            .update_one(
-                doc! {"_id":&f.catalog},
-                doc! {"$set":{"identity_include_principal":enabled}},
-            )
-            .await
-            .unwrap();
+        f.signed_identity(enabled, true).await;
         for mcp in [false, true] {
             Box::pin(f.call(mcp, false, &headers)).await;
             let sent = f.headers.lock().unwrap().pop().unwrap();
-            let claims = verified_assertion(&f.state, &sent, audience);
+            let claims = verified_assertion(&f.state, &sent, AUDIENCE);
             assert_eq!(claims["sub"], f.owner);
             if enabled {
                 assert_eq!(claims["principal_kind"], "agent");
@@ -202,31 +395,7 @@ async fn login_child_assertions_keep_parent_and_legacy_claim_bytes() {
                 assert_eq!(claims["owner_sub"], f.owner);
                 assert!(!claims.to_string().contains(&child.id));
             } else {
-                // Freeze field order and omission as well as values. Only the two
-                // timestamps and per-assertion nonce come from the current token.
-                let expected = format!(
-                    r#"{{"sub":"{}","iss":"{}","aud":"{}","exp":{},"iat":{},"jti":{},"nyx_service_id":"{}","roles":[],"groups":[],"permissions":[]}}"#,
-                    f.owner,
-                    f.state.config.jwt_issuer,
-                    audience,
-                    claims["exp"],
-                    claims["iat"],
-                    claims["jti"],
-                    f.catalog
-                );
-                let payload = sent["x-nyxid-identity-token"]
-                    .to_str()
-                    .unwrap()
-                    .split('.')
-                    .nth(1)
-                    .unwrap();
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(payload)
-                    .unwrap();
-                assert!(
-                    bytes == expected.as_bytes(),
-                    "disabled assertion payload changed"
-                );
+                f.assert_legacy_identity(&sent, &claims, false);
             }
         }
     }
@@ -331,7 +500,10 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
         ("relay", bearer(&relay)),
         ("session", cookie),
     ] {
-        callers.push((name, session_headers(&f, &f.owner, true, headers).await));
+        callers.push((
+            name,
+            session_headers(&f, &f.owner, &f.catalog, true, headers).await,
+        ));
     }
     callers.push(("service-account", sa_headers));
     for (_, headers) in &mut callers {
@@ -363,7 +535,7 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
                     doc! {"$set": {"forward_access_token": enabled,
                     "identity_propagation_mode": "jwt",
                     "identity_jwt_audience": "urn:example:parity",
-                    "identity_include_principal": enabled}},
+                    "identity_include_principal": enabled, "identity_include_client": true}},
                 )
                 .await
                 .unwrap();
@@ -445,6 +617,7 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
                             claims.get("owner_sub"),
                             (enabled && key).then(|| json!(f.owner)).as_ref()
                         );
+                        assert!(claims.get("client_id").is_none(), "{name}");
                         assert!(claims.get("agent_id").is_none());
                         assert!(claims.get("org_id").is_none());
                     }
@@ -659,7 +832,7 @@ async fn mcp_proxy_node_provider_path_query_and_headers_match_rest() {
 async fn mcp_proxy_session_fallback_never_replays_an_invalid_bearer() {
     let f = Box::pin(legacy_fixture()).await;
     let invalid = uuid::Uuid::new_v4().to_string();
-    let headers = session_headers(&f, &f.owner, true, bearer(&invalid)).await;
+    let headers = session_headers(&f, &f.owner, &f.catalog, true, bearer(&invalid)).await;
     let auth = authenticate_mcp(&f.state, &headers, true)
         .await
         .ok()

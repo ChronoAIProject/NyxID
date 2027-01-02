@@ -149,6 +149,7 @@ impl Subject {
         }
         let owner = match claims.principal.as_deref() {
             Some(PrincipalClaims::Person {
+                client_id: None,
                 owner_session: Some(reference),
             }) => Owner::Session(reference.clone()),
             Some(PrincipalClaims::Agent {

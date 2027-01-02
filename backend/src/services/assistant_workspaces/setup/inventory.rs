@@ -1441,15 +1441,22 @@ async fn source_revisions(
             (user_endpoint::COLLECTION_NAME, endpoints),
             (downstream_service::COLLECTION_NAME, catalog),
         ] {
+            let mut fields = projection.clone();
+            if collection == downstream_service::COLLECTION_NAME {
+                fields.insert("identity_include_client", 1);
+            }
             let records: Vec<_> = db
                 .collection::<Document>(collection)
                 .find(doc! {"_id":{"$in":ids}})
-                .projection(projection.clone())
+                .projection(fields)
                 .sort(doc! {"_id":1})
                 .await?
                 .try_collect()
                 .await?;
-            for row in records {
+            for mut row in records {
+                if row.get_bool("identity_include_client") != Ok(true) {
+                    row.remove("identity_include_client");
+                }
                 let id = row
                     .get_str("_id")
                     .map_err(|_| Error::Unavailable)?

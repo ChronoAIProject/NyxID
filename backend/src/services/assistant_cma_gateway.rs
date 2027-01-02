@@ -431,6 +431,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
     if service.identity_include_principal {
         projection["identity_include_principal"] = json!(true);
     }
+    if service.identity_include_client {
+        projection["identity_include_client"] = json!(true);
+    }
     if let Some(issuer) = &service.identity_token_issuer {
         projection["identity_token_issuer"] = json!(issuer);
     }
@@ -3972,7 +3975,17 @@ mod tests {
         assert_ne!(digest, catalog_execution_fingerprint(&changed));
         changed = original.clone();
         changed.identity_include_principal = true;
-        assert_ne!(digest, catalog_execution_fingerprint(&changed));
+        let principal = catalog_execution_fingerprint(&changed);
+        assert_ne!(digest, principal);
+        let mut row = bson::to_document(&changed).unwrap();
+        for enabled in [false, true] {
+            row.insert("identity_include_client", enabled);
+            let service = bson::from_document(row.clone()).unwrap();
+            assert_eq!(
+                catalog_execution_fingerprint(&service) != principal,
+                enabled
+            );
+        }
         changed = original.clone();
         changed.identity_jwt_audience = Some("other-audience".into());
         assert_ne!(digest, catalog_execution_fingerprint(&changed));

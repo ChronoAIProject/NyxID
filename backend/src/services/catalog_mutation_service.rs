@@ -181,6 +181,7 @@ fn authority_projection(service: &DownstreamService) -> AppResult<Document> {
         "destination_targets",
         "identity_propagation_mode",
         "identity_include_principal",
+        "identity_include_client",
         "forward_access_token",
         super::caller_token_approval::FIELD,
         "inject_delegation_token",
@@ -208,13 +209,16 @@ pub async fn commit_update(
     commit_update_with_intents(db, observed, authority, fields, filter, audit_key, &[]).await
 }
 
-/// A cleared issuer returns to the omitted legacy representation on either
-/// catalog update path, including updates that also revise skill metadata.
+/// Keep the legacy representation on both catalog update paths, including skill edits.
 pub(crate) fn catalog_update(mut fields: Document) -> Document {
     let mut unset = doc! {"api_spec_url": ""};
     if matches!(fields.get("identity_token_issuer"), Some(bson::Bson::Null)) {
         fields.remove("identity_token_issuer");
         unset.insert("identity_token_issuer", "");
+    }
+    if fields.get_bool("identity_include_client") == Ok(false) {
+        fields.remove("identity_include_client");
+        unset.insert("identity_include_client", "");
     }
     doc! {"$set": fields, "$unset": unset}
 }
@@ -417,7 +421,8 @@ pub(crate) async fn validate_update_fields(
     admin: bool,
     audit_key: Option<&[u8]>,
 ) -> AppResult<()> {
-    if fields.get_bool("identity_include_principal") == Ok(true)
+    if (fields.get_bool("identity_include_principal") == Ok(true)
+        || fields.get_bool("identity_include_client") == Ok(true))
         && (!admin || !authority.first_party_human)
     {
         return Err(AppError::Forbidden(

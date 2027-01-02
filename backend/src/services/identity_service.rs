@@ -96,6 +96,8 @@ impl From<&ServiceAccount> for Principal {
 #[serde(tag = "principal_kind", rename_all = "snake_case")]
 pub enum PrincipalClaims {
     Person {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner_session: Option<String>,
     },
@@ -116,6 +118,13 @@ pub enum PrincipalClaims {
     },
 }
 
+pub(crate) struct RequestToken<'a> {
+    pub jti: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub oauth_client_id: Option<&'a str>,
+    pub acting_client_id: Option<&'a str>,
+}
+
 pub(super) fn session_reference(sid: &str) -> Option<String> {
     super::audit_service::keyed_fingerprint(
         super::audit_service::audit_chain_hmac_key(),
@@ -127,6 +136,7 @@ pub(super) fn session_reference(sid: &str) -> Option<String> {
 impl PrincipalClaims {
     pub fn person() -> Self {
         Self::Person {
+            client_id: None,
             owner_session: None,
         }
     }
@@ -138,34 +148,44 @@ impl PrincipalClaims {
             auth.api_key_id.as_deref(),
             auth.assistant_chat.as_deref(),
             auth.org_agent_access.as_deref(),
-            auth.token_jti.as_deref(),
-            auth.session_id.map(|id| id.to_string()).as_deref(),
-            auth.oauth_client_id.is_some() || auth.acting_client_id.is_some(),
+            RequestToken {
+                jti: auth.token_jti.as_deref(),
+                session_id: auth.session_id.map(|id| id.to_string()).as_deref(),
+                oauth_client_id: auth.oauth_client_id.as_deref(),
+                acting_client_id: auth.acting_client_id.as_deref(),
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_request(
         method: &AuthMethod,
         subject: &str,
         key_id: Option<&str>,
         chat: Option<&ChatAuthority>,
         access: Option<&RequestAccess>,
-        jti: Option<&str>,
-        session: Option<&str>,
-        through_app: bool,
+        token: RequestToken<'_>,
     ) -> Self {
-        if jti
+        if token
+            .jti
             .and_then(super::oauth_broker_service::caller::binding_hash)
             .is_some()
         {
             return Self::delegated();
         }
         let mut principal = Self::authenticated(method, subject, key_id, chat, access);
-        if let Self::Person { owner_session } = &mut principal
-            && !through_app
+        if let Self::Person {
+            client_id,
+            owner_session,
+        } = &mut principal
+            && token.acting_client_id.is_none()
         {
-            *owner_session = session.and_then(session_reference);
+            match token.oauth_client_id {
+                Some(id) if *method == AuthMethod::AccessToken && !id.trim().is_empty() => {
+                    *client_id = Some(id.to_owned());
+                }
+                None => *owner_session = token.session_id.and_then(session_reference),
+                _ => {}
+            }
         }
         principal
     }
@@ -259,7 +279,17 @@ impl PrincipalClaims {
         }
     }
 
-    fn for_subject(&self, subject: &Principal) -> Box<Self> {
+    fn for_subject(&self, subject: &Principal, include_client: bool) -> Box<Self> {
+        if let Self::Person {
+            client_id: Some(id),
+            ..
+        } = self
+        {
+            return Box::new(Self::Person {
+                client_id: include_client.then(|| id.clone()),
+                owner_session: None,
+            });
+        }
         let mut claims = self.clone();
         if subject.is_org
             && let Self::Agent {
@@ -581,7 +611,7 @@ async fn sign_identity_assertion(
             .await?;
 
     let mut signed_principal = (service.identity_include_principal && service_id == service.id)
-        .then(|| caller.for_subject(principal));
+        .then(|| caller.for_subject(principal, service.identity_include_client));
     // Only the selected destination receives live caller evidence.
     if let Some(
         PrincipalClaims::Agent {
@@ -590,6 +620,7 @@ async fn sign_identity_assertion(
         }
         | PrincipalClaims::Person {
             owner_session: evidence,
+            ..
         },
     ) = signed_principal.as_deref_mut()
         && evidence.is_some()
@@ -781,6 +812,58 @@ mod tests {
         assert_eq!(principal.display_name.as_deref(), Some("CI Bot"));
         assert_eq!(principal.role_ids, vec!["role-1".to_string()]);
         assert!(principal.group_ids.is_empty()); // no group membership for SAs
+    }
+
+    #[test]
+    fn person_principal_names_the_oauth_client() {
+        let mut auth = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
+        auth.auth_method = AuthMethod::AccessToken;
+        auth.oauth_client_id = Some("client-alpha".to_string());
+
+        let claims = serde_json::to_value(PrincipalClaims::from_auth(&auth)).unwrap();
+
+        assert_eq!(
+            claims,
+            serde_json::json!({
+                "principal_kind": "person",
+                "client_id": "client-alpha",
+            })
+        );
+    }
+
+    #[test]
+    fn only_an_oauth_person_principal_names_a_client() {
+        for method in [
+            AuthMethod::Session,
+            AuthMethod::ApiKey,
+            AuthMethod::Relay,
+            AuthMethod::ServiceAccount,
+            AuthMethod::Delegated,
+        ] {
+            let mut auth = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
+            auth.auth_method = method;
+            auth.oauth_client_id = Some("client-alpha".to_string());
+
+            let claims = serde_json::to_value(PrincipalClaims::from_auth(&auth)).unwrap();
+            assert!(claims.get("client_id").is_none(), "{claims}");
+        }
+    }
+
+    #[test]
+    fn person_without_an_oauth_client_keeps_the_existing_shape() {
+        let legacy = r#"{"principal_kind":"person"}"#;
+        let caller: PrincipalClaims = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&caller).unwrap(), legacy);
+
+        let mut auth = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
+        auth.auth_method = AuthMethod::AccessToken;
+        for client in [None, Some(""), Some("  ")] {
+            auth.oauth_client_id = client.map(str::to_owned);
+            assert_eq!(
+                serde_json::to_string(&PrincipalClaims::from_auth(&auth)).unwrap(),
+                legacy
+            );
+        }
     }
 
     #[test]
