@@ -189,23 +189,27 @@ function settings(values: Template) {
   return Object.entries(values).map(([key, item]) => <p key={key}><bdi>{key}</bdi> · <bdi>{raw(item)}</bdi></p>);
 }
 
-function Work({ value, names, coordinator, previous, retained = {} }: {
+function Work({ value, names, coordinator, previous, retained = {}, missingReview }: {
   value: unknown;
   names: Pick<Entry, "assignee_name" | "department_name" | "reviewer_name">;
   coordinator?: boolean;
   previous?: Template;
   retained?: Template;
+  missingReview?: boolean;
 }) {
   if (!isRecord(value)) return raw(value);
   const { title, goal, assignee, department_id, priority = "normal", review = { type: "none" }, ...rest } = value;
   for (const key of ["acceptance_criteria", "expected_values", "labels", "resources"]) {
     if (previous?.[key] !== undefined) rest[key] ??= [];
   }
-  if (previous?.limits !== undefined) rest.limits ??= {};
   if (previous?.project_id !== undefined) rest.project_id ??= t("None");
   if (previous && department(previous) && !department(value)) rest.department_id = t("None");
   for (const key of ["on_failure", "blocker_failed"]) {
     if (!Object.hasOwn(retained, key)) rest[key] ??= "ask";
+  }
+  const details: Template = { priority };
+  if (!missingReview) {
+    details.review = isRecord(review) && review.type === "none" && Object.keys(review).length === 1 ? "none" : review;
   }
   return <>
     <p className="type-body-strong"><bdi>{raw(title)}</bdi></p>
@@ -215,7 +219,7 @@ function Work({ value, names, coordinator, previous, retained = {} }: {
       : coordinator !== undefined && <p>{coordinator ? t("The coordinator assigns the work.")
         : t("No one gets this work automatically. The person who set it up is notified.")}</p>}
     {names.reviewer_name && <p>{t("Reviewer")} · <bdi>{names.reviewer_name}</bdi></p>}
-    {settings({ priority, review: isRecord(review) && review.type === "none" && Object.keys(review).length === 1 ? "none" : review, ...rest })}
+    {settings({ ...details, ...rest })}
   </>;
 }
 
@@ -250,6 +254,7 @@ function ScheduleFields({ entry, preview }: { entry: Entry; preview: boolean }) 
     </Field>}
     {(template !== undefined || current) && <Field label={workLabel}>
       <Work value={template ?? current?.template} names={template === undefined && current ? current : entry}
+        missingReview={entry.missing_template_fields?.includes("review")}
         coordinator={entry.has_coordinator} previous={template === undefined ? undefined : current?.template} retained={retained} />
     </Field>}
     {Object.keys(retained).length > 0 && <Field label={t("Stays as it is")}>{settings(retained)}</Field>}
@@ -321,6 +326,11 @@ export function RequestEntry({ entry, number, warning, compact, preview = true }
         entry.status === "outcome_unknown" ? "text-ask" : undefined}>{status[entry.status]}</span>
     </div>
     <h2 className={compact ? "mt-2 type-assistant-request-title-compact" : "mt-2 type-assistant-request-title"}>{operation(entry)}</h2>
+    {entry.missing_template_fields && <div role="alert" className="mt-3 type-body text-ask">
+      {entry.missing_template_fields.map(field => <p key={field}>{field === "review"
+        ? t("The new work is missing the required review.")
+        : t("The new work is missing the limit for {{limit}}.", { limit: limitLabel(field.slice("limits.".length)) })}</p>)}
+    </div>}
     {warning && <p role="alert" className="mt-3 whitespace-pre-wrap type-body text-ask">{warning}</p>}
     <dl className={compact ? "mt-2 divide-y divide-line [&>div]:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] [&>div]:gap-3" : "mt-3 divide-y divide-line"}>
       {workspace_id && <Field label={entry.workspace_name ? t("Workspace") : t("Workspace ID")}>

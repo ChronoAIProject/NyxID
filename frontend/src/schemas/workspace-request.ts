@@ -33,8 +33,9 @@ const entry = z.strictObject({
   delivered_enabled: z.boolean().optional(),
   reviewer_name: z.string().optional(),
   inactive: z.array(z.strictObject({
-    name: z.string(), reason: z.enum(["archived", "left", "paused"]),
+    name: z.string(), reason: z.enum(["archived", "left", "paused", "will_archive", "workspace_archived"]),
   })).optional(),
+  missing_template_fields: z.array(z.union([z.literal("review"), z.string().startsWith("limits.")])).min(1).optional(),
   limit_refused: z.literal(true).optional(),
   current: z.strictObject({
     enabled: z.boolean(),

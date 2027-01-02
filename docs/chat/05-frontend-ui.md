@@ -1530,7 +1530,11 @@ stop in force. Explain that possibility and omit the next start until the
 service confirms the schedule is on. Show retained failure settings,
 roles and unfamiliar fields under **Stays as it is**. Show defaults for
 omitted fields. Without an assignee, explain whether a coordinator will
-assign the work after earlier changes to this workspace.
+assign the work after all changes in this list. Distinguish an archived
+workspace from a department this list archives. A stored target does
+not prevent switching the schedule off, renaming it or changing its time.
+If a replacement drops a limit or required review, name each missing
+setting and explain that the app needs to send a new list.
 For an agent that signs in by itself, show its name, description, key
 name, access and permissions. Department access includes the owner,
 direct members and people who own an agent in the same department.

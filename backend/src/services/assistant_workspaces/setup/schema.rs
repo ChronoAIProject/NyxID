@@ -938,7 +938,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
-    let access = json!({"type":"string","enum":["owner","department","workspace"],"description":"Who can assign work. Defaults to workspace for organization agents and owner for personal agents. Department includes people with an agent in the same department. The agent owner pays."});
+    let access = json!({"type":"string","enum":["owner","department","workspace"],"description":"Who can assign work. Defaults to workspace for organization agents and owner for personal agents. Department includes the owner (workspace administrators for organization agents), department members and people who own a non-archived agent in the same department. The agent owner pays."});
     if name == "workspace_recurring" {
         return super::super::operations::recurring::schema();
     }
@@ -1070,7 +1070,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         let fields = &mut hire["properties"]["agents"]["items"]["properties"];
         fields["access"] = access;
         fields["access"]["description"] = json!(
-            "Who can assign work. Use owner for only me, department for people with an agent in the same department, workspace for everyone (default)."
+            "Who can assign work. Use owner for only me or workspace for everyone (default). Department includes me, department members and people who own a non-archived agent in the same department."
         );
         fields["tools"] = json!({"type":"string","enum":["off","read","read_and_create"],
             "description":"Workspace tools for this hire. off means receive work only (default)."});

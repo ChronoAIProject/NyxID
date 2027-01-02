@@ -1428,11 +1428,16 @@ preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
 Read each workspace once and resolve the entries concurrently.
 Resolve both coordinators, schedule originators, assignees, reviewers
-and departments with that sign-in. Name inactive destinations and block
-approval. Keep current names readable when replacing archived targets.
+and departments with that sign-in. Block changes to archived workspaces.
+Check proposed targets against the whole list, including departments it
+archives before or after the schedule. Keep current names visible when
+available. Only a request to switch a schedule on without a new template
+requires the stored targets. Always check the schedule originator.
+Block a replacement that drops a stored limit or required review and
+name the missing settings so the app can submit a corrected list.
 Bind the full stored template and the originator, including settings
 unknown to the pinned client. For unassigned work, use the coordinator
-after earlier entries for the same workspace. Verify the key against
+in place after all changes to that workspace. Verify the key against
 the owner's personal agent key inventory.
 An unreadable key or a trigger whose current source is not a schedule
 blocks approval. Bind names, current workspace, trigger and department
@@ -1440,7 +1445,7 @@ revisions, schedule settings and each requested limit's current value
 and default status into the review digest. Use `WorkspaceLimits::DEFAULTS`
 for absent limits. Compute the next schedule instant after the digest on
 every read so time alone cannot change the decision.
-An unreadable target blocks approval until a fresh review succeeds. Only
+An unreadable required target blocks approval until a fresh review succeeds. Only
 a verified revision mismatch ends review. Resolve the targets again and
 compare the digest at approval. Fence the decision against erasure and recheck the
 owner’s session in the same transaction. Audit the caller, decision maker
@@ -2533,9 +2538,9 @@ the destination is omitted and there is more than one choice.
 
 Each agent has a separate assignment choice in each workspace. **Only me**
 (`owner`) is the default for a personal agent and for missing stored fields.
-**People with an agent in the same department** (`department`) requires
-`assistant:workspace-live-v1`. The service counts department members and
-people who own a non-archived agent in the department. **Everyone in this workspace**
+**The owner, department members and people who own an agent in the same department**
+(`department`) requires `assistant:workspace-live-v1`. Only non-archived
+agents count toward department access. **Everyone in this workspace**
 (`workspace`) allows all active participants. Display the choice beside
 permission mode in sharing and setup. Work from others can use the agent's
 existing services and charges its owner. For NyxBot, explain in sharing

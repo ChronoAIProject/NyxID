@@ -11024,9 +11024,11 @@ same format and readiness checks.
   If either day field starts with `*`, both must match. Otherwise
   either can match. Skipped times run at the end of the clock gap.
   Repeated times run only at the first occurrence.
-  The service refuses the entire edit if the replacement template
-  omits a stored limit or review, raises a limit or changes a required
-  review. A review of type `none` imposes no requirement. Omitted
+  A replacement template must include every stored limit and any required
+  review. The review page lists omissions and blocks the whole list.
+  The app sends a new list with the missing settings. A review of type
+  `none` imposes no requirement. The service also refuses the entire edit
+  if it raises a limit or changes a required review. Omitted
   `on_failure` and `blocker_failed` stay in force. A department assignment
   keeps its role for the same department. Leader review keeps its role
   when the department and review type stay the same.
@@ -11169,17 +11171,25 @@ Only a first-party human session can use these private, uncached routes.
   `department_name` beside the body when applicable. Updates include `trigger_name`,
   `current_revision` and `current` with the existing enabled state, source,
   full template, resolved names, `originator`, `originator_name` and any
-  `switched_off` reason. `has_coordinator` accounts for earlier changes to
-  this workspace. The digest covers these values, including stored template
-  fields the client does not recognize. For enabled schedules, `next_start`
+  `switched_off` reason. `has_coordinator` reflects the coordinator after
+  the whole list, while `current.has_coordinator` describes the workspace
+  before the changes. A replacement that drops a stored limit or required
+  review lists each missing field in `missing_template_fields` as
+  `limits.<key>` or `review`. The digest covers the stored template,
+  including fields the client does not recognize. For enabled schedules, `next_start`
   is recalculated in UTC after the digest. A restart that could leave
   another stop in force has no predicted start. After delivery,
   `delivered_enabled` is present only if the service confirms the state.
   A workspace limit refusal sets `limit_refused` on the refused entry.
   Agent creation includes `key_name`.
-  Inactive destinations appear in `inactive` with a name and reason.
-  They block approval. A current value can still be read and replaced.
-  If a target cannot be read safely, the entry lists its kind in
+  `inactive` names each destination that blocks approval. Reasons include
+  `archived`, `paused` and `left`, plus `workspace_archived` for an archived
+  workspace and `will_archive` for a department the list archives in any
+  position. A new or replacement template needs available targets.
+  Switching a schedule on without replacing its template checks the stored
+  targets. Switching it off, renaming it or changing only the time does
+  not require those targets. The schedule owner must still be a member.
+  If a required target cannot be read safely, the entry lists its kind in
   `unreadable` (`workspace`, `runtime`, `department`, `agent`, `member`,
   `trigger` or `key`, omitted when empty).
   Names are read with the owner's own sign-in. A workspace
@@ -11192,7 +11202,7 @@ Only a first-party human session can use these private, uncached routes.
   returns the same review shape. One decision covers the whole list.
   NyxID schedules delivery immediately after storing approval. Poll the
   result route for completion.
-  Approve requires a digest and a fresh resolution of every target under
+  Approve requires a digest and a fresh resolution of every required target under
   the owner’s sign-in. Changes to names or current values invalidate the
   digest. A verified workspace, trigger or department revision mismatch
   at review or approval ends the request as

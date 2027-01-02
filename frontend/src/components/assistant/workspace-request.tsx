@@ -23,6 +23,8 @@ function reviewWarning(entry: SetupEntry, number: number) {
   const { unreadable, runtime_id } = entry;
   const computer = typeof runtime_id === "object" ? runtime_id.external_id : runtime_id;
   const messages = (entry.inactive ?? []).map(({ name, reason }) => {
+    if (reason === "workspace_archived") return t("This workspace is archived. No changes are possible.");
+    if (reason === "will_archive") return t("This list archives {{name}}, so it can’t receive scheduled work.", { name });
     if (reason === "left") return t("{{name}} left the workspace.", { name });
     if (reason === "paused") return t("{{name}} is paused.", { name });
     return t("{{name}} is archived.", { name });
@@ -127,7 +129,8 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
   const waiting = status === "waiting";
   const pending = decision.isPending || review.isFetching;
   const warnings = waiting ? requests.map((entry, i) => isSpecialistRequest(entry) ? "" : reviewWarning(entry, i + 1)) : [];
-  const blocked = warnings.some(Boolean);
+  const missingSettings = requests.some(entry => !isSpecialistRequest(entry) && entry.missing_template_fields);
+  const blocked = missingSettings || warnings.some(Boolean);
   const changed = data.changed || (decision.data?.status === "waiting" && decision.variables?.decision !== "preview")
     || (decision.error && decision.variables?.decision === "approve"
     && decision.variables.digest !== digest && (!sharing || !!digest));
@@ -184,6 +187,7 @@ export function RequestReview({ id, popup }: { id: string; popup?: boolean }) {
       </p>}
       <p className="type-body text-muted-foreground">
         {sharing ? t("The app can see the result. Your choice of specialist stays private.")
+          : missingSettings ? t("The app needs to send a new list with the missing settings.")
           : blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
           : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
       </p>
