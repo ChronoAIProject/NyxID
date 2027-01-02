@@ -556,8 +556,10 @@ requires another review to continue.
 Only an open page repeats the
 [access request](../API.md#post-apiv1usersmeapp-consentretry).
 A retry never repeats an approval or creation. A missed reply leaves
-the approval and progress display in place.
-With caller bindings off, show one sign-in sentence and an
+the approval and progress display in place. The waiting panel confirms
+approval immediately. If attempts end without confirmation, it adds that
+the app can pick up access on the person's next call with their own NyxID sign-in.
+With caller bindings off and no recorded approval, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.
 Server polling continues independently of the page. Cards restore from

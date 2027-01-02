@@ -20,7 +20,7 @@ type AssistantMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface AssistantHttpRequest {
   /** Only the person's explicit app approval can start foreground access retries. */
-  readonly appApproval?: boolean;
+  readonly appApproval?: boolean | ((delivered: boolean) => void);
   /** Explicit CMA adapter opt-in; never inferred from a response body. */
   readonly errorFormat?: "cma";
   readonly apiBaseUrl?: string;
@@ -139,7 +139,8 @@ export function assistantHttp(
   const request = sendAssistantRequest(endpoint, options, identityRevision);
   if (options.appApproval && !options.apiBaseUrl) {
     const approval = request.then(response => identityRevision === getAssistantIdentityRevision() ? response : undefined);
-    void afterPress(approval, options.signal);
+    const delivery = afterPress(approval, options.signal);
+    if (typeof options.appApproval === "function") void delivery.then(options.appApproval);
   }
   return request;
 }
