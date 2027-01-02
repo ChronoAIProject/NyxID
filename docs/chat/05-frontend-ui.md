@@ -918,7 +918,8 @@ Closing a page or step restores focus to its row or
 card when available. A run gets its title from its own item even outside
 the recent list.
 The library, directory, recent runs, names, run title, decision version and
-history can load and retry independently.
+history can load and retry independently. Versions, questions and reviews,
+and history each have a separate load button beside the content it updates.
 
 The list shows origin, approval, a short description, recent runs and
 built-in workflows. The library follows `replaces` from newest to oldest.
@@ -927,15 +928,18 @@ first template, independent of workspace version numbers. Example steps in
 the library use the same number as the heading. Broken links and cycles
 stand alone. An exact hash match identifies the template version
 even when the workspace started with a later template. After all workspace
-versions load, a member who can create work can add a missing newer template
-to the same workflow. It opens for approval. The current approval and active
+versions load, a member who can create work can add a newer template unless
+a built version already has its hash. Submitted and refused source still
+allow the upgrade. It opens for approval. The current approval and active
 runs stay in place.
 The list, approved version and start form show up to two approved check
 agents and a count of the rest. Recent runs omit check agents. A run header
 names only agents on its own check steps. Copies with the same name keep
 the shortest distinct ID ending (at least four characters) in all these
-views. Unapproved copies and direct links with an incomplete directory
-also show an ID ending.
+views. Comparisons include loaded pages still behind **Load more**.
+Unapproved copies also show an ID ending. A run whose outline name differs
+from the original name distinguishes its ID against all copies. An incomplete
+directory or an unavailable name calls for the full workflow ID.
 
 A version shows example paths, what can follow each
 state, roles, checks, limits and proven or stated promises. Only an exact
@@ -960,6 +964,9 @@ publishing another version keeps them. Success clears only the submitted
 draft, preserving later edits and drafts from a different assignment link.
 A failed request belongs to its own form.
 The form closes when the person loses the right to submit.
+When the complete library has no reviewed templates, an approved reviewed
+version explains why it cannot start. A failed or pending library read
+leaves the start action available.
 The inputs are visible before approval. A new input type uses plain text
 for server validation. Assignments are checked again on each edit. No
 approval can be submitted with an empty candidate list. A pending action
@@ -967,15 +974,18 @@ or verification blocks a second submission immediately.
 Mixed lists mark each promise as proven or unproven. Only a fully proven
 version gets the overall badge. An active workflow opens its approved
 version when the version and approval hashes agree. Archived workflows
-show their state. When a newer version awaits approval, the list names both
-versions and pairs the template number with the approved version.
+show their state. When a newer version exists, the list names both versions and pairs the
+template number with the approved version. The directory alone cannot
+show whether the latest version is ready for approval.
 Changing approval affects future runs only. A built version can be
 approved with unproven promises. The approval form counts
 and lists them before submission. When the overall proof is false but
 every promise claims proof, both views mark all promises unproven.
 Departments with unknown routing are unavailable. Guild’s independence
 refusal marks the role it identifies and preserves the other choices.
-An agent that supports commands can fill a role. A fixed reviewer or
+Ordinary role pickers group agents that run checks last. Selecting one
+explains that it also needs a model to fill the role. Check pickers retain
+their department groups. A fixed reviewer or
 check runner cannot also do the work. A department can fill independent
 roles because different workers claim them. A decision needs an active
 member with at least the effective member role. The judge in a reviewed workflow
@@ -1007,13 +1017,18 @@ output descriptions and folds long values. Only HTTPS addresses without
 sign-in details become links. On runs the graph, list and dialog show
 the actual decision. The outline graph shows which choice continues work.
 
-A run with an ending reason explains it and shows any detail as plain text.
+A run explains its ending by state and reason and shows any detail as plain
+text. A `contract` end distinguishes a result from a stop without one.
+If a stopped run with an ending reason has no visible open points, the
+page directs the reader to the steps.
 A work limit names the depth, direct children or all descendants when known.
 The stopped run and its work item show open points before earlier merges.
 They keep step, reason, findings, report and commit even on incomplete rows,
 link work keys to their items and flag hidden, omitted or shortened content.
-A full commit ID links to GitHub only when pull request links in work evidence
-identify a single repository on this run. Otherwise the ID remains copyable.
+A full commit ID links to GitHub only when the graph is complete and all
+change links (`values.link` in work evidence) identify pull requests in one
+repository. Query strings and fragments do not change the repository.
+Otherwise the ID remains copyable.
 
 For an open run, the graph, step dialog and step list match each step to
 the Board's open questions by work item and, when present, question ID.
@@ -1023,7 +1038,9 @@ who can respond sees **Waiting for your decision**.
 Run details explain [order counts and run states](14-guild.md#assistant-workspaces).
 History distinguishes workspace stops and resumptions from the end of a run,
 keeps unfamiliar event names as text and shows the object or marks it erased
-when the service sets `erased`.
+when the service sets `erased`. An answer names its order and outcome
+when the graph identifies the step. A turn names the preceding answer
+it processed when the adjacent entries identify it.
 **Verify history** reloads the run and graph first. A match requires the current head
 and one result per entry from one through that head, each following the
 chain or erased. A match shows the number of entries checked. The individual
@@ -1042,7 +1059,8 @@ result even where the graph summarizes a long list of connections. Unknown
 step, state, wait and evidence kinds show their label without enabling actions for them.
 
 Questions preserve single line breaks on the work item and in the dialog.
-A decision lists failed checks on the same result above its text. When
+A decision lists failed checks on the same result above its text in both
+views, even when the version cannot load. When
 a plan decision offers another plan, selecting that choice reveals an
 optional note of up to 2,000 characters. A failed answer keeps the note
 visible and sends it again with the same choice even if the graph or version

@@ -352,7 +352,7 @@ it("opens the approved version, explains replacement and lists unproven promises
   const ui = (page: typeof props.page) => <WorkflowPages {...props} page={page} access={{ write: true, manage: true }}
     open={open} service={{ ...service(), data }} />;
   const { rerender } = render(ui({}));
-  await userEvent.click(button(/Version 1 approved, version 2 waits for approval/));
+  await userEvent.click(button(/Version 1 approved · Latest version 2/));
   expect(open).toHaveBeenCalledWith({ id: c.id, version: 1 });
   rerender(ui({ id: c.id }));
   expect(button("Start workflow")).toBeVisible();
@@ -697,6 +697,76 @@ it("distinguishes explicit timeouts from exit 124 and keeps stale outcomes and r
   expect(dialog).toHaveTextContent("0 bytes");
 });
 
+it.each(["done", "stopped"])("explains a contract end in state %s", state => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  current.info.ended = { reason: "contract" };
+  current.info.state = current.graph.run!.state = state;
+  render(<WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+    service={{ ...service(), data: { ...rows, current, recent: [] } }} />);
+  expect(screen.getByText(state === "done" ? "The workflow ended with a result."
+    : "The workflow stopped without a result.")).toBeVisible();
+  expect(!!screen.queryByText("The steps below show where it stopped.")).toBe(state === "stopped");
+});
+
+it("uses the work limit only for a failed run", () => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  current.info.ended = { reason: "work_limit", limit: "children" };
+  const ui = (state: string) => {
+    current.info.state = current.graph.run!.state = state;
+    return <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+      service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
+  };
+  const { rerender } = render(ui("failed"));
+  expect(screen.getByText(/direct children/)).toBeVisible();
+  current.info.ended = { reason: "work_limit" };
+  rerender(ui("failed"));
+  expect(screen.getByText(/exceed a limit on work items/)).toBeVisible();
+  rerender(ui("canceled"));
+  expect(screen.getByText("Someone closed the run item.")).toBeVisible();
+  expect(screen.queryByText(/exceed a limit on work items/)).toBeNull();
+});
+
+it("names the answered order in history and the turn that processed it", () => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  const review = current.graph.nodes[1]!;
+  const answer = current.history[1]!;
+  answer.erased = false;
+  answer.body = { order: review.number };
+  const ui = () => <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+    service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
+  const { rerender } = render(ui());
+  const summaries = () => Array.from(screen.getByText("History").parentElement!.querySelectorAll("summary"), s => s.textContent);
+  expect(summaries()[1]).toMatch(/Review the draft.*Changes requested/);
+  expect(summaries()[2]).toMatch(/processed.*Review the draft/);
+  answer.body.order = 99;
+  rerender(ui());
+  expect(summaries()[1]).toContain("Step answered · Order 99");
+  expect(summaries()[2]).not.toContain(review.name);
+});
+
+it("names the initial orders and adopted result without borrowing erased history", () => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  const first = current.graph.nodes[0]!;
+  current.graph.nodes.forEach(n => n.wave++);
+  const [start, , turn] = current.history;
+  current.history = [start!, { ...turn!, number: 2 },
+    { ...turn!, kind: "ended", body: { outcome: "done", result_of: first.number } }];
+  const ui = () => <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+    service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
+  const { rerender } = render(ui());
+  const summaries = screen.getByText("History").parentElement!.querySelectorAll("summary");
+  expect(summaries[1]).toHaveTextContent(/First steps ordered.*Write a draft/);
+  expect(summaries[2]).toHaveTextContent(/Done.*Write a draft/);
+  current.history[1] = { ...turn!, number: 2, erased: true, body: undefined };
+  rerender(ui());
+  expect(summaries[1]).toHaveTextContent("Details removed");
+  expect(summaries[1]).not.toHaveTextContent(first.name);
+});
+
 it("separates workspace stops, terminal results, and unknown history names", () => {
   const rows = sample();
   const current = rows.runs[0]!;
@@ -983,7 +1053,7 @@ it("groups each agent once and describes the agent, department and person as tex
   const dialog = within(screen.getByRole("dialog"));
   const fields = dialog.getAllByRole("combobox");
   expect(within(fields[0]!).getAllByRole("group").map(el => el.getAttribute("label"))).toEqual([
-    "People", department.name, "Agents without a department", "Departments",
+    "People", department.name, "Agents without a department", "Departments", "Agents that run checks",
   ]);
   expect(within(fields[0]!).getAllByRole("option", { name: /Writer/ })).toHaveLength(1);
   expect(within(fields[0]!).getByRole("group", { name: department.name })).toHaveTextContent("Writer");
@@ -992,6 +1062,24 @@ it("groups each agent once and describes the agent, department and person as tex
   expect(dialog.queryByRole("img")).toBeNull();
   expect(fields[2]).toHaveAccessibleDescription(/Lead.*Builder.*Members.*Writer.*Editor/);
   expect(fields[3]).toHaveAccessibleDescription(/Administrator/);
+});
+
+it("groups and explains command agents only for ordinary roles", async () => {
+  const { ui, assign, roles, checks } = preparedVersion();
+  render(ui(assign));
+  const dialog = within(screen.getByRole("dialog"));
+  const planner = dialog.getAllByRole("combobox")[0]!;
+  const check = dialog.getByRole("combobox", { name: "Automated check (test)" });
+  const group = { name: "Agents that run checks" };
+  expect(within(planner).getByRole("group", group)).toHaveTextContent("Test runner");
+  expect(within(check).queryByRole("group", group)).toBeNull();
+  expect(check).toHaveValue(checks.test);
+  await userEvent.selectOptions(planner, checks.test);
+  expect(planner).toHaveValue(checks.test);
+  expect(planner).toHaveAccessibleDescription(/only if it also works with a model/);
+  expect(check).not.toHaveAccessibleDescription(/model/);
+  await userEvent.selectOptions(planner, roles.planner.id);
+  expect(planner).not.toHaveAccessibleDescription(/model/);
 });
 
 it.each([false, true])("never restores a prepared draft by hand (approved %s)", async approved => {
@@ -1168,7 +1256,7 @@ it("keeps edits made after submitting a start even across versions", async () =>
   expect(screen.getByRole("textbox")).toHaveValue("First edited");
 });
 
-it("keeps a manual draft when a different assignment link succeeds", async () => {
+it.each([false, true])("keeps a manual draft when a different assignment link succeeds (edited %s)", async edited => {
   const { ui, roles, assign, source } = preparedVersion();
   const { finish } = holdChange(source);
   const { rerender } = render(ui());
@@ -1177,7 +1265,9 @@ it("keeps a manual draft when a different assignment link succeeds", async () =>
   await userEvent.selectOptions(planner(), roles.builder.id);
   await userEvent.click(button("Back"));
   rerender(ui(assign));
+  if (edited) await userEvent.selectOptions(planner(), roles.approver.id);
   await userEvent.click(button("Approve version"));
+  expect(source.change).toHaveBeenCalledOnce();
   await act(async () => finish());
   rerender(ui());
   await userEvent.click(button("Approve"));
@@ -1210,13 +1300,14 @@ it("shows stopped results before the graph and links commits only within the run
       reason: "Changes requested", findings: "First\nSecond", cut: true, report: "<b>failure</b>", commit }, {}],
     merges: [{ step: "First merge", commit: "b".repeat(40) }] } };
   current.info.state = current.graph.run!.state = "stopped";
-  current.info.ended = { reason: "work_limit", detail: "<small>Stopped</small>", limit: "children" };
+  current.info.ended = { reason: "contract", detail: "<small>Stopped</small>" };
   const values = { link: "https://user@github.com/sample/project/pull/1" };
   current.graph.nodes[0]!.evidence = { kind: "work", values };
   const ui = () => <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
     service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
   const { rerender } = render(ui());
-  for (const text of [/direct children/, /<small>Stopped/, /Only part of this result/, /left out: 2/, "Open points",
+  expect(screen.queryByText("The steps below show where it stopped.")).toBeNull();
+  for (const text of [/<small>Stopped/, /Only part of this result/, /left out: 2/, "Open points",
     "Changes requested", "First Second", /Only part of the finding/, "<b>failure</b>", "Earlier merges", "First merge"]) {
     expect(screen.getByText(text)).toBeVisible();
   }
@@ -1226,11 +1317,33 @@ it("shows stopped results before the graph and links commits only within the run
   values.link = "https://github.com/sample/project/pull/1";
   rerender(ui());
   expect(screen.getByText("aaaaaaaaaa").closest("a")).toHaveAttribute("href", "https://github.com/sample/project/commit/" + commit);
-  Object.assign(values, { another: "https://github.com/another/project/pull/2" });
-  current.info.ended = { reason: "work_limit" };
+  current.graph.nodes[2]!.evidence = { kind: "work", values: { link: "https://github.com/another/project/pull/2" } };
   rerender(ui());
   expect(screen.getByText("aaaaaaaaaa").closest("a")).toBeNull();
-  expect(screen.getByText(/exceed a limit on work items/)).toBeVisible();
+});
+
+it.each([
+  ["fragment", { link: "https://github.com/team/two/pull/4#issuecomment-1" }],
+  ["query", { link: "https://github.com/team/two/pull/4?view=1" }],
+  ["unrecognized change", { link: "https://example.org/changes/4" }],
+  ["partial graph", {}],
+  ["unrelated field", { notes: "https://github.com/team/two/pull/4" }],
+] as const)("uses only unambiguous change links for stopped commits (%s)", (scenario, values) => {
+  const rows = sample();
+  const commit = "a".repeat(40);
+  const current = { ...rows.runs[0]!, result: { summary: "Stopped", open_points: [{ commit }] } };
+  current.info.state = current.graph.run!.state = "stopped";
+  current.graph.nodes[0]!.evidence = { kind: "work", values: { link: "https://github.com/team/one/pull/3" } };
+  const ui = () => <WorkflowPages {...props} page={{ run: current.info.work_item_id }}
+    service={{ ...service(), data: { ...rows, current, recent: [] } }} />;
+  const { rerender } = render(ui());
+  const link = () => screen.getByText("aaaaaaaaaa").closest("a");
+  expect(link()).toHaveAttribute("href", "https://github.com/team/one/commit/" + commit);
+  if (scenario === "partial graph") current.graph.partial = true;
+  else current.graph.nodes[2]!.evidence = { kind: "work", values };
+  rerender(ui());
+  expect(!!link()).toBe(scenario === "unrelated field");
+  expect(button("Copy full commit ID")).toBeVisible();
 });
 
 it("shows a failed check report as text and labels work values from the matching outline", async () => {
@@ -1417,13 +1530,42 @@ it("counts linked template versions independently and publishes once on the same
   expect(screen.getByText(/Version 1 · Template version 2/)).toBeVisible();
 });
 
-it("pairs the approved template with its own workspace version while a newer version waits", () => {
+it.each(["submitted", "refused", "built"])("checks the build state of a matching upgrade (%s)", state => {
+  const rows = sample();
+  const c = { ...rows.contracts[1]!, approved_version: 1, newest_version: 2 };
+  const first = { ...harness.version, contract_id: c.id, approval: { ...rows.versions[0]!.approval!, hash: harness.version.hash } };
+  const second = { ...reviewedHarness.version, contract_id: c.id, number: 2, state };
+  const data = { ...rows, contracts: [c], versions: [first, second], recent: [], library: [harness, reviewedHarness] };
+  render(<WorkflowPages {...props} page={{ id: c.id }} access={{ write: true, manage: true }} service={{ ...service(), data }} />);
+  expect(!!screen.queryByRole("button", { name: "Add template version 2" })).toBe(state !== "built");
+});
+
+it("closes start when the reviewed profile disappears from a complete library", async () => {
+  const rows = sample();
+  const c = { ...rows.contracts[1]!, approved_version: 1 };
+  const v = { ...reviewedHarness.version, contract_id: c.id, approval: { ...rows.versions[0]!.approval!, hash: reviewedHarness.version.hash } };
+  const data = { ...rows, contracts: [c], versions: [v], recent: [], library: [harness, reviewedHarness] };
+  const ui = (library?: WorkflowService["library"]) => <WorkflowPages {...props} page={{ id: c.id }}
+    access={{ write: true, manage: true }} service={{ ...service(), data, library }} />;
+  const { rerender } = render(ui());
+  await userEvent.click(button("Start workflow"));
+  data.library = [];
+  rerender(ui({ loading: false, error: "error", retry: vi.fn() }));
+  expect(screen.getByRole("dialog")).toBeVisible();
+  data.library = [writing];
+  rerender(ui());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Start workflow" })).toBeNull();
+  expect(screen.getByText(/Reviewed workflows are unavailable/)).toBeVisible();
+});
+
+it("names both versions without assuming the latest one is ready for approval", () => {
   const rows = sample();
   const c = { ...rows.contracts[1]!, approved_version: 1, newest_version: 2 };
   const v = { ...harness.version, contract_id: c.id, approval: { ...rows.versions[0]!.approval!, hash: harness.version.hash } };
   const data = { ...rows, contracts: [c], versions: [v], recent: [], library: [harness, reviewedHarness] };
   render(<WorkflowPages {...props} service={{ ...service(), data }} />);
-  expect(button(/Version 1 approved, version 2 waits for approval/)).toHaveTextContent("Template version 1 · Version 1");
+  expect(button(/Version 1 approved · Latest version 2/)).toHaveTextContent("Template version 1 · Version 1");
 });
 
 it("uses only the run’s own checks after a different version is approved", () => {
@@ -1495,6 +1637,21 @@ it.each(["zh-CN", "zh-TW"])("tells a copy from a template when only the shown na
     const different = data("Reading room guide");
     expect(different.contracts.map(x => copyId(different, x))).toEqual(["", ""]);
   } finally { await appI18n.changeLanguage("en"); }
+});
+
+it("distinguishes different original names on runs of the same later outline", () => {
+  const rows = sample();
+  const current = rows.runs[0]!;
+  const c = { ...rows.contracts[0]!, name: "North" };
+  const other = { ...c, name: "South", id: c.id.slice(0, -5) + "10001" };
+  const data = { ...rows, current, contracts: [c, other], recent: [] };
+  const ui = () => <WorkflowPages {...props} page={{ run: current.info.work_item_id }} service={{ ...service(), data }} />;
+  const { rerender } = render(ui());
+  const heading = () => screen.getByRole("heading", { name: current.title }).nextElementSibling;
+  expect(heading()).toHaveTextContent("00001");
+  current.info.contract_id = current.graph.contract.id = other.id;
+  rerender(ui());
+  expect(heading()).toHaveTextContent("10001");
 });
 
 it("keeps the copy ID on runs that show a later name", () => {

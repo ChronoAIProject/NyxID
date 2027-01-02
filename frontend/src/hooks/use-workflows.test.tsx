@@ -84,7 +84,7 @@ it("keeps a failed second page incomplete until retrying that cursor succeeds", 
   });
   await waitFor(() => expect(result.current.roster).toMatchObject({ loading: false, error: "incomplete" }));
   expect(result.current.data?.people).toHaveLength(30);
-  expect(result.current.pages).toHaveLength(0);
+  expect(result.current.moreVersions).toBeUndefined();
   act(() => result.current.roster!.retry());
   await waitFor(() => expect(result.current.data?.people).toHaveLength(32));
   expect(result.current.roster).toBeUndefined();
@@ -101,7 +101,7 @@ it("stops at ten pages with a cursor and reloads from the start on retry", async
   });
   await waitFor(() => expect(result.current.roster).toMatchObject({ loading: false, error: "incomplete" }));
   expect(count).toBe(10);
-  expect(result.current.pages).toHaveLength(0);
+  expect(result.current.moreVersions).toBeUndefined();
   shortened = true;
   act(() => result.current.roster!.retry());
   await waitFor(() => expect(result.current.roster).toBeUndefined());

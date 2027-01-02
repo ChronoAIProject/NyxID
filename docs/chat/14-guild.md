@@ -113,7 +113,9 @@ entry. The version hash identifies an exact template match.
 The directory reads approved check assignments and agent names for visible
 workflows. Recent runs omit check agents and a run names only those on its
 own graph. Workflow and run details reuse the directory to distinguish
-same-name copies by ID. The roster exposes support for expected values
+same-name copies by ID. Recent runs supply their own contract IDs when
+names are missing. The page uses the full ID if the directory is incomplete.
+The roster exposes support for expected values
 and check reports in `supports` only with the workflows flag.
 On a workflow version or run, the page loads the people, agents and
 departments for assignments, rules and the graph. It follows cursors one
@@ -142,7 +144,9 @@ version and link are open. An open form closes once its version can no
 longer be started or approved.
 
 Each picker groups people, agents by department, agents without a
-department and departments. An agent appears once, preferring a department
+department and departments. Ordinary roles put agents with `commands` in
+a final group because support for commands alone says nothing about model
+access. An agent appears once, preferring a department
 whose lead belongs to another department. The selection shows the person's
 workspace role, the agent's departments, description and owner, or the
 department's lead and members. Matching names use the role or owner. If
@@ -162,7 +166,11 @@ when assigned to an agent. Every check needs that support, `commands`
 and the exact `command:<name>` capability. A check with `report: true`
 also requires `check_reports`. A disconnected agent or an agent refused by
 `may_start` cannot take the assignment. Approval requests `may_start_for=new`
-on every agent page. In a reviewed workflow, the review
+on every agent page. A member-owned agent also requires an active owner
+with an effective role of member or higher, including the organization limit.
+NyxID intentionally excludes a self-calling agent refused for `not_listening`
+even when Guild could approve it with a working connection.
+In a reviewed workflow, the review
 in the Judging phase requires one agent who runs none of the checks.
 Agents with command support can also fill workflow roles. Fixed reviewers
 and check runners cannot do the work. A department can supply independent roles

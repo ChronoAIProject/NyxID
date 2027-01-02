@@ -1,8 +1,7 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { candidateName, isolate } from "@/lib/assistant/workspace-labels";
-import type { WorkflowData } from "@/hooks/use-workflows";
 import type { Actor } from "@/schemas/assistant_workspaces";
-import type { Candidate, Graph, Version } from "@/schemas/workspace-contracts";
+import type { Candidate, Graph, Step, Version } from "@/schemas/workspace-contracts";
 
 export { candidateName, isolate };
 
@@ -48,6 +47,30 @@ export function status(value: string) {
   }
 }
 
+export function outcome(step: Step) {
+  if (step.state === "failed") return "failed";
+  const e = step.evidence;
+  if ((e?.kind === "check" || e?.kind === "review") && step.state !== "done" && step.state !== "stale") return;
+  if (step.outcome === "failed" || step.outcome === "canceled") return step.outcome;
+  if (e?.kind === "check" && (e.timed_out || !e.passed || e.exit_code !== 0 ||
+      (step.subject?.commit && step.subject.commit !== e.commit))) return "failed";
+  if (e?.kind === "review" && !e.approved) return "changes";
+  return step.outcome;
+}
+
+export function currentTemplate(graph: Graph, step: Step, template?: boolean) {
+  return template && (step.version ?? graph.contract.version) === graph.contract.version;
+}
+
+export function stepName(g: Graph, s: Step, template?: boolean) {
+  const name = currentTemplate(g, s, template) ? words(s.name) : s.name;
+  return t("{{number}}. {{step}}", { number: s.number, step: isolate(name) });
+}
+
+export function resultLabel(step: Step, result: string) {
+  return result === "failed" && step.evidence?.kind === "check" && step.evidence.timed_out ? t("Stopped at the time limit") : status(result);
+}
+
 export function waiting(reason: string) {
   switch (reason) {
     case "blocked": return t("Another step must finish first.");
@@ -61,10 +84,6 @@ export function waiting(reason: string) {
     case "place": return t("Waiting for a free place");
     default: return other(reason);
   }
-}
-
-export function runName(library: WorkflowData["library"], { hash, name }: Graph["contract"]) {
-  return library.some(b => b.version.hash === hash && b.name === name) ? words(name) : name;
 }
 
 export function summary(key?: string, v?: Version) {

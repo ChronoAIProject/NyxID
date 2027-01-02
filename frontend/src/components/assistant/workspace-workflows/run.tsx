@@ -3,37 +3,56 @@ import { useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { ShieldCheck } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { fromLibrary, workflowError, workflowMessage, type WorkflowData, type WorkflowError, type WorkflowService } from "@/hooks/use-workflows";
-import { canHaveQuestion, type Run, type Verification } from "@/schemas/workspace-contracts";
+import { workflowError, workflowMessage, type WorkflowData, type WorkflowError, type WorkflowService } from "@/hooks/use-workflows";
+import { canHaveQuestion, type Entry, type Graph, type Run, type Verification } from "@/schemas/workspace-contracts";
 import type { Wait } from "@/schemas/workspace-map";
 import { asksByItem } from "../workspace-board/model";
 import { canAnswer } from "../workspace-map/model";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import { SectionState } from "./section";
-import { checksBy, copyId, templateVersion } from "./catalog";
+import { checksBy, copyId, type Catalog } from "./catalog";
 import { StoppedResult } from "./stopped";
 import { WorkflowGraph } from "./graph";
-import { isolate, other, nameOf, runName, status } from "./words";
+import { isolate, other, nameOf, outcome, resultLabel, status, stepName } from "./words";
 
-function event(kind: string) {
+function event({ kind, number, body, contract }: Entry, previous: Entry | undefined, graph: Graph, template: boolean) {
+  function order(value: unknown, verdict = false) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return;
+    const step = graph.nodes.find(n => n.number === value);
+    if (!step) return t("Order {{number}}", { number: value });
+    const result = verdict && outcome(step);
+    const name = stepName(graph, step, template);
+    return result ? name + " · " + resultLabel(step, result) : name;
+  }
   switch (kind) {
-    case "started": return t("Started");
-    case "event": return t("Event");
-    case "turn": return t("Step advanced");
+    case "started": return typeof body?.version === "number"
+      ? t("Started") + " · " + t("Version {{number}}", { number: body.version }) : t("Started");
+    case "event": return [t("Step answered"), order(body?.order, true)].filter(Boolean).join(" · ");
+    case "turn": {
+      // Orders are encoded. A turn processes the immediately preceding answer
+      // and can issue no orders at all, especially during parallel checks.
+      if (body && previous?.number === number - 1 && previous.contract === contract) {
+        const step = previous.kind === "event" && order(previous.body?.order);
+        if (step) return t("The workflow processed the answer for {{step}}.", { step });
+        if (previous.kind === "started" && previous.body && !graph.partial) {
+          const first = graph.nodes.filter(n => n.wave === 1).map(n => stepName(graph, n, template));
+          if (first.length) return t("First steps ordered") + " · " + first.join(", ");
+        }
+      }
+      return t("The workflow evaluated what to do next.");
+    }
     case "moved": return t("Version changed");
     case "stopped": return t("Workspace stopped");
     case "continued": return t("Workspace resumed");
-    case "ended": return t("Ended");
+    case "ended": return [t("Ended"), typeof body?.outcome === "string" && status(body.outcome),
+      body?.outcome === "done" && order(body.result_of)].filter(Boolean).join(" · ");
     default: return <bdi>{kind}</bdi>;
   }
 }
 
-function meaning({ state, ended }: Run) {
+function failure(ended: Run["ended"]) {
   switch (ended?.reason) {
-    case "contract": return t("The workflow reached its end.");
-    case "closed": return t("Someone closed the run item.");
-    case "assignee_gone": return t("The person assigned to a decision can no longer answer.");
     case "access_lost": return t("The person who started the run can no longer give work here.");
     case "order_refused": return t("The next step could not be assigned.");
     case "invalid_turn": return t("The workflow could not produce a valid next step.");
@@ -45,13 +64,20 @@ function meaning({ state, ended }: Run) {
         case "descendants": return t("The next steps would exceed the limit on all work items under the root.");
         default: return t("The next steps would exceed a limit on work items.");
       }
+    default: return t("An error ended the run.");
   }
+}
+
+function meaning({ state, ended }: Run) {
   switch (state) {
     case "running": return t("The run remains open even while the workspace is stopped.");
     case "done": return t("The workflow ended with a result.");
-    case "stopped": return t("The workflow stopped without a result or the person assigned to a decision left.");
+    case "stopped":
+      if (ended?.reason === "contract") return t("The workflow stopped without a result.");
+      if (ended?.reason === "assignee_gone") return t("The person assigned to a decision can no longer answer.");
+      return t("The workflow stopped without a result or the person assigned to a decision left.");
     case "canceled": return t("Someone closed the run item.");
-    case "failed": return t("An error ended the run.");
+    case "failed": return failure(ended);
   }
 }
 
@@ -76,8 +102,8 @@ function requestLabel(ask: Wait, decision: boolean, member: string | null | unde
   }
 }
 
-export function RunPage({ current, service, workspace, people, step, onStep }: {
-  step?: string; onStep: (step?: string) => void;
+export function RunPage({ current, service, workspace, people, step, onStep, catalog }: {
+  step?: string; onStep: (step?: string) => void; catalog: Catalog;
   current: NonNullable<WorkflowData["current"]>; service: WorkflowService; workspace: string; people: WorkflowData["people"];
 }) {
   const { info, graph, history, title } = current;
@@ -101,8 +127,9 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
       graph.run?.work_item_id !== info.work_item_id || graph.run.head !== info.head.number || graph.run.state !== info.state) {
     return <p role="alert">{t("The run changed. Reload to see the latest steps.")} <Button onClick={service.retry}>{t("Retry")}</Button></p>;
   }
-  const template = fromLibrary(service.data!.library, graph.contract.hash);
-  const match = templateVersion(service.data!.library, info.hash);
+  const entry = catalog.match(info.hash);
+  const template = !!entry;
+  const match = entry?.version;
   const checks = graph.nodes.flatMap(node => {
     if (node.kind !== "check") return [];
     const agent = node.who ?? (node.evidence?.kind === "check" ? node.evidence.by : undefined);
@@ -127,7 +154,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
       <div className="min-w-0 flex-1">
         <SectionState section={service.title} label={t("Title")} />
         <h2 tabIndex={-1} className="type-assistant-section"><bdi>{title}</bdi></h2>
-        <p className="mt-1 type-secondary text-muted-foreground"><bdi>{runName(service.data!.library, graph.contract)}</bdi>{suffix && <> · {suffix}</>} · {t("Version {{number}}", { number: info.version })}
+        <p className="mt-1 type-secondary text-muted-foreground"><bdi>{catalog.runName(graph.contract)}</bdi>{suffix && <> · {suffix}</>} · {t("Version {{number}}", { number: info.version })}
           {match && <> · {match.label}</>} · {status(info.state)}</p>
       </div>
       {["running", "stopped", "done", "failed", "canceled"].includes(info.state) &&
@@ -135,7 +162,6 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     </div>
     <SectionState section={service.runVersion} label={t("Version")} />
     <SectionState section={service.roster} label={t("Roles")} />
-    <SectionState section={service.questions} label={t("Questions and reviews")} />
     {typeof verification === "string" && verification !== "busy" && <p role="alert">
       {verification === "error" ? t("Couldn’t verify this run. Try again.") : workflowMessage(verification)}
     </p>}
@@ -152,12 +178,19 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     {info.ended && <div className="space-y-1 type-body">
       <p>{meaning(info)}</p>
       {info.ended.detail && <p dir="auto" className="whitespace-pre-wrap">{info.ended.detail}</p>}
+      {info.state === "stopped" && !current.result?.open_points?.length &&
+        <p>{t("The steps below show where it stopped.")}</p>}
     </div>}
     <StoppedResult result={current.result} graph={graph} workspace={workspace} template={template} />
     <h3 className="sr-only">{t("Steps")}</h3>
     <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_20rem]">
-      <WorkflowGraph template={template} step={step} onStep={onStep} graph={graph} version={current.version}
-        people={people} workspace={workspace} questions={questions} />
+      <div className="min-w-0 space-y-3">
+        <WorkflowGraph template={template} step={step} onStep={onStep} graph={graph} version={current.version}
+          people={people} workspace={workspace} questions={questions} />
+        <SectionState section={service.questions} label={t("Questions and reviews")} />
+        {service.moreQuestions && <Button variant="quiet" isLoading={service.moreQuestions.loading}
+          onClick={service.moreQuestions.load}>{t("Load more questions and reviews")}</Button>}
+      </div>
       <div className="min-w-0 space-y-4">
         <section className={`${ASSISTANT_BOX} space-y-2 p-4 type-body`}>
           <h3 className="type-assistant-row-title">{t("Run details")}</h3>
@@ -181,8 +214,8 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
           <h3 className="type-assistant-row-title">{t("History")}</h3>
           <SectionState section={service.history} label={t("History")} />
           {!service.history && !history.length && <p>{t("No history yet.")}</p>}
-          {history.map(row => <details key={row.number} className="space-y-2 border-t border-line pt-3">
-            <summary className="cursor-pointer">#{row.number} · {event(row.kind)}
+          {history.map((row, i) => <details key={row.number} className="space-y-2 border-t border-line pt-3">
+            <summary className="cursor-pointer">#{row.number} · {event(row, history[i - 1], graph, template)}
               {row.erased && <> · {t("Details removed")}</>}
             </summary>
             <p className="type-secondary text-faint">{workspaceDate(row.at)}</p>
@@ -190,6 +223,8 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
             <p className="type-secondary">{t("Body hash")} <code>{row.body_sha256}</code></p>
             <p className="type-secondary">{t("Entry hash")} <code>{row.hash}</code></p>
           </details>)}
+          {service.moreHistory && <Button variant="quiet" isLoading={service.moreHistory.loading}
+            onClick={service.moreHistory.load}>{t("Load more history")}</Button>}
         </section>
       </div>
     </div>
