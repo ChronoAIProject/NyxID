@@ -15,6 +15,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+const PROBE: &str = "autoplatform__probe";
+
 struct Fixture {
     state: AppState,
     owner: String,
@@ -154,15 +156,13 @@ impl Fixture {
         passed
     }
 
-    async fn mcp(&self, auth: &McpAuthContext, list: bool) -> bool {
-        let tool = "autoplatform__probe";
+    async fn mcp_response(&self, auth: &McpAuthContext, list: bool) -> Value {
         let request = JsonRpcRequest {
             jsonrpc: "2.0".into(),
             id: Some(json!(1)),
             method: if list { "tools/list" } else { "tools/call" }.into(),
-            params: (!list).then(|| json!({"name":tool,"arguments":{}})),
+            params: (!list).then(|| json!({"name":PROBE,"arguments":{}})),
         };
-        let before = self.effects.load(Ordering::SeqCst);
         let response = if list {
             Box::pin(handle_tools_list(&self.state, auth, None, &request)).await
         } else {
@@ -176,18 +176,23 @@ impl Fixture {
             ))
             .await
         };
-        let wire: Value = serde_json::from_slice(
+        serde_json::from_slice(
             &axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
                 .await
                 .unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn mcp(&self, auth: &McpAuthContext, list: bool) -> bool {
+        let before = self.effects.load(Ordering::SeqCst);
+        let wire = self.mcp_response(auth, list).await;
         if list {
             return wire["result"]["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|item| item["name"] == tool);
+                .any(|item| item["name"] == PROBE);
         }
         let passed = wire["result"]["content"].is_array() && wire["result"]["isError"] != true;
         assert_eq!(
@@ -196,6 +201,96 @@ impl Fixture {
             "{wire}"
         );
         passed
+    }
+
+    async fn app_key(&self) -> (String, auth::AuthUser, McpAuthContext) {
+        use crate::services::key_service;
+        let db = &self.state.db;
+        let connection = self.provision().await.unwrap();
+        let (_, raw) = key_service::client_keys::tests::issue_for_service(
+            db,
+            &self.owner,
+            &connection.id,
+            false,
+        )
+        .await;
+        let (_, key, credential) = key_service::validate_api_key(db, &raw).await.unwrap();
+        let rest = auth::api_key_auth_user(db, &key, credential, None, None)
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", raw.parse().unwrap());
+        let mcp = authenticate_mcp(&self.state, &headers, false)
+            .await
+            .unwrap();
+        (key.client_ownership.unwrap().client_id, rest, mcp)
+    }
+
+    async fn answer(&self, client: &str, allowed: bool) {
+        let answer = doc! {
+            "catalog_service_id": &self.catalog,
+            "allowed": allowed,
+            "version": uuid::Uuid::new_v4().to_string(),
+            "answered_at": mongodb::bson::DateTime::now(),
+        };
+        let result = self
+            .state
+            .db
+            .collection::<Document>(crate::models::consent::COLLECTION_NAME)
+            .update_one(
+                doc! {"client_id":client, "user_id":&self.owner},
+                doc! {"$set":{"service_answers":[answer]}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.matched_count, 1);
+    }
+
+    async fn approve_after(&self, change: impl Future<Output = ()>) {
+        use crate::models::approval_request::{ApprovalRequest, COLLECTION_NAME};
+        let requests = self.state.db.collection::<ApprovalRequest>(COLLECTION_NAME);
+        let pending = loop {
+            if let Some(request) = requests
+                .find_one(
+                    doc! {"user_id":&self.owner,"service_id":&self.catalog,"status":"pending"},
+                )
+                .await
+                .unwrap()
+            {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        change.await;
+        let axum::Json(decision) = crate::handlers::approvals::decide_request(
+            State(self.state.clone()),
+            test_auth_user(&self.owner),
+            axum::extract::Path(pending.id),
+            Default::default(),
+            HeaderMap::new(),
+            axum::Json(crate::handlers::approvals::DecideRequest {
+                approved: true,
+                duration_sec: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(decision.status, "approved");
+    }
+
+    async fn require_approval(&self) {
+        approval_service::set_service_approval_config(
+            &self.state.db,
+            &self.owner,
+            &self.catalog,
+            "Catalog",
+            Some(true),
+            Some(&crate::models::service_approval_config::ApprovalMode::PerRequest),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
     }
 
     async fn check(
@@ -316,6 +411,91 @@ async fn delegated_calls_use_the_acting_app_on_both_transports() {
         f.check(surface, "absent", Some("yes"), None, true).await;
         f.check(surface, "yes", Some("absent"), None, false).await;
     }
+}
+
+#[tokio::test]
+async fn calls_without_an_app_and_delegations_without_an_actor_are_distinct() {
+    let f = Fixture::new().await;
+    f.set(doc! {"app_access":"people_choose"}).await;
+    f.provision().await.unwrap();
+    for (method, client, allowed) in [
+        (AuthMethod::AccessToken, None, true),
+        (AuthMethod::Delegated, Some("yes"), false),
+    ] {
+        let mut rest = test_auth_user(&f.owner);
+        rest.auth_method = method.clone();
+        rest.oauth_client_id = client.map(str::to_owned);
+        rest.scope = "proxy".into();
+        let mut mcp = McpAuthContext::user(f.owner.clone(), method);
+        mcp.oauth_client_id = rest.oauth_client_id.clone();
+        mcp.scope = rest.scope.clone();
+        assert_eq!(f.rest(rest).await, allowed);
+        assert_eq!(f.mcp(&mcp, true).await, allowed);
+        assert_eq!(f.mcp(&mcp, false).await, allowed);
+    }
+}
+
+#[tokio::test]
+async fn keys_issued_to_an_app_carry_its_name_on_both_transports() {
+    let f = Fixture::new().await;
+    let (app, rest, mcp) = f.app_key().await;
+    f.set(doc! {"app_access":"people_choose"}).await;
+    for allowed in [true, false] {
+        f.answer(&app, allowed).await;
+        assert_eq!(f.rest(rest.clone()).await, allowed);
+        assert_eq!(f.mcp(&mcp, true).await, allowed);
+        assert_eq!(f.mcp(&mcp, false).await, allowed);
+    }
+}
+
+#[tokio::test]
+async fn rest_rechecks_the_answer_and_policy_after_approval() {
+    let f = Fixture::new().await;
+    let (app, rest, _) = f.app_key().await;
+    f.require_approval().await;
+    for change in [
+        None,
+        Some(doc! {"app_access":"closed"}),
+        Some(doc! {"refused_app_ids":[&app]}),
+    ] {
+        f.set(doc! {"app_access":"people_choose"}).await;
+        f.answer(&app, true).await;
+        let approve = f.approve_after(async {
+            match change {
+                None => f.answer(&app, false).await,
+                Some(fields) => f.set(fields).await,
+            }
+        });
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(f.rest(rest.clone()), approve)
+        })
+        .await
+        .unwrap();
+        assert!(!sent);
+    }
+}
+
+#[tokio::test]
+async fn mcp_rechecks_the_answer_after_approval() {
+    let f = Fixture::new().await;
+    let (app, _, mcp) = f.app_key().await;
+    f.require_approval().await;
+    f.set(doc! {"app_access":"people_choose"}).await;
+    f.answer(&app, true).await;
+    let (wire, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            f.mcp_response(&mcp, false),
+            f.approve_after(f.answer(&app, false))
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.effects.load(Ordering::SeqCst), 0);
+    assert_eq!(wire["result"]["isError"], true);
+    assert_eq!(
+        wire["result"]["content"][0]["text"],
+        crate::errors::AppError::NotFound("Service not found".into()).public_message()
+    );
 }
 
 #[tokio::test]

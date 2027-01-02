@@ -4381,15 +4381,32 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use uuid::Uuid;
 
+    async fn enable_catalog_app_access(db: &mongodb::Database, admin: &str) {
+        use crate::services::{feature_flag_service as flags, security_readiness_service};
+        security_readiness_service::ready_test_replica(db).await;
+        flags::set_platform_override(
+            db,
+            flags::APP_TOKEN_MANAGEMENT_FLAG_KEY,
+            &flags::FlagTarget::Global,
+            true,
+            admin,
+        )
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn catalog_app_access_admin_can_configure_and_remove_only_on_private_rows_without_platform_keys()
      {
         let db =
             crate::test_utils::connect_transaction_test_database("catalog_app_access_admin").await;
         let admin = seed_user(&db, true).await;
+        enable_catalog_app_access(&db, &admin).await;
         let state = test_app_state(db.clone());
         crate::test_utils::insert_catalog_app(&db, &admin, "blocked", None).await;
         let mut row = crate::test_utils::test_auto_connected_catalog_service();
+        row.service_category = "internal".into();
+        row.auth_method = "bearer".into();
         row.visibility = "private".into();
         row.created_by = admin.clone();
         db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
@@ -4434,7 +4451,20 @@ mod tests {
             .unwrap();
         assert!(!stored.contains_key("app_access"));
         assert!(!stored.contains_key("refused_app_ids"));
+        let _ = update(json!({"refused_app_ids":["blocked"]}))
+            .await
+            .unwrap();
+        for key in [json!({"platform_key":{}}), json!({"credential":"fixture"})] {
+            assert!(
+                matches!(update(key).await, Err(AppError::ValidationError(message)) if message.contains("platform_key"))
+            );
+        }
+        let _ = update(json!({"refused_app_ids":[]})).await.unwrap();
         let _ = update(json!({"platform_key":{}})).await.unwrap();
+        assert!(matches!(
+            update(json!({"refused_app_ids":["blocked"]})).await,
+            Err(AppError::ValidationError(message)) if message.contains("platform_key")
+        ));
         assert!(matches!(
             update(json!({"app_access":"people_choose"})).await,
             Err(AppError::ValidationError(_))
@@ -4446,6 +4476,8 @@ mod tests {
         let db =
             crate::test_utils::connect_transaction_test_database("catalog_app_access_create").await;
         let admin = seed_user(&db, true).await;
+        enable_catalog_app_access(&db, &admin).await;
+        crate::test_utils::insert_catalog_app(&db, &admin, "blocked", None).await;
         let state = test_app_state(db);
         let create = |payload| {
             create_service(
@@ -4462,10 +4494,147 @@ mod tests {
             create(request.clone()).await,
             Err(AppError::ValidationError(_))
         ));
+        let mut refused = request.clone();
+        refused.as_object_mut().unwrap().remove("app_access");
+        refused["refused_app_ids"] = serde_json::json!(["blocked"]);
+        assert!(
+            matches!(create(refused.clone()).await, Err(AppError::ValidationError(message)) if message.contains("platform_key"))
+        );
+        refused.as_object_mut().unwrap().remove("platform_key");
+        refused["auth_type"] = "bearer".into();
+        refused["service_category"] = "internal".into();
+        refused["credential"] = "fixture".into();
+        assert!(
+            matches!(create(refused).await, Err(AppError::ValidationError(message)) if message.contains("platform_key"))
+        );
         request.as_object_mut().unwrap().remove("platform_key");
         let row = create(request).await.unwrap();
         server.abort();
         assert_eq!(serde_json::to_value(row.0).unwrap()["app_access"], "closed");
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_requires_global_management_and_every_serving_replica() {
+        use crate::services::{
+            catalog_app_access::READINESS, feature_flag_service as flags,
+            security_readiness_service as fleet,
+        };
+        use serde_json::json;
+        let db = crate::test_utils::connect_transaction_test_database("catalog_app_rollout").await;
+        let admin = seed_user(&db, true).await;
+        crate::test_utils::insert_catalog_app(&db, &admin, "blocked", None).await;
+        let state = test_app_state(db.clone());
+        let (url, server) = spawn_empty_docs_server().await;
+        let create = |payload| {
+            create_service(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Default::default(),
+                Json(serde_json::from_value(payload).unwrap()),
+            )
+        };
+        let request = json!({"name":"Private service","base_url":url,"visibility":"private","auth_type":"none","app_access":"closed"});
+        assert!(
+            matches!(create(request.clone()).await, Err(AppError::ValidationError(message)) if message.contains(flags::APP_TOKEN_MANAGEMENT_FLAG_KEY))
+        );
+        enable_catalog_app_access(&db, &admin).await;
+        let row = create(request).await.unwrap().0;
+        server.abort();
+        let update = |payload| {
+            update_service(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Default::default(),
+                Path(row.id.clone()),
+                Json(serde_json::from_value(payload).unwrap()),
+            )
+        };
+        let _ = update(json!({"refused_app_ids":["blocked"]}))
+            .await
+            .unwrap();
+        let other = fleet::overlapping_test_replica(&db).await;
+        fleet::remove_test_replica_capability(&db, &other, READINESS).await;
+        for patch in [
+            json!({"app_access":"people_choose"}),
+            json!({"refused_app_ids":["blocked"]}),
+        ] {
+            assert!(
+                matches!(update(patch).await, Err(AppError::ValidationError(message)) if message.contains(READINESS))
+            );
+        }
+        flags::set_platform_override(
+            &db,
+            flags::APP_TOKEN_MANAGEMENT_FLAG_KEY,
+            &flags::FlagTarget::Global,
+            false,
+            &admin,
+        )
+        .await
+        .unwrap();
+        let _ = update(json!({"app_access":null})).await.unwrap();
+        let _ = update(json!({"refused_app_ids":[]})).await.unwrap();
+        assert!(
+            matches!(update(json!({"refused_app_ids":["blocked"]})).await, Err(AppError::ValidationError(message)) if message.contains(flags::APP_TOKEN_MANAGEMENT_FLAG_KEY))
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_only_on_private_http_outside_the_llm_gateway() {
+        use serde_json::json;
+        let db = crate::test_utils::connect_transaction_test_database("catalog_app_routes").await;
+        let admin = seed_user(&db, true).await;
+        enable_catalog_app_access(&db, &admin).await;
+        crate::test_utils::insert_catalog_app(&db, &admin, "blocked", None).await;
+        let state = test_app_state(db.clone());
+        let (url, server) = spawn_empty_docs_server().await;
+        let create = |payload| {
+            create_service(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Default::default(),
+                Json(serde_json::from_value(payload).unwrap()),
+            )
+        };
+        let ssh = json!({"name":"SSH","service_type":"ssh","visibility":"private","ssh_config":{
+            "host":"host.example.test","port":22,"certificate_auth_enabled":true,"certificate_ttl_minutes":30,"allowed_principals":[]
+        }});
+        let gateway = json!({"name":"Provider","base_url":url,"visibility":"private","auth_type":"none","slug":"llm-fixture","provider_config_id":"provider"});
+        for plain in [ssh, gateway.clone()] {
+            let mut configured = plain.clone();
+            configured["app_access"] = "closed".into();
+            assert!(
+                matches!(create(configured).await, Err(AppError::ValidationError(message)) if message.contains("app_access"))
+            );
+            let row = create(plain).await.unwrap().0;
+            let update = |payload| {
+                update_service(
+                    State(state.clone()),
+                    test_auth_user(&admin),
+                    Default::default(),
+                    Path(row.id.clone()),
+                    Json(serde_json::from_value(payload).unwrap()),
+                )
+            };
+            assert!(
+                matches!(update(json!({"refused_app_ids":["blocked"]})).await, Err(AppError::ValidationError(message)) if message.contains("refused_app_ids"))
+            );
+            db.collection::<bson::Document>(DOWNSTREAM_SERVICES)
+                .update_one(doc! {"_id":&row.id}, doc! {"$set":{"app_access":"closed"}})
+                .await
+                .unwrap();
+            assert!(
+                matches!(update(json!({"description":"updated"})).await, Err(AppError::ValidationError(message)) if message.contains("app_access"))
+            );
+            let _ = update(json!({"app_access":null})).await.unwrap();
+        }
+        for (slug, provider) in [("llm-unlinked", None), ("linked", Some("provider"))] {
+            let mut row = gateway.clone();
+            row["slug"] = slug.into();
+            row["provider_config_id"] = json!(provider);
+            row["app_access"] = "closed".into();
+            let _ = create(row).await.unwrap();
+        }
+        server.abort();
     }
 
     #[tokio::test]

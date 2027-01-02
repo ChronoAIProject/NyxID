@@ -767,11 +767,12 @@ async fn legacy_oauth_access_is_rejected_while_first_party_refresh_still_rotates
 #[tokio::test]
 async fn catalog_app_access_refresh_drops_only_unresolved_resources_after_an_answer_or_for_a_configured_slug()
  {
-    for (configured, answer, slug) in [
-        (false, None, "gone"),
-        (true, None, "gone"),
-        (false, Some(false), "renamed"),
-        (false, Some(true), "renamed"),
+    for (configured, retired, answer, slug) in [
+        (false, false, None, "gone"),
+        (false, true, None, "gone"),
+        (true, false, None, "gone"),
+        (false, false, Some(false), "renamed"),
+        (false, false, Some(true), "renamed"),
     ] {
         let f = Fixture::new().await;
         let owner = f.user.to_string();
@@ -780,6 +781,16 @@ async fn catalog_app_access_refresh_drops_only_unresolved_resources_after_an_ans
         row.slug = "gone".into();
         row.visibility = "private".into();
         let mut stored = mongodb::bson::to_document(&row).unwrap();
+        if retired {
+            let mut old = stored.clone();
+            old.insert("_id", "retired");
+            old.insert("is_active", false);
+            old.insert("app_access", "closed");
+            f.db.collection("downstream_services")
+                .insert_one(old)
+                .await
+                .unwrap();
+        }
         if configured {
             stored.insert("app_access", "closed");
         }
