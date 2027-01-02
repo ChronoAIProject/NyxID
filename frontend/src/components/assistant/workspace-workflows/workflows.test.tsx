@@ -1140,3 +1140,58 @@ it.each(["add", "start"])("only opens the %s result on the page that sent the re
     unmount();
   }
 });
+
+it("keeps edits made after submitting a start even across versions", async () => {
+  const { source } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [];
+  source.data.versions.push({ ...v, number: 2 });
+  const { finish } = holdChange(source);
+  const ui = (version: number) => <WorkflowPages {...props} service={source} page={{ id: v.contract_id, version }}
+    access={{ manage: true, write: true }} />;
+  const { rerender } = render(ui(1));
+  await userEvent.click(button("Start workflow"));
+  const form = within(screen.getByRole("dialog"));
+  await userEvent.type(form.getByRole("textbox"), "First");
+  await userEvent.click(form.getByRole("button", { name: "Start workflow" }));
+  await userEvent.type(form.getByRole("textbox"), " edited");
+  rerender(ui(2));
+  await act(async () => finish(source.data.runs[0]!.info.work_item_id));
+  rerender(ui(1));
+  await userEvent.click(button("Start workflow"));
+  expect(screen.getByRole("textbox")).toHaveValue("First edited");
+});
+
+it("keeps a manual draft when a different assignment link succeeds", async () => {
+  const { ui, roles, assign, source } = preparedVersion();
+  const { finish } = holdChange(source);
+  const { rerender } = render(ui());
+  const planner = () => within(screen.getByRole("dialog")).getAllByRole("combobox")[0]!;
+  await userEvent.click(button("Approve"));
+  await userEvent.selectOptions(planner(), roles.builder.id);
+  await userEvent.click(button("Back"));
+  rerender(ui(assign));
+  await userEvent.click(button("Approve version"));
+  await act(async () => finish());
+  rerender(ui());
+  await userEvent.click(button("Approve"));
+  expect(planner()).toHaveValue(roles.builder.id);
+});
+
+it.each(["write access", "approval"])("isolates a failed start after losing %s", async loss => {
+  const { source } = preparedVersion();
+  const v = source.data.versions[0]!;
+  v.outline.needs = [];
+  const { fail } = holdChange(source);
+  const ui = (write: boolean) => <WorkflowPages {...props} service={source}
+    page={{ id: v.contract_id, version: v.number }} access={{ manage: true, write }} />;
+  const { rerender } = render(ui(true));
+  await userEvent.click(button("Start workflow"));
+  await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Start workflow" }));
+  if (loss === "approval") source.data.contracts[0]!.approved_version = 2;
+  rerender(ui(loss !== "write access"));
+  await act(async () => fail(new Error()));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await userEvent.click(button(loss === "approval" ? "Approve" : "Change assignments"));
+  expect(screen.queryByText(/Couldn’t save this change/)).toBeNull();
+});
