@@ -1169,6 +1169,29 @@ describe("AiKeyConfirm — manage-scopes mode (issue #917 CLI --set)", () => {
     );
   });
 
+  it.each([
+    ["media", "media.write"],
+    ["media.write", "media"],
+  ])("keeps %s when the CLI requests %s", async (granted, requested) => {
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/keys/svc-1")
+        return { ...existingKey, granted_scopes: [granted], oauth_app_source: "platform" };
+      if (path === "/catalog/api-twitter")
+        return { ...twitterEntry, platform_scope_allowlist: [granted] };
+      throw new Error(`unexpected GET ${path}`);
+    });
+    render(
+      <AiKeyConfirm {...baseProps} prefill={{ reconnect_key_id: "svc-1", scope_override: [requested] }} />,
+      { wrapper: createWrapper() },
+    );
+    const button = await screen.findByRole("button", { name: /Re-authorize with these permissions/i });
+    expect(button).toBeEnabled();
+    expect(screen.queryByText(/may stop apps that rely on it/)).toBeNull();
+    expect(screen.getByRole("button", { name: /Upload media/i })).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(button);
+    expect(mockOAuthFlow).toHaveBeenCalledWith(expect.objectContaining({ scopeOverride: [requested] }));
+  });
+
   it("seeds the picker from --set scope_override and hands it to OAuthFlow", async () => {
     const user = userEvent.setup();
     render(

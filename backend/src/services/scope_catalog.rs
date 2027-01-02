@@ -157,6 +157,7 @@ pub fn platform_scope_allowlist(slug: &str) -> Option<&'static [&'static str]> {
             "tweet.write",
             "users.read",
             "offline.access",
+            "media",
             "media.write",
             "dm.read",
             "dm.write",
@@ -170,6 +171,40 @@ pub fn platform_scope_allowlist(slug: &str) -> Option<&'static [&'static str]> {
         "linkedin" => Some(&["openid", "profile", "email", "w_member_social"]),
         _ => None,
     }
+}
+
+// Keep the spelling used by existing permission fingerprints and the scope picker.
+fn aliases(slug: &str) -> &'static [(&'static str, &'static str)] {
+    match slug {
+        "twitter" => &[("media", "media.write")],
+        _ => &[],
+    }
+}
+
+pub(crate) fn canonical_scope<'a>(slug: &str, scope: &'a str) -> &'a str {
+    aliases(slug)
+        .iter()
+        .find_map(|&(alias, name)| (scope == alias).then_some(name))
+        .unwrap_or(scope)
+}
+
+pub(crate) fn granted_scopes<'a>(slug: &str, raw: &'a str) -> std::collections::BTreeSet<&'a str> {
+    raw.split_whitespace()
+        .map(|scope| canonical_scope(slug, scope))
+        .collect()
+}
+
+pub(crate) fn for_recorded_grants(slug: &str) -> Option<Vec<ScopeCatalogEntry>> {
+    let mut catalog = for_provider(slug)?;
+    for &(alias, name) in aliases(slug) {
+        if let Some(entry) = catalog.iter().find(|entry| entry.scope == name) {
+            catalog.push(ScopeCatalogEntry {
+                scope: alias.into(),
+                ..entry.clone()
+            });
+        }
+    }
+    Some(catalog)
 }
 
 /// Curated available-scope menu for a provider, keyed by its `ProviderConfig`
@@ -1325,6 +1360,9 @@ mod tests {
     fn twitter_includes_media_write_as_sensitive() {
         let cat = for_provider("twitter").unwrap();
         let media = cat.iter().find(|e| e.scope == "media.write").unwrap();
+        assert_eq!(cat.iter().filter(|e| e.label == "Upload media").count(), 1);
+        let allowed = platform_scope_allowlist("twitter").unwrap();
+        assert!(allowed.contains(&"media") && allowed.contains(&"media.write"));
         assert!(media.sensitive);
     }
 

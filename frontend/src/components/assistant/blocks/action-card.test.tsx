@@ -635,6 +635,42 @@ describe("ActionCard", () => {
     expect(onResolve).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["media", "media.write", "Finish mock connection"],
+    ["media.write", "media", "Hand off to provider"],
+  ])("confirms %s when X records %s via %s", async (required, granted, action) => {
+    const key = reauthorizationKey({ catalog_service_slug: "api-twitter" });
+    mockReauthorizationReads(
+      key,
+      reauthorizationCatalog({ slug: "api-twitter" }),
+      reauthorizationEvidence({ granted_scopes: [granted] }),
+    );
+    const onResolve = vi.fn();
+    const onBlock = vi.fn();
+    renderCard(
+      <ActionCard
+        block={reauthorizeBlock({ params: {
+          variant: "service_reauthorize",
+          user_service_id: "service-existing",
+          requested_scopes: [required],
+        } })}
+        onProgress={vi.fn()}
+        onBlock={onBlock}
+        onResolve={onResolve}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Re-authorize" }));
+    await screen.findByRole("dialog");
+    mockReauthorizationReads(
+      { ...key, last_authorized_at: "2026-08-17T00:01:00Z" },
+      reauthorizationCatalog({ slug: "api-twitter" }),
+      reauthorizationEvidence({ granted_scopes: [granted] }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: action }));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ disposition: "completed" })));
+    expect(onBlock).not.toHaveBeenCalled();
+  });
+
   it("blocks instead of reporting completed when the provider withheld a requested scope", async () => {
     let keyReads = 0;
     mockGet.mockImplementation((path: string) => {

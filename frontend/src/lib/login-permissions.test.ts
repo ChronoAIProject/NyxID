@@ -4,6 +4,7 @@ import {
   compareKey,
   exactConnectionDefaults,
   permissionOptions,
+  requestedProblems,
   draftSummary,
   effectiveLoginConnections,
 } from "./login-permissions";
@@ -249,6 +250,26 @@ describe("device login permission comparisons", () => {
     expect(exactConnectionDefaults(requestedRead, inventory, "user")).toEqual(
       [],
     );
+  });
+  it.each([
+    ["media.write", "media"],
+    ["media", "media.write"],
+  ])("matches %s with a recorded %s only for X", (required, granted) => {
+    const inventory = loginInventory();
+    const connection = inventory.connections[0]!;
+    connection.granted_scopes = [granted];
+    const key = inventory.options.keys[0]!;
+    const requested = { ...requestedRead, service_permissions: [`github::${required}`] };
+    expect(compareKey(key, requested, inventory).matches).toBe(false);
+    connection.catalog_service_slug = "api-twitter";
+    inventory.catalog.push({ slug: "api-twitter", name: "X", default_scopes: ["media.write"] });
+    requested.service_permissions = [`api-twitter::${required}`];
+    expect(requestedProblems(requested, inventory)).toEqual([]);
+    expect(exactConnectionDefaults(requested, inventory, "user")).toEqual(["svc"]);
+    expect(compareKey(key, requested, inventory)).toMatchObject({ matches: true, exact: true });
+    expect(permissionOptions(inventory).filter((o) => o.group === "api-twitter")).toHaveLength(1);
+    requested.service_permissions = [required];
+    expect(requestedProblems(requested, inventory)).toEqual([]);
   });
   it("counts a canonical provider permission once per connection", () => {
     const inventory = loginInventory();

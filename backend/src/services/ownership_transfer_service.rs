@@ -189,12 +189,10 @@ async fn inspect_x_credential(
     })?;
     // Bind the account and its authority. Token rotation and lease timing are
     // checked against live state under the refresh lease, outside consent.
-    let scopes = key
-        .token_scopes
-        .as_deref()
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<std::collections::BTreeSet<_>>();
+    let scopes = super::scope_catalog::granted_scopes(
+        "twitter",
+        key.token_scopes.as_deref().unwrap_or_default(),
+    );
     version_material.push(doc! {
         "kind":"oauth_credential", "id":&key.id, "owner":&key.user_id,
         "source":&key.source, "source_id":&key.source_id, "type":&key.credential_type,
@@ -240,10 +238,9 @@ async fn inspect_x_credential(
     } else {
         crate::services::channel_adapters::x::REQUIRED_SCOPES
     };
-    if required_scopes
-        .iter()
-        .any(|required| !scopes.contains(required))
-    {
+    if required_scopes.iter().any(|required| {
+        !scopes.contains(super::scope_catalog::canonical_scope("twitter", required))
+    }) {
         blockers.push("The X OAuth credential is missing required channel permissions".into());
         candidate = false;
     }

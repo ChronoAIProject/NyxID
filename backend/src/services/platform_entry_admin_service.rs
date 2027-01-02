@@ -754,6 +754,16 @@ async fn lifecycle_snapshot(
         projected.insert("keys", bson::to_bson(&keys).map_err(|_| refused())?);
         transport_projection.push(projected);
     }
+    let bot_model: ChannelBot = bson::from_document(bot.clone()).map_err(|_| refused())?;
+    let cache =
+        std::sync::Arc::new(super::provider_token_exchange_service::TokenExchangeCache::new());
+    let adapter = super::channel_adapters::resolve_adapter(&bot_model.platform, &cache)?;
+    let oauth_provider = match adapter.credential_resolution() {
+        super::channel_platform::CredentialResolution::OAuthConnection {
+            provider_slug, ..
+        } => Some(provider_slug),
+        super::channel_platform::CredentialResolution::StoredToken => None,
+    };
     // OAuth access-token refresh and benign API-key touches are not credential
     // replacement. Review only the persistent account/provider/epoch authority.
     let connection = if let Ok(id) = bot.get_str("connection_id") {
@@ -776,24 +786,19 @@ async fn lifecycle_snapshot(
                         "user_oauth_client_id_encrypted",
                     ],
                 );
-                let scopes = row
-                    .get_str("token_scopes")
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
+                let scopes = super::scope_catalog::granted_scopes(
+                    oauth_provider.unwrap_or_default(),
+                    row.get_str("token_scopes").unwrap_or_default(),
+                )
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
                 projection.insert("token_scopes", scopes);
                 projection
             })
     } else {
         None
     };
-    let bot_model: ChannelBot = bson::from_document(bot.clone()).map_err(|_| refused())?;
-    let cache =
-        std::sync::Arc::new(super::provider_token_exchange_service::TokenExchangeCache::new());
-    let adapter = super::channel_adapters::resolve_adapter(&bot_model.platform, &cache)?;
     let mut signing = Vec::new();
     if let Some(descriptor) = adapter.platform_credentials() {
         signing.push(
@@ -804,10 +809,7 @@ async fn lifecycle_snapshot(
                 .map(|row| review_fields(&row, &["_id", "provider", "secrets", "fields"])),
         );
     }
-    if let super::channel_platform::CredentialResolution::OAuthConnection {
-        provider_slug, ..
-    } = adapter.credential_resolution()
-    {
+    if let Some(provider_slug) = oauth_provider {
         signing.push(
             db.collection::<Document>(crate::models::provider_config::COLLECTION_NAME)
                 .find_one(doc! {"slug":provider_slug})

@@ -1,8 +1,8 @@
+use super::service_history::mutation::{OAuthCompletion, update_oauth_key};
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
 use mongodb::{Database, options::ReturnDocument};
-use std::future::IntoFuture;
 use uuid::Uuid;
 
 use crate::crypto::aes::EncryptionKeys;
@@ -852,6 +852,7 @@ pub async fn write_oauth_tokens_to_key(
         expires_at,
         app_source,
         None,
+        None,
     )
     .await
 }
@@ -867,6 +868,7 @@ pub async fn write_oauth_tokens_to_key_with_issuing_app(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
     issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
+    reconnect_state: Option<&str>,
 ) -> AppResult<()> {
     use super::credential_record_service as records;
     let selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
@@ -978,17 +980,25 @@ pub async fn write_oauth_tokens_to_key_with_issuing_app(
         &set_doc.clone(),
         access_token,
         refresh_token,
-        crate::services::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
-            .update_one(
-                predicate,
-                vec![
-                    doc! { "$set": set_doc },
-                    doc! { "$unset": ["oauth_attempt_nonce"] },
-                ],
-            )
-            .into_future(),
+        async {
+            let update = vec![
+                doc! { "$set": set_doc },
+                doc! { "$unset": ["oauth_attempt_nonce"] },
+            ];
+            match reconnect_state {
+                Some(state) => {
+                    update_oauth_key(db, predicate, update, OAuthCompletion::Reconnect(state)).await
+                }
+                None => {
+                    super::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
+                        .update_one(predicate, update)
+                        .await
+                }
+            }
+        },
     )
-    .await??;
+    .await?
+    .map_err(super::api_key_mutation_service::map_transaction_error)?;
 
     if result.matched_count == 0 {
         return Err(AppError::NotFound(format!(
@@ -1031,12 +1041,38 @@ pub async fn write_chat_oauth_tokens_to_key(
         expires_at,
         app_source,
         None,
+        None,
     )
     .await
 }
 
+pub(crate) struct ImageWrite<'a> {
+    pub key: UserApiKey,
+    pub predicate: bson::Document,
+    pub service_id: &'a str,
+    pub started_at: chrono::DateTime<Utc>,
+    pub app: &'a super::user_credentials_service::ResolvedOAuthCredentials,
+}
+
+pub(crate) async fn clear_image_attempt(
+    db: &Database,
+    owner: &str,
+    key_id: &str,
+    attempt: &str,
+) -> AppResult<u64> {
+    Ok(
+        super::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":key_id,"user_id":owner,"oauth_attempt_nonce":attempt},
+                doc! {"$unset":{"oauth_attempt_nonce":""}},
+            )
+            .await?
+            .modified_count,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn write_chat_oauth_tokens_to_key_with_issuing_app(
+pub(crate) async fn write_chat_oauth_tokens_to_key_with_issuing_app(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     connection_id: &str,
@@ -1047,20 +1083,31 @@ pub async fn write_chat_oauth_tokens_to_key_with_issuing_app(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
     issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
+    image: Option<ImageWrite<'_>>,
 ) -> AppResult<bool> {
     use super::credential_record_service as records;
-    let mut selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
-    selector.insert("oauth_attempt_nonce", attempt_nonce);
-    let Some(raw) = db
-        .collection::<bson::Document>(COLLECTION_NAME)
-        .find_one(selector)
-        .await?
-    else {
-        return Ok(false);
+    let (key, predicate, image) = if let Some(image) = image {
+        (
+            image.key,
+            image.predicate,
+            Some((image.service_id, image.app, image.started_at)),
+        )
+    } else {
+        let mut selector =
+            doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
+        selector.insert("oauth_attempt_nonce", attempt_nonce);
+        let Some(raw) = db
+            .collection::<bson::Document>(COLLECTION_NAME)
+            .find_one(selector)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let key: UserApiKey = bson::from_document(raw.clone())
+            .map_err(|_| AppError::Internal("Invalid credential storage".into()))?;
+        let predicate = records::exact_source_filter(COLLECTION_NAME, &raw)?;
+        (key, predicate, None)
     };
-    let key: UserApiKey = bson::from_document(raw.clone())
-        .map_err(|_| AppError::Internal("Invalid credential storage".into()))?;
-    let predicate = records::exact_source_filter(COLLECTION_NAME, &raw)?;
     let mut versions = key.secret_context_versions.clone();
     let access_enc = records::encrypt(
         encryption_keys,
@@ -1130,20 +1177,53 @@ pub async fn write_chat_oauth_tokens_to_key_with_issuing_app(
         observation.insert("issuing_app", doc!{"$literal":bson::to_bson(app).map_err(|_| AppError::Internal("Invalid issuing application".into()))?});
     }
 
+    let completion = if let Some((service, app, started_at)) = image {
+        set_doc.insert("connection_id", doc! {"$literal":connection_id});
+        set_doc.insert("credential_source", app.app_source.as_str());
+        if key.user_oauth_client_id_encrypted.is_none() && app.app_source == OAuthAppSource::Byo {
+            set_doc.extend(
+                byo_client_fields(
+                    encryption_keys,
+                    &key,
+                    &mut versions,
+                    &app.client_id,
+                    app.client_secret.as_deref().map(String::as_str),
+                )
+                .await?,
+            );
+        }
+        Some(OAuthCompletion::Image {
+            service: doc! {"_id": service, "user_id": &key.user_id, "api_key_id": &key.id,
+            "is_active": true, "credential_binding":{"$ne":"platform"}, "deleted_at":null},
+            states: doc! {
+                "user_id": &key.user_id,
+                "provider_config_id": &key.provider_config_id,
+                "created_at": {"$lte": bson::DateTime::from_chrono(started_at)},
+                "$or": [{"connection_id": connection_id}, {"image_consent.key_id": &key.id}],
+            },
+        })
+    } else {
+        None
+    };
+    let update = vec![
+        doc! {"$set":set_doc.clone()},
+        doc! {"$unset":["oauth_attempt_nonce"]},
+    ];
     let result = super::personal_erasure_service::issuance::key_mutation(
         doc! {"connection_id":connection_id},
-        &set_doc.clone(),
+        &set_doc,
         access_token,
         refresh_token,
-        crate::services::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
-            .update_one(
-                predicate,
-                vec![
-                    doc! { "$set": set_doc },
-                    doc! { "$unset": ["oauth_attempt_nonce"] },
-                ],
-            )
-            .into_future(),
+        async {
+            match completion {
+                Some(completion) => update_oauth_key(db, predicate, update, completion).await,
+                None => {
+                    super::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
+                        .update_one(predicate, update)
+                        .await
+                }
+            }
+        },
     )
     .await??;
 
@@ -1948,6 +2028,30 @@ pub async fn embed_byo_oauth_client_on_connection(
     let key: UserApiKey = bson::from_document(raw.clone())
         .map_err(|_| AppError::Internal("Invalid credential storage".into()))?;
     let mut versions = key.secret_context_versions.clone();
+    let mut fields = byo_client_fields(keys, &key, &mut versions, client_id, client_secret).await?;
+    fields.insert("updated_at", bson::DateTime::from_chrono(Utc::now()));
+    let result = super::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
+        .update_one(
+            records::exact_source_filter(COLLECTION_NAME, &raw)?,
+            doc! {"$set":fields},
+        )
+        .await?;
+    if result.matched_count != 1 {
+        return Err(AppError::Conflict(
+            "BYO connection changed before credential admission".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn byo_client_fields(
+    keys: &EncryptionKeys,
+    key: &UserApiKey,
+    versions: &mut std::collections::BTreeMap<String, u8>,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> AppResult<bson::Document> {
+    use super::credential_record_service as records;
     let cid = records::encrypt(
         keys,
         COLLECTION_NAME,
@@ -1957,7 +2061,7 @@ pub async fn embed_byo_oauth_client_on_connection(
         client_id.as_bytes(),
     )
     .await?;
-    records::mark_version(&mut versions, keys, "user_oauth_client_id_encrypted");
+    records::mark_version(versions, keys, "user_oauth_client_id_encrypted");
     let secret = match client_secret {
         Some(value) => {
             let encrypted = records::encrypt(
@@ -1969,7 +2073,7 @@ pub async fn embed_byo_oauth_client_on_connection(
                 value.as_bytes(),
             )
             .await?;
-            records::mark_version(&mut versions, keys, "user_oauth_client_secret_encrypted");
+            records::mark_version(versions, keys, "user_oauth_client_secret_encrypted");
             Some(encrypted)
         }
         None => {
@@ -1977,18 +2081,11 @@ pub async fn embed_byo_oauth_client_on_connection(
             None
         }
     };
-    let result=super::service_history::collection::<UserApiKey>(db,COLLECTION_NAME).update_one(
-        records::exact_source_filter(COLLECTION_NAME,&raw)?,doc! {"$set":{
-            "user_oauth_client_id_encrypted":optional_binary_bson(Some(&cid)),"user_oauth_client_secret_encrypted":optional_binary_bson(secret.as_ref()),
-            "secret_context_versions":bson::to_bson(&versions).map_err(|_|AppError::Internal("Invalid credential version map".into()))?,
-            "updated_at":bson::DateTime::from_chrono(Utc::now())}}
-    ).await?;
-    if result.matched_count != 1 {
-        return Err(AppError::Conflict(
-            "BYO connection changed before credential admission".into(),
-        ));
-    }
-    Ok(())
+    Ok(doc! {
+        "user_oauth_client_id_encrypted":optional_binary_bson(Some(&cid)),
+        "user_oauth_client_secret_encrypted":optional_binary_bson(secret.as_ref()),
+        "secret_context_versions":bson::to_bson(versions).map_err(|_|AppError::Internal("Invalid credential version map".into()))?,
+    })
 }
 
 fn optional_string_bson(value: Option<&str>) -> bson::Bson {
@@ -3172,6 +3269,7 @@ mod tests {
     ) -> OAuthState {
         let now = Utc::now();
         OAuthState {
+            image_consent: None,
             apex_issuing_app: None,
             apex_revision: None,
             launch_proof_hash: None,

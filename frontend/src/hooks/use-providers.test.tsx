@@ -296,6 +296,31 @@ describe("useInitiateOAuth query building", () => {
     expect(mockGet).toHaveBeenCalledWith("/providers/github/connect/oauth");
   });
 
+  it("flags only explicit image consent on a chat reconnect", async () => {
+    mockGet.mockResolvedValue({ authorization_url: "https://provider.example" });
+    const { result } = renderHook(() => useInitiateOAuth(), { wrapper: createWrapper() });
+    const request = { providerId: "provider", keyId: "service", flow: "cc" as const, scopeOverride: ["media"] };
+    await result.current.mutateAsync(request);
+    expect(mockGet).toHaveBeenLastCalledWith("/providers/provider/connect/oauth?scope_override=media&key_id=service&flow=cc");
+    await result.current.mutateAsync({ ...request, allowImages: true });
+    expect(mockGet).toHaveBeenLastCalledWith("/providers/provider/connect/oauth?scope_override=media&key_id=service&flow=cc&allow_images=true");
+  });
+
+  it("reads the connections again after a refused image consent only", async () => {
+    mockGet.mockRejectedValue(new Error("ended"));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const reads = vi.spyOn(queryClient, "invalidateQueries");
+    const { result } = renderHook(() => useInitiateOAuth(), {
+      wrapper: ({ children }: PropsWithChildren) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+    });
+    await expect(result.current.mutateAsync({ providerId: "p", keyId: "s" })).rejects.toThrow("ended");
+    expect(reads).not.toHaveBeenCalled();
+    await expect(result.current.mutateAsync({ providerId: "p", keyId: "s", allowImages: true })).rejects.toThrow("ended");
+    expect(reads).toHaveBeenCalledWith({ queryKey: ["keys"] });
+  });
+
   it("builds redirect_path, comma-joined scope, target_org_id and key_id", async () => {
     mockGet.mockResolvedValue({ authorization_url: "https://x" });
     const { result } = renderHook(() => useInitiateOAuth(), {

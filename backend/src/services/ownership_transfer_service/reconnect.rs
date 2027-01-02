@@ -12,6 +12,7 @@ use crate::{
     services::{
         audit_service::{self, AuditActor},
         connect_link_service as links, erasure_admission, org_membership_authority,
+        scope_catalog::canonical_scope,
         security_effect_service, security_readiness_service, user_service_service,
     },
 };
@@ -394,10 +395,16 @@ impl Plan {
         let Some(key)=db.collection::<UserApiKey>(USER_API_KEYS)
             .find_one(doc!{"_id":key_id,"user_id":&self.row.new_owner_user_id,"provider_config_id":&self.slot.provider,"status":"active"})
             .session(&mut *tx).await? else {return Ok(None)};
+        let provider = self.catalog.provider_slug.as_deref().unwrap_or_default();
         let granted = scopes(key.token_scopes.as_deref());
         if key.credential_epoch < 1
             || key.expires_at.is_some_and(|t| t <= Utc::now())
-            || self.slot.scopes.iter().any(|s| !granted.contains(s))
+            || self.slot.scopes.iter().any(|scope| {
+                let required = canonical_scope(provider, scope);
+                !granted
+                    .iter()
+                    .any(|held| canonical_scope(provider, held) == required)
+            })
             || (matches!(self.catalog.connect_method(), "oauth" | "device_code")
                 && key.access_token_encrypted.is_none())
             || (self.catalog.connect_method() == "api_key" && key.credential_encrypted.is_none())

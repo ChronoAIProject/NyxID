@@ -36,7 +36,7 @@ import { OrgScopeSelect } from "@/components/shared/org-scope-select";
 import { useOrgs } from "@/hooks/use-orgs";
 import { ApiError, api } from "@/lib/api-client";
 import { UpstreamScopePicker } from "@/components/shared/upstream-scope-picker";
-import { includeRequiredScopes } from "@/lib/parse-additional-scopes";
+import { includeRequiredScopes, includesScope } from "@/lib/parse-additional-scopes";
 import { cn } from "@/lib/utils";
 import type { ScopeCatalogEntry } from "@/types/keys";
 import { ArrowRight, ExternalLink } from "lucide-react";
@@ -476,6 +476,7 @@ function ManageScopesPanel({
   const selectedScopes = includeRequiredScopes(
     [...(override ?? seedScopes), ...lockedScopes],
     entry?.scope_catalog ?? [],
+    catalogSlug,
   );
   const scopeOverride =
     override !== null ||
@@ -489,12 +490,12 @@ function ManageScopesPanel({
     setOverride(scopes);
     setRemovalAcknowledged(false);
   };
-  const removedScopes = granted.filter((scope) => !selectedScopes.includes(scope));
+  const removedScopes = granted.filter((scope) => !includesScope(catalogSlug, selectedScopes, scope));
   const platformAllowlist = key?.oauth_app_source === "platform"
     ? entry?.platform_scope_allowlist
     : null;
   const blockedScopes = platformAllowlist
-    ? selectedScopes.filter((scope) => !platformAllowlist.includes(scope))
+    ? selectedScopes.filter((scope) => !includesScope(catalogSlug, platformAllowlist, scope))
     : [];
 
   const [authFlowActive, setAuthFlowActive] = useState(false);
@@ -563,6 +564,7 @@ function ManageScopesPanel({
       </div>
 
       <UpstreamScopePicker
+        catalogSlug={catalogSlug}
         catalog={entry.scope_catalog ?? []}
         defaultScopes={entry.default_scopes ?? []}
         value={selectedScopes}
@@ -1064,6 +1066,7 @@ function CatalogConfirmForm({
   const selectedScopes = includeRequiredScopes(
     scopeSelection,
     entry.scope_catalog ?? [],
+    entry.slug,
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1076,7 +1079,7 @@ function CatalogConfirmForm({
     const allowlist = entry.platform_scope_allowlist;
     if (source === "managed" && allowlist) {
       setSelectedScopes((current) =>
-        current.filter((scope) => allowlist.includes(scope)),
+        current.filter((scope) => includesScope(entry.slug, allowlist, scope)),
       );
     }
   }
@@ -1441,6 +1444,7 @@ function CatalogConfirmForm({
 
         {supportsAdditionalScopes ? (
           <UpstreamScopePicker
+            catalogSlug={entry.slug}
             catalog={entry.scope_catalog ?? []}
             defaultScopes={entry.default_scopes ?? []}
             value={selectedScopes}

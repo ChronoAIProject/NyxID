@@ -24,7 +24,19 @@ fn pending_callback_context_version() -> i32 {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct ImageConsent {
+    pub service_id: String,
+    pub key_id: String,
+    pub credential_epoch: i64,
+    pub key_updated_ms: i64,
+    pub client_fingerprint: String,
+    pub account_fingerprint: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_consent: Option<ImageConsent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apex_issuing_app: Option<super::user_api_key::OAuthIssuingApp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +132,7 @@ mod tests {
     #[test]
     fn bson_roundtrip() {
         let state = OAuthState {
+            image_consent: None,
             apex_issuing_app: None,
             apex_revision: None,
             history_context: None,
@@ -165,6 +178,7 @@ mod tests {
     #[test]
     fn bson_roundtrip_device_code_flow() {
         let state = OAuthState {
+            image_consent: None,
             apex_issuing_app: None,
             apex_revision: None,
             history_context: None,
@@ -203,6 +217,7 @@ mod tests {
         let sa_id = uuid::Uuid::new_v4().to_string();
         let redirect = "/admin/service-accounts/some-sa-id".to_string();
         let state = OAuthState {
+            image_consent: None,
             apex_issuing_app: None,
             apex_revision: None,
             history_context: None,

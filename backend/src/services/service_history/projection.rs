@@ -345,7 +345,7 @@ pub async fn record_changes(
                     .session(&mut *session)
                     .await?
             {
-                let reviewed = crate::services::scope_catalog::for_provider(&provider.slug)
+                let reviewed = crate::services::scope_catalog::for_recorded_grants(&provider.slug)
                     .unwrap_or_default();
                 let scopes = |document: Option<&Document>| {
                     document

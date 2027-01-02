@@ -1034,7 +1034,8 @@ async fn equivalent_scope_reordering_retains_identity_but_fences_an_already_capt
         .rev()
         .copied()
         .collect::<Vec<_>>()
-        .join("  ");
+        .join("  ")
+        .replace("media.write", "media");
     state
         .db
         .collection::<bson::Document>(crate::models::user_api_key::COLLECTION_NAME)

@@ -251,7 +251,9 @@ pub async fn list(
     )?;
     let scope_catalogs: HashMap<_, _> = providers
         .into_iter()
-        .filter_map(|row| scope_catalog::for_provider(&row.slug).map(|scopes| (row.id, scopes)))
+        .filter_map(|row| {
+            scope_catalog::for_recorded_grants(&row.slug).map(|scopes| (row.id, scopes))
+        })
         .collect();
     let operations: HashMap<_, _> = operations
         .into_iter()
@@ -512,7 +514,7 @@ mod tests {
             .insert_many([
                 doc! {
                     "_id": &oauth_key, "user_id": &actor, "status": "active", "credential_type": "oauth2",
-                    "provider_config_id": &provider, "token_scopes": "repo provider:custom",
+                    "provider_config_id": &provider, "token_scopes": "media.write media",
                     "access_token_encrypted": "never returned",
                 },
                 doc! {
@@ -522,7 +524,7 @@ mod tests {
             ])
             .await.unwrap();
         db.collection::<Document>(provider_config::COLLECTION_NAME)
-            .insert_one(doc! { "_id": provider, "slug": "github" })
+            .insert_one(doc! { "_id": provider, "slug": "twitter" })
             .await
             .unwrap();
         db.collection::<Document>(downstream_service::COLLECTION_NAME)
@@ -572,7 +574,13 @@ mod tests {
         let oauth = row(&oauth_id);
         assert!(matches!(oauth.source, CredentialSource::Personal));
         assert_eq!(oauth.credential_kind, CredentialKind::OAuth);
-        assert_eq!(oauth.upstream_scopes.as_ref().unwrap().len(), 2);
+        let grants = oauth.upstream_scopes.as_ref().unwrap();
+        assert_eq!(grants.len(), 2);
+        for grant in grants {
+            assert!(grant.scope == "media" || grant.scope == "media.write");
+            assert_eq!(grant.label.as_deref(), Some("Upload media"));
+            assert_eq!(grant.sensitive, Some(true));
+        }
         assert_eq!(
             oauth.known_operations,
             Some(OperationCounts {

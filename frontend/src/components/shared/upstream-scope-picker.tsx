@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Plus, X } from "lucide-react";
+import { canonicalMediaScope } from "@/lib/image-consent";
 import type { ScopeCatalogEntry } from "@/types/keys";
 import {
   includeRequiredScopes,
@@ -25,6 +26,7 @@ import {
 } from "@/lib/parse-additional-scopes";
 
 export interface UpstreamScopePickerProps {
+  readonly catalogSlug?: string;
   /** Curated menu of selectable scopes for this provider (may be empty). */
   readonly catalog: readonly ScopeCatalogEntry[];
   /** Provider default scopes — shown and pre-selected, but removable. */
@@ -134,6 +136,7 @@ function buildPills(
 }
 
 export function UpstreamScopePicker({
+  catalogSlug = "",
   catalog,
   defaultScopes,
   value,
@@ -147,17 +150,24 @@ export function UpstreamScopePicker({
 }: UpstreamScopePickerProps) {
   useUiTranslation();
   const [customInput, setCustomInput] = useState("");
-  const selection = includeRequiredScopes([...value, ...lockedScopes], catalog);
+  const selection = includeRequiredScopes([...value, ...lockedScopes], catalog, catalogSlug);
+  const canonical = (scope: string) => canonicalMediaScope(catalogSlug, scope);
+  const spelling = new Map(selection.map((scope) => [canonical(scope), scope]));
+  const selected = new Set(spelling.keys());
+  const locked = new Set(lockedScopes.map(canonical));
   const required = new Set(
-    catalog.filter((entry) => entry.required).map((entry) => entry.scope),
+    catalog.filter((entry) => entry.required).map((entry) => canonical(entry.scope)),
   );
-  const selected = new Set(selection);
-  const locked = new Set(lockedScopes);
-  const pills = buildPills(catalog, defaultScopes, value, lockedScopes);
+  const pills = buildPills(
+    catalog.map((entry) => ({ ...entry, scope: canonical(entry.scope) })),
+    defaultScopes.map(canonical),
+    value.map(canonical),
+    [...locked],
+  );
   // Platform-path gating: a scope not on the shared app's allowlist cannot be
   // selected here (it would be rejected at initiation). `null` allowlist =
   // no gating. Already-granted (locked) scopes are never gated — they exist.
-  const allowset = platformAllowlist ? new Set(platformAllowlist) : null;
+  const allowset = platformAllowlist ? new Set(platformAllowlist.map(canonical)) : null;
   const isGated = (scope: string, isLocked: boolean) =>
     allowset !== null && !isLocked && !allowset.has(scope);
 
@@ -170,13 +180,11 @@ export function UpstreamScopePicker({
     return label && label !== scope ? translateUi(label) : scope;
   };
   const blockedRequested = allowset
-    ? selection.filter((scope) => !allowset.has(scope))
+    ? [...selected].filter((scope) => !allowset.has(scope))
     : [];
-  const grantedSet = grantedScopes ? new Set(grantedScopes) : null;
-  const added = grantedSet ? selection.filter((s) => !grantedSet.has(s)) : [];
-  const removed = grantedScopes
-    ? grantedScopes.filter((s) => !selected.has(s))
-    : [];
+  const grantedSet = grantedScopes ? new Set(grantedScopes.map(canonical)) : null;
+  const added = grantedSet ? [...selected].filter((s) => !grantedSet.has(s)) : [];
+  const removed = grantedSet ? [...grantedSet].filter((s) => !selected.has(s)) : [];
   const hasChanges = added.length > 0 || removed.length > 0;
 
   function toggle(scope: string) {
@@ -189,7 +197,7 @@ export function UpstreamScopePicker({
       next.add(scope);
     }
     // Preserve pill order in the emitted array for stable, readable output.
-    onChange(pills.map((p) => p.scope).filter((s) => next.has(s)));
+    onChange(pills.filter((p) => next.has(p.scope)).map((p) => spelling.get(p.scope) ?? p.scope));
   }
 
   const [blockedCustomScopes, setBlockedCustomScopes] = useState<readonly string[] | null>(null);
@@ -200,19 +208,15 @@ export function UpstreamScopePicker({
     // On the platform path, reject custom scopes outside the shared app's
     // allowlist here rather than letting initiation fail after selection.
     if (allowset !== null) {
-      const blocked = parsed.filter((s) => !allowset.has(s));
+      const blocked = parsed.filter((s) => !allowset.has(canonical(s)));
       if (blocked.length > 0) {
         setBlockedCustomScopes(blocked);
         return;
       }
     }
     setBlockedCustomScopes(null);
-    const next = [...selection];
-    for (const s of parsed) {
-      if (!next.includes(s)) next.push(s);
-    }
     setCustomInput("");
-    onChange(next);
+    onChange(includeRequiredScopes([...selection, ...parsed], catalog, catalogSlug));
   }
 
   return (

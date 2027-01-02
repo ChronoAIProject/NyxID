@@ -34,6 +34,7 @@ import { ApiKeyCreateDialog } from "@/components/dashboard/api-key-create-dialog
 import { ApiKeyRequestDialog } from "@/components/dashboard/api-key-request-dialog";
 import { ApiKeyUsageDashboard } from "@/components/dashboard/api-key-usage-dashboard";
 import { ServicePoolsTab } from "@/components/dashboard/service-pools-tab";
+import { needsImageConsent } from "@/lib/image-consent";
 import type { KeyInfo } from "@/types/keys";
 import type { CredentialSource } from "@/schemas/orgs";
 import {
@@ -93,6 +94,16 @@ function ConnectionReconnect({
   readonly onReconnect?: (key: KeyInfo) => void;
 }) {
   useUiTranslation();
+  if (onReconnect && needsImageConsent(connection)) {
+    return (
+      <div className="mt-1 text-13 text-muted-foreground">
+        <p>{translateUi("This connection cannot send images yet")}</p>
+        <Button size="sm" variant="link" className="h-auto p-0" onClick={() => onReconnect(connection)}>
+          {translateUi("Allow images")}
+        </Button>
+      </div>
+    );
+  }
   if (
     !onReconnect ||
     !isReconnectableKey(connection, connection.credential_source)
@@ -559,6 +570,7 @@ export function KeysPage() {
         onOpenChange={handleAddServiceOpenChange}
         prefillSlug={pendingPrefillSlug ?? undefined}
         reconnectKey={reconnectKey}
+        imageConsent={!!reconnectKey && needsImageConsent(reconnectKey)}
       />
     </div>
   );

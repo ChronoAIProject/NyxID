@@ -77,6 +77,7 @@ export function validateAuthorizationUrl(
   rawUrl: string,
   nonce: string,
   expectedProviderOrigin?: string,
+  requireImageConsent = false,
 ): URL | null {
   if (!oauthAttemptNonceSchema.safeParse(nonce).success) return null;
   const url = validateHttpAuthorizationUrl(rawUrl);
@@ -84,7 +85,9 @@ export function validateAuthorizationUrl(
     url === null ||
     (expectedProviderOrigin !== undefined &&
       url.origin !== expectedProviderOrigin) ||
-    url.searchParams.get("state") !== `1cc_${nonce}`
+    url.searchParams.getAll("state").length !== 1 ||
+    (url.searchParams.get("state") !== `2cc_${nonce}` &&
+      (requireImageConsent || url.searchParams.get("state") !== `1cc_${nonce}`))
   ) {
     return null;
   }
