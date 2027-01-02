@@ -1034,7 +1034,7 @@ pub async fn refresh_tokens_for_client(
     if active_token.protected_consent != original_protected_consent {
         return Err(super::consent_service::grant_changed());
     }
-    super::consent_service::validate_protected_reference_for_route(
+    let refresh_consent = super::consent_service::validate_protected_reference_for_route(
         db,
         &active_token.user_id,
         &active_token.client_id,
@@ -1076,6 +1076,7 @@ pub async fn refresh_tokens_for_client(
             &active_token.resource_uris,
             &active_token.allowed_service_ids,
             active_token.allow_all_services,
+            refresh_consent.as_ref(),
         )
         .await?;
     let mut rbac_data =

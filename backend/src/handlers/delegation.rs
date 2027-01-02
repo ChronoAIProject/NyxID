@@ -75,7 +75,7 @@ pub async fn get_operation_catalog(
         state.node_ws_manager.as_ref(),
         &resolution_user_id,
         node_scope,
-        service_scope,
+        service_scope.with_app(auth_user.calling_app()),
     )
     .await?;
     // `catalog_digest` remains the pre-existing broad approval fence shared

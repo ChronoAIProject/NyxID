@@ -1,4 +1,5 @@
 mod platform;
+use super::catalog_app_access::AppConsents;
 pub use platform::{
     create_platform_key, switch_credential_binding_for_actor,
     update_platform_connection_cosmetics_for_actor,
@@ -1604,6 +1605,8 @@ pub(super) async fn create_key_inner(
             default_request_headers: None,
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),
@@ -1917,10 +1920,7 @@ async fn cleanup_auto_provision_endpoint(db: &mongodb::Database, user_id: &str, 
 ///
 /// Visibility rules for services without a platform configuration:
 /// - Public eligible services: auto-provision for all users.
-/// - Private services with `developer_app_ids`: only auto-provision if the user
-///   has an active consent for at least one of those OAuth clients (developer apps).
-///   The matched app ID is stored as `source_app_id` on the UserService.
-/// - Private services without `developer_app_ids`: never auto-provision.
+/// - Private services require a live app grant for the catalog row.
 ///
 /// Reconciliation runs first: any previously auto-provisioned services whose
 /// catalog entry is no longer eligible are deleted (not deactivated). Deletion
@@ -2081,41 +2081,22 @@ async fn auto_provision_owner_services(
         return Ok(());
     }
 
-    // Collect all developer_app_ids from private services to batch-check consents
-    let all_app_ids: Vec<&str> = provisionable_services
-        .iter()
-        .filter(|s| s.visibility == "private")
-        .filter_map(|s| s.developer_app_ids.as_ref())
-        .flat_map(|ids| ids.iter().map(|id| id.as_str()))
-        .collect();
-
-    // Load user's consents for the referenced developer apps (if any).
-    // Only non-expired consents for active OAuth clients count.
-    let consented_app_ids: std::collections::HashSet<String> = if all_app_ids.is_empty() {
-        std::collections::HashSet::new()
-    } else {
-        load_valid_app_consents(db, user_id, &all_app_ids).await?
-    };
-
-    // Build the eligible list: (service, matched_app_id)
-    // - Public: always eligible, no app context
-    // - Private with developer_app_ids: eligible only if user consented to >= 1 app
-    // - Private without developer_app_ids: never eligible
+    let consents = AppConsents::for_person(
+        db,
+        user_id,
+        provisionable_services
+            .iter()
+            .copied()
+            .filter(|s| s.visibility == "private" && s.platform_key.is_none()),
+    )
+    .await?;
     let eligible: Vec<(&DownstreamService, Option<&str>)> = provisionable_services
-        .iter()
+        .into_iter()
         .filter_map(|svc| {
             if svc.platform_key.is_some() || svc.visibility != "private" {
-                // Public (or legacy without visibility) -- always eligible
-                Some((*svc, None))
-            } else if let Some(ref app_ids) = svc.developer_app_ids {
-                // Private with developer_app_ids -- find first consented app
-                let matched = app_ids
-                    .iter()
-                    .find(|id| consented_app_ids.contains(id.as_str()));
-                matched.map(|app_id| (*svc, Some(app_id.as_str())))
+                Some((svc, None))
             } else {
-                // Private without developer_app_ids -- skip
-                None
+                consents.person(svc).map(|app| (svc, Some(app)))
             }
         })
         .collect();
@@ -2291,55 +2272,6 @@ async fn auto_provision_owner_services(
     Ok(())
 }
 
-/// Load valid (non-expired, active-client) app consents for a user.
-/// Shared between the provisioning pipeline and reconciliation.
-pub async fn load_valid_app_consents(
-    db: &mongodb::Database,
-    user_id: &str,
-    app_ids: &[&str],
-) -> AppResult<std::collections::HashSet<String>> {
-    use crate::models::consent::{COLLECTION_NAME as CONSENTS, Consent};
-    use crate::models::oauth_client::{COLLECTION_NAME as OAUTH_CLIENTS, OauthClient};
-
-    if app_ids.is_empty() {
-        return Ok(std::collections::HashSet::new());
-    }
-
-    // Filter to only active OAuth clients
-    let active_clients: Vec<OauthClient> = db
-        .collection::<OauthClient>(OAUTH_CLIENTS)
-        .find(doc! {
-            "_id": { "$in": app_ids },
-            "is_active": true,
-        })
-        .await?
-        .try_collect()
-        .await?;
-    let active_app_ids: Vec<&str> = active_clients.iter().map(|c| c.id.as_str()).collect();
-
-    if active_app_ids.is_empty() {
-        return Ok(std::collections::HashSet::new());
-    }
-
-    // Filter consents: non-expired (null or future) for active apps
-    let now_bson = bson::DateTime::from_chrono(chrono::Utc::now());
-    let consents: Vec<Consent> = db
-        .collection::<Consent>(CONSENTS)
-        .find(doc! {
-            "user_id": user_id,
-            "client_id": { "$in": &active_app_ids },
-            "$or": [
-                { "expires_at": { "$exists": false } },
-                { "expires_at": bson::Bson::Null },
-                { "expires_at": { "$gt": now_bson } },
-            ],
-        })
-        .await?
-        .try_collect()
-        .await?;
-    Ok(consents.into_iter().map(|c| c.client_id).collect())
-}
-
 /// Delete stale auto-provisioned UserServices that the user is no longer
 /// eligible for. Fully self-contained: loads the user's
 /// auto-provisioned services, their catalog entries, SPRs, and consents,
@@ -2350,8 +2282,7 @@ pub async fn load_valid_app_consents(
 /// - No longer satisfies the auto-provision predicate (auth_method changed,
 ///   gained a required SPR for a no-auth row or any SPR for a legacy master row,
 ///   changed to SSH, changed category, now requires user credential, etc.)
-/// - Is now private without `developer_app_ids`
-/// - Is now private with `developer_app_ids` but the user has no valid consent
+/// - Is private and the person no longer has a matching app consent
 async fn reconcile_stale_auto_provisions(
     db: &mongodb::Database,
     user_id: &str,
@@ -2448,15 +2379,15 @@ async fn reconcile_stale_auto_provisions(
         .map(|r| r.service_id.as_str())
         .collect();
 
-    // Collect all developer_app_ids from private catalog entries to load consents
-    let all_app_ids: Vec<&str> = catalog_map
-        .values()
-        .filter(|ds| ds.visibility == "private")
-        .filter_map(|ds| ds.developer_app_ids.as_ref())
-        .flat_map(|ids| ids.iter().map(|id| id.as_str()))
-        .collect();
-
-    let consented_app_ids = match load_valid_app_consents(db, user_id, &all_app_ids).await {
+    let consents = match AppConsents::for_person(
+        db,
+        user_id,
+        catalog_map
+            .values()
+            .filter(|s| s.visibility == "private" && s.platform_key.is_none()),
+    )
+    .await
+    {
         Ok(set) => set,
         Err(e) => {
             tracing::warn!(error = %e, "reconcile: failed to load consents");
@@ -2515,20 +2446,7 @@ async fn reconcile_stale_auto_provisions(
                         return true; // auth snapshot changed -- recreate
                     }
 
-                    // Check visibility/consent rules
-                    if ds.visibility == "private" {
-                        match ds.developer_app_ids.as_ref() {
-                            Some(app_ids) if !app_ids.is_empty() => {
-                                // Stale if no consent matches
-                                !app_ids
-                                    .iter()
-                                    .any(|id| consented_app_ids.contains(id.as_str()))
-                            }
-                            _ => true, // private without app_ids -- stale
-                        }
-                    } else {
-                        false // public + truly-no-auth -- still valid
-                    }
+                    ds.visibility == "private" && consents.person(ds).is_none()
                 }
             }
         })
@@ -5835,6 +5753,8 @@ mod tests {
             default_request_headers: None,
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),

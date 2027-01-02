@@ -6121,6 +6121,7 @@ mod tests {
     ) {
         db.collection::<Consent>(CONSENTS)
             .insert_one(Consent {
+                service_answers: Vec::new(),
                 revision: None,
                 write_version: None,
                 reviewed_redirect_hash: None,

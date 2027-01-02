@@ -315,6 +315,14 @@ impl AuthUser {
         self.user_id.to_string()
     }
 
+    pub(crate) fn calling_app(&self) -> Option<&str> {
+        crate::services::catalog_app_access::calling_app(
+            &self.auth_method,
+            self.oauth_client_id.as_deref(),
+            self.acting_client_id.as_deref(),
+        )
+    }
+
     /// Canonical requester type used in approval request and grant records.
     /// Session callers never enter approval flow.
     pub fn approval_requester_type(&self) -> Option<&'static str> {

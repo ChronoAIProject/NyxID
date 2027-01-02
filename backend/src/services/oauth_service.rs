@@ -698,6 +698,7 @@ pub async fn exchange_authorization_code(
         &stored.resource_uris,
         &stored.allowed_service_ids,
         stored.allow_all_services,
+        None,
     )
     .await?;
 

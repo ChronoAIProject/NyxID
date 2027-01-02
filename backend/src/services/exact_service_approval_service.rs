@@ -43,6 +43,7 @@ pub struct ExactServiceApprovalCaller {
     pub actor_user_id: String,
     pub proxy_resolution_user_id: String,
     pub approval_owner_user_id: String,
+    pub(crate) calling_app: Option<String>,
     pub requester_type: String,
     pub requester_id: String,
     pub requester_label: Option<String>,
@@ -503,6 +504,7 @@ pub async fn redeem_request(
             }
         };
         let exec_ctx = mcp_service::McpExecContext {
+            calling_app: caller.calling_app.as_deref(),
             principal: caller.principal.clone(),
             strict_response_utf8: false,
             execution_permission: None,
@@ -1320,7 +1322,7 @@ async fn resolve_exact_catalog(
         state.node_ws_manager.as_ref(),
         &caller.proxy_resolution_user_id,
         node_scope,
-        service_scope,
+        service_scope.with_app(caller.calling_app.as_deref()),
     )
     .await?;
     super::agent_operation_scope_service::filter_catalog(
@@ -2013,6 +2015,7 @@ mod tests {
             actor_user_id: "user-alpha".to_string(),
             proxy_resolution_user_id: "user-alpha".to_string(),
             approval_owner_user_id: "user-alpha".to_string(),
+            calling_app: Some("client-alpha".into()),
             requester_type: "delegated".to_string(),
             requester_id: "client-alpha".to_string(),
             requester_label: None,

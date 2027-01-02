@@ -140,7 +140,7 @@ pub async fn get_mcp_config(
         state.node_ws_manager.as_ref(),
         &user_id,
         scope,
-        service_scope,
+        service_scope.with_app(auth_user.calling_app()),
     )
     .await?;
 

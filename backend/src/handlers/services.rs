@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::crypto::token::{generate_random_token, hash_token};
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::{
-    AnonymousEndpointRule, COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
+    AnonymousEndpointRule, AppAccess, COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
     ProxyOperationPolicy, ServiceCapabilities, TokenExchangeConfig,
 };
 use crate::models::service_billing::{BillingMetric, ServiceBilling};
@@ -87,6 +87,10 @@ pub struct CreateServiceRequest {
     /// Only relevant for private services -- users who consent to any of these
     /// apps will have the service auto-provisioned in their AI Services.
     pub developer_app_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_access: Option<AppAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_app_ids: Option<Vec<String>>,
     /// Admin-only confidential OAuth clients trusted for service-bound introspection.
     /// Omit to preserve; pass [] to clear. Independent of service visibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +281,10 @@ pub struct ServiceResponse {
     pub proxy_operation_policy: Option<ProxyOperationPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub developer_app_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_access: Option<AppAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_app_ids: Option<Vec<String>>,
     /// Admin-only confidential OAuth clients trusted for service-bound introspection.
     /// Omit to preserve; pass [] to clear. Independent of service visibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +612,14 @@ pub struct UpdateServiceRequest {
     /// Developer app (OAuth client) IDs that grant access to this service.
     /// Pass `[]` to clear. Only meaningful for private services.
     pub developer_app_ids: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub app_access: Option<Option<AppAccess>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_app_ids: Option<Vec<String>>,
     /// Admin-only confidential OAuth clients trusted for service-bound introspection.
     /// Omit to preserve; pass [] to clear. Independent of service visibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -698,6 +714,8 @@ impl UpdateServiceRequest {
             clear_skill_refs: false,
             recommended_skill_refs: None,
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: None,
             introspection_client_ids: None,
             custom_user_agent: None,
             default_request_headers: None,
@@ -1406,10 +1424,11 @@ async fn create_service_inner(
         ));
     }
 
-    if body
+    let has_credential = body
         .credential
         .as_ref()
-        .is_some_and(|key| !key.trim().is_empty())
+        .is_some_and(|key| !key.trim().is_empty());
+    if has_credential
         && (service_type != "http" || matches!(body.auth_method.as_deref(), Some("none" | "oidc")))
     {
         return Err(AppError::ValidationError(
@@ -1495,6 +1514,18 @@ async fn create_service_inner(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now();
     let user_id_str = auth_user.user_id.to_string();
+
+    let visibility = derive_visibility(&service_type, body.visibility.as_deref())?;
+    if body.app_access.is_some() || body.refused_app_ids.is_some() {
+        let refused = body.refused_app_ids.as_deref().unwrap_or_default();
+        validate_developer_app_ids(&state, &auth_user, "refused_app_ids", refused).await?;
+        crate::services::catalog_app_access::validate(
+            &visibility,
+            body.app_access,
+            refused,
+            body.platform_key.is_some() || has_credential,
+        )?;
+    }
 
     let new_issuer = state.config.issuer_url().map(str::to_owned);
     let (
@@ -1841,8 +1872,6 @@ async fn create_service_inner(
         }
     }
 
-    let visibility = derive_visibility(&service_type, body.visibility.as_deref())?;
-
     // developer_app_ids causes cross-user auto-provisioning -- admin only,
     // and each referenced OAuth client must exist and be active.
     // Only meaningful on private services; on public services the app scoping
@@ -1853,7 +1882,7 @@ async fn create_service_inner(
                 "developer_app_ids can only be set on private services".to_string(),
             ));
         }
-        validate_developer_app_ids(&state, &auth_user, app_ids).await?;
+        validate_developer_app_ids(&state, &auth_user, "developer_app_ids", app_ids).await?;
     }
 
     if let Some(ref ids) = body.introspection_client_ids {
@@ -1961,14 +1990,10 @@ async fn create_service_inner(
         auth_type,
         auth_key_name,
         credential_encrypted: encrypted_cred,
-        platform_key: body.platform_key.clone().or_else(|| {
-            (body
-                .credential
-                .as_ref()
-                .is_some_and(|key| !key.trim().is_empty())
-                && auth_method != "oidc")
-                .then(Default::default)
-        }),
+        platform_key: body
+            .platform_key
+            .clone()
+            .or_else(|| (has_credential && auth_method != "oidc").then(Default::default)),
         openapi_spec_url,
         asyncapi_spec_url,
         streaming_supported,
@@ -2021,6 +2046,8 @@ async fn create_service_inner(
         default_request_headers,
         ws_frame_injections: body.ws_frame_injections.clone(),
         developer_app_ids: body.developer_app_ids.clone(),
+        app_access: body.app_access,
+        refused_app_ids: body.refused_app_ids.clone().unwrap_or_default(),
         introspection_client_ids: body.introspection_client_ids.clone(),
         token_exchange_config,
         anonymous_endpoints: body.anonymous_endpoints.clone(),
@@ -3286,10 +3313,28 @@ pub(crate) async fn update_service_at_revision(
                 "developer_app_ids can only be set on private services".to_string(),
             ));
         }
-        validate_developer_app_ids(&state, &auth_user, app_ids).await?;
+        validate_developer_app_ids(&state, &auth_user, "developer_app_ids", app_ids).await?;
         let bson_ids = bson::to_bson(app_ids)
             .map_err(|e| AppError::Internal(format!("BSON serialization error: {e}")))?;
         set_doc.insert("developer_app_ids", bson_ids);
+    }
+    if body.app_access.is_some() || body.refused_app_ids.is_some() {
+        validate_developer_app_ids(
+            &state,
+            &auth_user,
+            "refused_app_ids",
+            body.refused_app_ids.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        if let Some(access) = body.app_access {
+            set_doc.insert(
+                "app_access",
+                bson::to_bson(&access).map_err(|e| AppError::Internal(e.to_string()))?,
+            );
+        }
+        if let Some(ids) = &body.refused_app_ids {
+            set_doc.insert("refused_app_ids", ids.clone());
+        }
     }
     if let Some(ref ids) = body.introspection_client_ids {
         super::services_helpers::validate_introspection_client_ids(&state, &auth_user, ids).await?;
@@ -3485,6 +3530,12 @@ pub(crate) async fn update_service_at_revision(
     let managed_proposed: DownstreamService =
         bson::from_document(managed_proposed).map_err(|e| AppError::Internal(e.to_string()))?;
     crate::services::telnyx_platform_service::validate_catalog(&managed_proposed)?;
+    crate::services::catalog_app_access::validate(
+        &managed_proposed.visibility,
+        managed_proposed.app_access,
+        &managed_proposed.refused_app_ids,
+        managed_proposed.platform_key.is_some(),
+    )?;
     crate::services::platform_key_service::validate_model_purpose(&managed_proposed)?;
 
     let identity_fields = identity_update_fields(&body);
@@ -3597,6 +3648,8 @@ pub(crate) async fn update_service_at_revision(
             .is_ok(),
         privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
         admin_required: ingress_admin
+            || body.app_access.is_some()
+            || body.refused_app_ids.is_some()
             || body.approve_caller_token_destination.is_some()
             || body.identity_include_principal.is_some()
             || (!tools_manager
@@ -4380,6 +4433,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!stored.contains_key("app_access"));
+        assert!(!stored.contains_key("refused_app_ids"));
         let _ = update(json!({"platform_key":{}})).await.unwrap();
         assert!(matches!(
             update(json!({"app_access":"people_choose"})).await,
@@ -4401,7 +4455,8 @@ mod tests {
                 Json(serde_json::from_value(payload).unwrap()),
             )
         };
-        let mut request = serde_json::json!({"name":"Private service", "base_url":"https://example.test",
+        let (url, server) = spawn_empty_docs_server().await;
+        let mut request = serde_json::json!({"name":"Private service", "base_url":url,
             "visibility":"private","auth_type":"none","app_access":"closed","platform_key":{}});
         assert!(matches!(
             create(request.clone()).await,
@@ -4409,6 +4464,7 @@ mod tests {
         ));
         request.as_object_mut().unwrap().remove("platform_key");
         let row = create(request).await.unwrap();
+        server.abort();
         assert_eq!(serde_json::to_value(row.0).unwrap()["app_access"], "closed");
     }
 
@@ -4658,6 +4714,8 @@ mod tests {
             examples_url: None,
             recommended_skills: None,
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: None,
             introspection_client_ids: None,
             forward_access_token: false,
             token_exchange_config: None,

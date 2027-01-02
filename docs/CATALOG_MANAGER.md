@@ -69,8 +69,9 @@ Only an Admin may:
   inference, identity propagation, token forwarding or delegation, token
   exchange, default headers, WebSocket frame injection, anonymous (no-auth)
   endpoint rules (including through the `/services/{id}/anonymous-endpoints`
-  routes), operation policy, developer apps, visibility, category, skills, or
-  tool twins;
+  routes), operation policy, developer apps, private service app access
+  (`app_access` and `refused_app_ids`, including clears), visibility, category,
+  skills, or tool twins;
 - write private or person-owned rows, and Tool offerings and their
   operations;
 - resync connection identity (`nyxid catalog resync-identity`), which

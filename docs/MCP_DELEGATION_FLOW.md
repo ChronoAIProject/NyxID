@@ -178,6 +178,14 @@ Scheduled-invocation keys require the REST durable proxy protocol and cannot
 use MCP to bypass its grant admission. MCP applies the same API-key purpose
 guard before tool execution or delegation-token generation.
 
+### Private service decisions
+
+For services with [app access](SECURITY.md#app-access-to-private-services)
+configured, MCP checks the app before listing a tool and again at execution.
+A delegated token uses the acting client in `act.sub`. An answer from a
+different app cannot authorize it. Exact approval redemption checks the
+original requester against the live policy. Token selection still applies.
+
 ### Caller bearer and provider-credential parity
 
 `forward_access_token` is independent of delegation-token injection. REST and

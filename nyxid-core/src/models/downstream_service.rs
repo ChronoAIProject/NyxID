@@ -285,6 +285,13 @@ pub struct SshServiceConfig {
     pub ca_public_key: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAccess {
+    PeopleChoose,
+    Closed,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OfferingKind {
@@ -566,6 +573,10 @@ pub struct DownstreamService {
     /// Ignored for public services (they auto-provision for everyone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developer_app_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_access: Option<AppAccess>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_app_ids: Vec<String>,
 
     /// Confidential resource servers allowed to inspect keys for this catalog service.
     /// Administrator-managed; independent of visibility and auto-connection policy.
@@ -732,6 +743,8 @@ pub mod test_helpers {
             default_request_headers: None,
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),
@@ -875,6 +888,8 @@ mod tests {
             ]),
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),
@@ -972,6 +987,8 @@ mod tests {
             default_request_headers: None,
             ws_frame_injections: Vec::new(),
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),

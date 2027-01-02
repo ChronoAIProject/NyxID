@@ -237,8 +237,9 @@ impl Fixture {
 }
 
 async fn matrix(surface: &str, direct: bool) {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     let id = if direct {
+        f.state.platform_user_rate_limit.burst = 24;
         let mut row = f.row().await;
         row.auth_method = "bearer".into();
         crate::handlers::credential_record_fixtures::set_catalog_credential(
@@ -427,7 +428,11 @@ async fn reconciliation_ignores_stored_yes_without_the_setting() {
 #[tokio::test]
 async fn only_a_live_yes_keeps_an_unlisted_connection_during_reconciliation() {
     let f = Fixture::new().await;
-    f.set(doc!{"developer_app_ids":[],"app_access":"people_choose","refused_app_ids":["both","refused"]}).await;
+    f.set(doc! {
+        "developer_app_ids": [], "app_access": "people_choose",
+        "refused_app_ids": ["both", "refused"],
+    })
+    .await;
     let connection = f.provision().await.unwrap();
     f.set(doc! {"app_access":"closed"}).await;
     assert_eq!(f.provision().await.unwrap().id, connection.id);
@@ -453,6 +458,15 @@ async fn only_a_live_yes_keeps_an_unlisted_connection_during_reconciliation() {
         .await
         .unwrap();
     assert!(f.provision().await.is_none());
-    consents.update_one(doc!{"client_id":"yes"},doc!{"$set":{"service_answers.0.catalog_service_id":&f.catalog,"expires_at":mongodb::bson::DateTime::from_millis(1)}}).await.unwrap();
+    consents
+        .update_one(
+            doc! {"client_id": "yes"},
+            doc! {"$set": {
+                "service_answers.0.catalog_service_id": &f.catalog,
+                "expires_at": mongodb::bson::DateTime::from_millis(1),
+            }},
+        )
+        .await
+        .unwrap();
     assert!(f.provision().await.is_none());
 }

@@ -21,7 +21,11 @@ first-party service callbacks use an explicit signed Service origin.
 
 Ordinary browser approval is an add-only review: it unions the approved scope and
 service selections with the live, unexpired consent and preserves that consent's
-expiry. Equal authority is a no-op. Pure broadening keeps the existing consent
+expiry. Equal authority is a no-op unless a [private service answer](../SECURITY.md#app-access-to-private-services)
+is supplied. An answer alone updates the write version and invalidates pending
+browser decisions while preserving the consent revision and grant time.
+Every serving replica must report `oauth:catalog-service-answers-v1` before a
+screen records answers. Pure broadening keeps the existing consent
 revision so other sessions remain valid; each token still carries and enforces its
 own scope, service, and resource claims. Narrowing, expiry shortening, revocation,
 regrant, and authority-removing Machine or binding changes rotate the revision.

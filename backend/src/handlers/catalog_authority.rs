@@ -556,6 +556,8 @@ fn service_create_denied_fields(body: &CreateServiceRequest) -> Vec<&'static str
         skills_request_id: _,
         recommended_skill_refs,
         developer_app_ids,
+        app_access,
+        refused_app_ids,
         introspection_client_ids,
         forward_access_token,
         token_exchange_config,
@@ -595,6 +597,8 @@ fn service_create_denied_fields(body: &CreateServiceRequest) -> Vec<&'static str
             .as_ref()
             .map(|_| "recommended_skill_refs"),
         developer_app_ids.as_ref().map(|_| "developer_app_ids"),
+        app_access.as_ref().map(|_| "app_access"),
+        refused_app_ids.as_ref().map(|_| "refused_app_ids"),
         introspection_client_ids
             .as_ref()
             .map(|_| "introspection_client_ids"),
@@ -712,6 +716,8 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
         clear_skill_refs,
         recommended_skill_refs,
         developer_app_ids,
+        app_access,
+        refused_app_ids,
         introspection_client_ids,
         custom_user_agent: _,
         default_request_headers,
@@ -768,6 +774,8 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
             .as_ref()
             .map(|_| "recommended_skill_refs"),
         developer_app_ids.as_ref().map(|_| "developer_app_ids"),
+        app_access.as_ref().map(|_| "app_access"),
+        refused_app_ids.as_ref().map(|_| "refused_app_ids"),
         introspection_client_ids
             .as_ref()
             .map(|_| "introspection_client_ids"),

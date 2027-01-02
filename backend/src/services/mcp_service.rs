@@ -1,3 +1,4 @@
+use super::catalog_app_access::AppConsents;
 use std::collections::{HashMap, HashSet};
 
 use futures::TryStreamExt;
@@ -178,6 +179,7 @@ impl McpBillingRouteContextBuilder {
 /// node allow-list enforcement. OAuth and session callers pass `api_key_id:
 /// None` and `allow_all_nodes: true`, preserving their existing behavior.
 pub struct McpExecContext<'a> {
+    pub(crate) calling_app: Option<&'a str>,
     /// Caller evidence only. Exact approvals retain it without granting chat capabilities.
     pub principal: Box<super::identity_service::PrincipalClaims>,
     pub(crate) execution_permission:
@@ -895,6 +897,10 @@ pub enum ServiceScope<'a> {
     /// The person's grant catalog, limited to connected workspace choices.
     WorkspaceSetup,
     Allowed(&'a [String]),
+    App {
+        client: &'a str,
+        selection: Option<&'a [String]>,
+    },
     /// All reachable connections, with these exact identities preferred when
     /// a slug collision is resolved.
     Preferring(&'a [String]),
@@ -905,13 +911,40 @@ pub enum ServiceScope<'a> {
     },
 }
 
-impl ServiceScope<'_> {
+impl<'a> ServiceScope<'a> {
+    pub(crate) fn with_app(self, app: Option<&'a str>) -> Self {
+        match (self, app) {
+            (Self::Unrestricted, Some(client)) => Self::App {
+                client,
+                selection: None,
+            },
+            (Self::Allowed(ids), Some(client)) => Self::App {
+                client,
+                selection: Some(ids),
+            },
+            _ => self,
+        }
+    }
+
+    fn app(self) -> Option<&'a str> {
+        match self {
+            Self::App { client, .. } => Some(client),
+            _ => None,
+        }
+    }
+
     pub(crate) fn permits(&self, service: &McpToolService) -> bool {
         match self {
-            ServiceScope::Unrestricted | ServiceScope::WorkspaceSetup => true,
-            ServiceScope::Allowed(ids) => {
-                service.source.is_user_service() && ids.iter().any(|id| id == &service.service_id)
-            }
+            ServiceScope::Unrestricted
+            | ServiceScope::WorkspaceSetup
+            | ServiceScope::App {
+                selection: None, ..
+            } => true,
+            ServiceScope::Allowed(ids)
+            | ServiceScope::App {
+                selection: Some(ids),
+                ..
+            } => service.source.is_user_service() && ids.iter().any(|id| id == &service.service_id),
             ServiceScope::Preferring(_) => true,
             ServiceScope::Organization { access } => matches!(
                 &service.source,
@@ -925,7 +958,12 @@ impl ServiceScope<'_> {
     fn is_restricted(&self) -> bool {
         matches!(
             self,
-            ServiceScope::Allowed(_) | ServiceScope::Organization { .. }
+            ServiceScope::Allowed(_)
+                | ServiceScope::App {
+                    selection: Some(_),
+                    ..
+                }
+                | ServiceScope::Organization { .. }
         )
     }
 
@@ -933,8 +971,15 @@ impl ServiceScope<'_> {
         match self {
             ServiceScope::Unrestricted
             | ServiceScope::WorkspaceSetup
+            | ServiceScope::App {
+                selection: None, ..
+            }
             | ServiceScope::Preferring(_) => true,
-            ServiceScope::Allowed(ids) => ids.iter().any(|id| id == &service.id),
+            ServiceScope::Allowed(ids)
+            | ServiceScope::App {
+                selection: Some(ids),
+                ..
+            } => ids.iter().any(|id| id == &service.id),
             ServiceScope::Organization { access } => {
                 access.allows_service(service)
                     && (access.shared().is_some() || service.user_id == access.owner())
@@ -1073,7 +1118,12 @@ async fn load_operation_catalog_inner(
     // unrestricted comparison is internal and uses the same canonical loader.
     // Removing the node filter cannot add an executable ID when every
     // connection in the exact service allowlist already executes.
-    let all_allowed_executable = if let ServiceScope::Allowed(ids) = service_scope {
+    let all_allowed_executable = if let ServiceScope::Allowed(ids)
+    | ServiceScope::App {
+        selection: Some(ids),
+        ..
+    } = service_scope
+    {
         let executable: HashSet<_> = visible
             .iter()
             .filter(|s| s.executable)
@@ -1442,29 +1492,27 @@ async fn load_user_tools_with_grants(
     // This management view must not expose private legacy master/no-auth
     // services just because they are auto-connected candidates. Reuse the same
     // live consent check as provisioning and master-credential authorization.
-    // Executable discovery does not acquire any new reads here.
-    let private_app_ids: Vec<&str> = if options.authorization_targets.is_some() {
-        connected_services
-            .iter()
-            .chain(&auto_services)
-            .filter(|service| {
-                !service.requires_user_credential
-                    && service.platform_key.is_none()
-                    && service.visibility == "private"
-            })
-            .filter_map(|service| service.developer_app_ids.as_ref())
-            .flatten()
-            .map(String::as_str)
-            .collect()
+    let platform_rows = || connected_services.iter().chain(&auto_services);
+    let private_consents = if options.authorization_targets.is_some() {
+        AppConsents::for_person(
+            db,
+            user_id,
+            platform_rows().filter(|row| {
+                !row.requires_user_credential
+                    && row.platform_key.is_none()
+                    && row.visibility == "private"
+            }),
+        )
+        .await?
     } else {
-        Vec::new()
+        AppConsents::default()
     };
-    let private_consents = if private_app_ids.is_empty() {
-        HashSet::new()
-    } else {
-        super::unified_key_service::load_valid_app_consents(db, user_id, &private_app_ids).await?
-    };
+    let app = service_scope.app();
+    let caller_consents = AppConsents::for_calls(db, user_id, app, platform_rows()).await?;
     let authorizable_platform = |service: &DownstreamService| {
+        if !caller_consents.permits_call(service, app) {
+            return false;
+        }
         if options.authorization_targets.is_none() {
             return true;
         }
@@ -1489,11 +1537,7 @@ async fn load_user_tools_with_grants(
                 )
             };
         }
-        service.visibility != "private"
-            || service
-                .developer_app_ids
-                .as_ref()
-                .is_some_and(|ids| ids.iter().any(|id| private_consents.contains(id)))
+        service.visibility != "private" || private_consents.person(service).is_some()
     };
 
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -2569,12 +2613,17 @@ async fn load_callable_user_services(
             .await?
     };
     let catalog_map: HashMap<_, _> = catalogs.into_iter().map(|c| (c.id.clone(), c)).collect();
+    let app = service_scope.app();
+    let consents = AppConsents::for_calls(db, user_id, app, catalog_map.values()).await?;
     let visible = |service: &UserService| {
-        let active = service
+        let catalog = service
             .catalog_service_id
             .as_ref()
-            .and_then(|id| catalog_map.get(id))
-            .is_some_and(|catalog| catalog.is_active);
+            .and_then(|id| catalog_map.get(id));
+        if catalog.is_some_and(|row| !consents.permits_call(row, app)) {
+            return false;
+        }
+        let active = catalog.is_some_and(|catalog| catalog.is_active);
         super::user_service_service::visible_in_inventory(service, active)
     };
     personal_services.retain(visible);
@@ -6824,6 +6873,13 @@ pub fn execute_tool_resolved<'a>(
     attested_delegated_credentials: Option<Vec<super::delegation_service::DelegatedCredential>>,
 ) -> futures::future::BoxFuture<'a, AppResult<McpToolExecutionOutcome>> {
     Box::pin(async move {
+        Box::pin(super::catalog_app_access::require_call(
+            db,
+            user_id,
+            &target.service,
+            exec_ctx.calling_app,
+        ))
+        .await?;
         let shared = require_tool_transport(exec_ctx, &prepared)?;
         if shared
             && (node_route.is_some()
@@ -10475,6 +10531,7 @@ mod tests {
                     &state.token_exchange_cache,
                     &state.cloud_response_cache,
                     &McpExecContext {
+                        calling_app: None,
                         principal: Box::new(
                             crate::services::identity_service::PrincipalClaims::Person,
                         ),
@@ -18683,6 +18740,8 @@ mod tests {
                 default_request_headers: None,
                 ws_frame_injections: Vec::new(),
                 developer_app_ids: None,
+                app_access: None,
+                refused_app_ids: Vec::new(),
                 introspection_client_ids: None,
                 token_exchange_config: None,
                 anonymous_endpoints: rules,

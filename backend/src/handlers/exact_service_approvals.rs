@@ -114,6 +114,7 @@ fn caller(auth_user: &AuthUser) -> AppResult<ExactServiceApprovalCaller> {
         actor_user_id,
         proxy_resolution_user_id: auth_user.proxy_resolution_user_id(),
         approval_owner_user_id: auth_user.effective_approval_owner_user_id(),
+        calling_app: auth_user.calling_app().map(str::to_owned),
         requester_type: requester_type.to_string(),
         requester_id,
         requester_label: auth_user.api_key_name.clone(),

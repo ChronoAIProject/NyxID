@@ -1,3 +1,4 @@
+use super::catalog_app_access::AppConsents;
 use crate::models::default_request_header::SecretHeaders;
 use crate::mw::request_trace::model::SendPhase;
 use nyxid_service_adapters::SecretText;
@@ -357,27 +358,11 @@ pub async fn authorize_master_credential(
     match service.visibility.as_str() {
         "public" => {}
         "private" => {
-            let Some(app_ids) = service
-                .developer_app_ids
-                .as_ref()
-                .filter(|ids| !ids.is_empty())
-            else {
-                tracing::warn!(
-                    service_id = %service.id,
-                    service_slug = %service.slug,
-                    reason = "private_service_missing_developer_app_ids",
-                    "Catalog master credential authorization denied"
-                );
-                return Err(AppError::NotFound("Service not found".to_string()));
-            };
-            let app_refs: Vec<&str> = app_ids.iter().map(String::as_str).collect();
-            let consented = crate::services::unified_key_service::load_valid_app_consents(
-                db,
-                &actor.user_id,
-                &app_refs,
-            )
-            .await?;
-            if !app_ids.iter().any(|id| consented.contains(id.as_str())) {
+            if AppConsents::for_person(db, &actor.user_id, [service])
+                .await?
+                .person(service)
+                .is_none()
+            {
                 tracing::warn!(
                     service_id = %service.id,
                     service_slug = %service.slug,
@@ -3393,8 +3378,7 @@ fn auto_provision_auth_snapshot(service: &DownstreamService) -> (&str, &str) {
 ///
 /// Called at proxy time for services with `source == "auto_provision"`.
 /// Rechecks the full auto-provision predicate on the catalog entry and, for
-/// private services, verifies the user still has a valid consent for one of
-/// its `developer_app_ids`.
+/// private services, verifies the user still has a qualifying app consent.
 ///
 /// Returns `Ok(())` if the service is still eligible or is not auto-provisioned.
 /// Returns `Err(NotFound)` if the service should no longer be accessible.
@@ -3480,29 +3464,13 @@ async fn eligible_auto_catalog(
         ));
     }
 
-    // Check visibility/consent rules
-    if ds.visibility == "private" {
-        match ds.developer_app_ids.as_ref() {
-            Some(app_ids) if !app_ids.is_empty() => {
-                let app_id_refs: Vec<&str> = app_ids.iter().map(|s| s.as_str()).collect();
-                let consented = crate::services::unified_key_service::load_valid_app_consents(
-                    db,
-                    effective_owner_id,
-                    &app_id_refs,
-                )
-                .await?;
-                if !app_ids.iter().any(|id| consented.contains(id.as_str())) {
-                    return Err(AppError::NotFound(
-                        "Service is no longer available".to_string(),
-                    ));
-                }
-            }
-            _ => {
-                return Err(AppError::NotFound(
-                    "Service is no longer available".to_string(),
-                ));
-            }
-        }
+    if ds.visibility == "private"
+        && AppConsents::for_person(db, effective_owner_id, [&ds])
+            .await?
+            .person(&ds)
+            .is_none()
+    {
+        return Err(AppError::NotFound("Service is no longer available".into()));
     }
 
     Ok(Some(ds))
@@ -4045,6 +4013,15 @@ async fn finish_resolution(
     })
 
     }).await?;
+    if let Some(row) = catalog.as_ref().filter(|row| row.app_access.is_some()) {
+        resolution.target.service.app_access = row.app_access;
+        resolution.target.service.developer_app_ids = row.developer_app_ids.clone();
+        resolution
+            .target
+            .service
+            .refused_app_ids
+            .clone_from(&row.refused_app_ids);
+    }
     // Use the already resolved catalog snapshot. A private endpoint override
     // may keep its own audience, but cannot opt itself into caller identifiers.
     resolution.target.service.identity_include_principal =
@@ -4819,6 +4796,8 @@ fn build_minimal_downstream_service(
         default_request_headers: None,
         ws_frame_injections: user_service.ws_frame_injections.clone(),
         developer_app_ids: None,
+        app_access: None,
+        refused_app_ids: Vec::new(),
         introspection_client_ids: None,
         token_exchange_config,
         anonymous_endpoints: Vec::new(),
@@ -6544,6 +6523,7 @@ mod tests {
         );
 
         let consent = crate::models::consent::Consent {
+            service_answers: Vec::new(),
             revision: None,
             write_version: None,
             reviewed_redirect_hash: None,
@@ -8752,6 +8732,8 @@ mod tests {
                 default_request_headers: None,
                 ws_frame_injections: Vec::new(),
                 developer_app_ids: None,
+                app_access: None,
+                refused_app_ids: Vec::new(),
                 introspection_client_ids: None,
                 token_exchange_config: None,
                 anonymous_endpoints: Vec::new(),
@@ -10533,6 +10515,8 @@ mod tests {
                 default_request_headers: None,
                 ws_frame_injections: Vec::new(),
                 developer_app_ids: None,
+                app_access: None,
+                refused_app_ids: Vec::new(),
                 introspection_client_ids: None,
                 token_exchange_config: Some(make_lark_token_exchange_config()),
                 anonymous_endpoints: Vec::new(),
@@ -11013,6 +10997,8 @@ mod tests {
                 default_request_headers: None,
                 ws_frame_injections: Vec::new(),
                 developer_app_ids: None,
+                app_access: None,
+                refused_app_ids: Vec::new(),
                 introspection_client_ids: None,
                 token_exchange_config: None,
                 anonymous_endpoints: Vec::new(),
@@ -11270,6 +11256,8 @@ mod tests {
                 default_request_headers: None,
                 ws_frame_injections: Vec::new(),
                 developer_app_ids: None,
+                app_access: None,
+                refused_app_ids: Vec::new(),
                 introspection_client_ids: None,
                 token_exchange_config: None,
                 anonymous_endpoints: Vec::new(),
@@ -11537,6 +11525,8 @@ mod tests {
             default_request_headers: None,
             ws_frame_injections: vec![],
             developer_app_ids: None,
+            app_access: None,
+            refused_app_ids: Vec::new(),
             introspection_client_ids: None,
             token_exchange_config: None,
             anonymous_endpoints: Vec::new(),

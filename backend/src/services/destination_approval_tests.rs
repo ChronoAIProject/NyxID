@@ -19,6 +19,7 @@ async fn setup_approval(
         actor_user_id: owner.into(),
         proxy_resolution_user_id: owner.into(),
         approval_owner_user_id: owner.into(),
+        calling_app: Some("test-client".into()),
         requester_type: "delegated".into(),
         requester_id: "test-client".into(),
         requester_label: None,

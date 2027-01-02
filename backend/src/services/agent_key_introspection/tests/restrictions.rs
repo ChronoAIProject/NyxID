@@ -264,6 +264,7 @@ async fn private_auto_connection_rechecks_consent_expiry_and_client_status() {
         .await;
     f.refused().await;
     let consent = Consent {
+        service_answers: Vec::new(),
         id: Uuid::new_v4().to_string(),
         user_id: f.owner.clone(),
         client_id: f.client.id.clone(),

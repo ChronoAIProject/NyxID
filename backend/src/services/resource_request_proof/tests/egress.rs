@@ -34,6 +34,7 @@ pub(super) async fn call(
         crate::services::assistant_acknowledgement_service::for_key(&state.db, &f.subject, key_id)
             .await?;
     let context = mcp_service::McpExecContext {
+        calling_app: None,
         principal: Box::new(
             crate::services::identity_service::PrincipalClaims::authenticated(
                 if conversation_key {
