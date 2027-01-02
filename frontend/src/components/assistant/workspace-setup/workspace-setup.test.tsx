@@ -1,7 +1,7 @@
 import { api } from "@/lib/api-client";
 import { billingBenefitPreview, billingReadiness, billingWallet } from "@/test/billing-fixture";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Toaster } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import WorkspaceProposals from ".";
 import { WorkspaceTemplates } from "./template-library";
 import { WorkspaceChats } from "../workspace-chat";
 import { WorkspaceDecision } from "../workspace-action";
+import WorkspaceReview from "../workspace-review";
 import { PendingSetups } from "./progress";
 
 const navigate = vi.hoisted(() => vi.fn());
@@ -124,6 +125,12 @@ beforeEach(() => {
       if (path.endsWith("/edit") && current.plan.workspace_id) {
         current.current_version = ++current.version;
         current.digest = "server-" + current.version;
+        if (current.plan.agents[0]!.instructions !== data.plan.agents[0].instructions) {
+          delete current.prepared_by;
+          delete current.agents[0]!.template_instructions;
+          delete current.agents[0]!.instructions_too_long;
+          current.confirm_team = !data.plan.agents[0].instructions;
+        }
         current.plan = structuredClone(data.plan);
         current.agents[0]!.access = data.plan.agents[0].access;
         if (current.agents[0]!.sharing) {
@@ -207,6 +214,23 @@ it("shows NyxBot's whole-account access when reviewing a wider audience", async 
   expect(within(screen.getByRole("dialog")).getByText("NyxBot can use your whole NyxID account. Work from others runs with that access, and you pay for its runs.")).toBeVisible();
   expect(screen.queryByText(/Work from others can use/)).toBeNull();
   expect(writes).toHaveLength(0);
+});
+
+it("shows every line of private instructions before confirming this agent", async () => {
+  const text = "Keep <b>drafts</b> private.\n" + "文".repeat(7900) + "\nList sources.";
+  current.plan.agents[2]!.instructions = text;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  const dialog = within(screen.getByRole("dialog"));
+  const guidance = dialog.getByText(/List sources/);
+  expect(guidance).toBeVisible();
+  expect(guidance.textContent).toBe(text);
+  expect(guidance.compareDocumentPosition(click("Confirm access")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(writes).toHaveLength(0);
+  await u.click(click("Confirm access"));
+  await waitFor(() => expect(writes[0]?.data).toMatchObject({
+    version: 1, digest: "server-1", agent_ref: "writer", confirm_instructions: true,
+  }));
 });
 
 it("binds the wider assignment choice to the displayed agent and draft", async () => {
@@ -1499,6 +1523,93 @@ it.each([["nyxagent/chat", "Default model"], [null, "Default model"], ["Mini", "
   },
 );
 
+it("requires a separate access decision for a hire with private instructions", async () => {
+  current = hiring();
+  current.plan.agents[0]!.instructions = "Use the local checklist.";
+  expect(proposal.safeParse(current).success).toBe(false);
+  current.confirm_team = false;
+  const u = mount();
+  expect(await screen.findByText("Use the local checklist.")).toBeVisible();
+  expect(click("Create and share")).toBeDisabled();
+  await u.click(click("Confirm access"));
+  expect(writes[0]?.data).toMatchObject({ agent_ref: "writer", access: "workspace", confirm_instructions: true });
+  await waitFor(() => expect(click("Create and share")).toBeEnabled());
+  await u.click(click("Create and share"));
+  expect(writes[1]?.data).not.toHaveProperty("confirm_team");
+});
+
+function mountPlanReview() {
+  const actor = userEvent.setup();
+  render(<QueryClientProvider client={client}>
+    <WorkspaceReview kind="plans" id={id} popup user={user()} />
+  </QueryClientProvider>);
+  return actor;
+}
+
+it("confirms the saved instructions and access for one hire in the review window", async () => {
+  current = hiring();
+  current.plan.agents[0]!.instructions = "Use the saved checklist.";
+  current.confirm_team = false;
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.spyOn(document, "elementFromPoint").mockImplementation(() => screen.queryByRole("button", { name: "Confirm access" }));
+  vi.stubGlobal("IntersectionObserver", class {
+    private notify: IntersectionObserverCallback;
+    constructor(notify: IntersectionObserverCallback) { this.notify = notify; }
+    observe(target: Element) {
+      this.notify([{ target, intersectionRatio: 1 } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+    }
+    disconnect() {}
+  });
+  mountPlanReview();
+  expect(await screen.findByText("Use the saved checklist.")).toBeVisible();
+  expect(screen.getByText("Everyone in this workspace")).toBeVisible();
+  const button = click("Confirm access");
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  await waitFor(() => expect(button).toHaveAttribute("aria-disabled", "false"));
+  fireEvent(button, Object.defineProperty(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }), "isTrusted", { value: true }));
+  fireEvent(button, Object.defineProperty(new MouseEvent("click", { bubbles: true }), "isTrusted", { value: true }));
+  await screen.findByText("Confirmed");
+  expect(writes).toEqual([{ path: "/" + id + "/confirm", data: {
+    version: 1, digest: "server-1", agent_ref: "writer", access: "workspace", confirm_instructions: true,
+  } }]);
+});
+
+it("links to private chat after the owner shortens vacancy instructions in the review window", async () => {
+  current = hiring();
+  current.agents[0]!.instructions_too_long = true;
+  current.agents[0]!.template_instructions = "文".repeat(8001);
+  const u = mountPlanReview();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  const field = screen.getByLabelText("Private instructions for this workspace");
+  expect(field).toHaveValue(current.agents[0]!.template_instructions);
+  await u.clear(field);
+  await u.type(field, "Read the draft.");
+  await u.click(click("Refresh review"));
+  const link = await screen.findByRole("link", { name: /private chat/i });
+  expect(link).toHaveAttribute("href", "/assistant?c=" + conversation);
+  expect(screen.getByRole("status")).toHaveTextContent(/app no longer tracks/i);
+  expect(screen.queryByText(/Read the draft|Write daily reports|Planner/)).toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(writes).toHaveLength(1);
+});
+
+it("offers the full instructions from a vacancy and explains where they apply", async () => {
+  const original = "文".repeat(8001);
+  current = hiring();
+  current = proposal.parse({ ...current, agents: [
+    { ...current.agents[0], instructions_too_long: true, template_instructions: original },
+  ] });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  const field = screen.getByLabelText("Private instructions for this workspace");
+  expect(field).toHaveValue(original);
+  expect(field).toHaveAccessibleDescription("These instructions apply to assigned work and don’t yet cover reviews.");
+  await u.clear(field);
+  await u.type(field, "Read the draft.");
+  await u.click(click("Refresh review"));
+  await waitFor(() => expect(writes[0]?.data).toHaveProperty("plan.agents[0].instructions", "Read the draft."));
+});
+
 it("reviews an existing department and billing before one create and share decision", async () => {
   current = hiring();
   const u = mount();
@@ -1699,7 +1810,7 @@ it("identifies an unnamed workspace agent without offering or claiming new grant
   const appoint = await screen.findByRole("button", { name: "Appoint coordinator" });
   expect(screen.getByText(/agt_00000000000000000000000003 replaces NyxBot/)).toBeVisible();
   expect(screen.getByText("Who pays · You")).toBeVisible();
-  expect(screen.queryByText(/create work|assign work|Existing access|Requested access|Share and appoint|Edit access/i)).toBeNull();
+  expect(screen.queryByText(/create work|assign work|Existing access|Requested access|Share and appoint|Edit access|Edit instructions/i)).toBeNull();
   await u.click(appoint);
   expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
 });
@@ -2090,6 +2201,28 @@ it("shows a full 16-department map and 32 roles on the setup card", async () => 
   expect(proposal.safeParse({ ...current, plan: large }).success).toBe(false);
 });
 
+function longWriterTemplate(input: Plan) {
+  allowTemplates();
+  const original = "文".repeat(8001);
+  current.template = {
+    coordinating: [], purpose: "Publishing",
+    plan: { name: "Studio", key_prefix: "ST", coordinator: "chief", departments: input.departments,
+      agents: input.agents.map(a => ({ ref: a.ref, title: a.ref, job: a.job, instructions: a.ref === "writer" ? original : "",
+        kind: a.kind === "nyxbot" ? "nyxbot" : a.kind === "connected" && a.ref !== "writer" ? "connected" : "specialist", needs: [], skills: [] })) },
+  };
+  return original;
+}
+
+it("offers the full skipped template instructions again when editing a filled draft", async () => {
+  const original = longWriterTemplate(plan);
+  current.agents[2]!.instructions_too_long = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  expect(within(screen.getByRole("dialog")).getByText(/Template instructions are too long/)).toBeVisible();
+  await u.click(click("Edit"));
+  expect(await screen.findByLabelText("Private instructions for this workspace")).toHaveValue(original);
+});
+
 it("keeps open roles optional and offers specialists only for roles without a computer", async () => {
   const input = structuredClone(plan);
   input.agents = [plan.agents[0]!, ...["lead", "writer"].map(ref => ({
@@ -2104,6 +2237,7 @@ it("keeps open roles optional and offers specialists only for roles without a co
     return { ref: a.ref, title: i ? "Writer" : "Art lead", job: a.job, needs: ["Checks proofs"], name: "June",
       departments: [{ name: "Design", lead: !i }], coordinator: false, needs_computer: !i, can_create_specialist: !!i };
   });
+  const original = longWriterTemplate(input);
   const u = mount();
   expect(await screen.findByText("Open roles")).toBeVisible();
   expect(click("Review approval")).toBeEnabled();
@@ -2117,6 +2251,15 @@ it("keeps open roles optional and offers specialists only for roles without a co
   await u.click(screen.getByRole("button", { name: /Writer · Open role/ }));
   await u.selectOptions(screen.getByLabelText("Replace agent"), "new");
   expect(screen.getByLabelText("Agent handle")).toHaveValue("June");
+  const field = screen.getByLabelText("Private instructions for this workspace");
+  expect(field).toHaveValue(original);
+  expect(screen.getByRole("alert")).toHaveTextContent("Template instructions are too long");
+  await u.clear(field);
+  expect(field).toHaveValue("");
+  await u.type(field, "Check the copy");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await u.click(click("Save new draft"));
+  await waitFor(() => expect(writes[0]?.data).toHaveProperty("plan.agents[2].instructions", "Check the copy"));
 });
 
 it("reviews every template finding on the private card and cannot retain credentials", async () => {

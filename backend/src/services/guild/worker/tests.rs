@@ -1459,14 +1459,52 @@ async fn live_guidance_waits_for_response_and_work_has_no_webhook_floor() {
         .await
 }
 
+const PRIVATE_ROLE: &str = "Use only the reviewed examples.";
+
+fn long_roles() -> [String; 2] {
+    ["Read \"A\".\n".repeat(800), "请核对。\n".repeat(1600)]
+}
+
+async fn seed_role(state: &AppState, held: &Run, text: &str) {
+    use crate::models::workspace_template::{COLLECTION_NAME, Template};
+    use crate::services::assistant_workspaces::setup::templates::role;
+
+    let role = role::prepare(
+        state,
+        &held.user_id,
+        &held.agent_id,
+        &held.workspace_id,
+        held.generation,
+        text,
+    )
+    .await
+    .unwrap();
+    state
+        .db
+        .collection::<Template>(COLLECTION_NAME)
+        .insert_one(role)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn crash_before_tools_releases_and_repeats_only_on_a_new_claim() {
+    repeat_after_role_change(false).await;
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_on_repeat_follow_a_new_share() {
+    repeat_after_role_change(true).await;
+}
+
+async fn repeat_after_role_change(withdraw: bool) {
     registration::TEST_READY
         .scope((), async {
             let (state, _, stub, server) = guild::sync::tests::fixture().await;
             let db = &state.db;
             let (held, session) = ready(&state).await;
             let driver = Driver::default();
+            seed_role(&state, &held, PRIVATE_ROLE).await;
             let (row, thread) = start(&state, &driver, &held, &session).await;
             store::defer(db, &row, Duration::ZERO).await.unwrap();
             let next = acquire(&state).await;
@@ -1479,9 +1517,47 @@ async fn crash_before_tools_releases_and_repeats_only_on_a_new_claim() {
                 .unwrap();
             assert_eq!(driver.starts.load(SeqCst), 1);
             assert_eq!(stub.finishes.lock().unwrap()[0].1["counts"], false);
+            let auth = crate::test_utils::test_auth_user(&held.user_id);
+            if withdraw {
+                registration::withdraw(
+                    &state,
+                    &auth,
+                    &held.agent_id,
+                    held.workspace_id.clone().try_into().unwrap(),
+                    held.generation,
+                )
+                .await
+                .unwrap();
+            }
+            let choice = serde_json::from_value(json!({"workspace_id":held.workspace_id})).unwrap();
+            registration::update(&state, &auth, &held.agent_id, Some(choice))
+                .await
+                .unwrap();
+            assert!(guild::sync::one(&state, &held.runtime_id).await.unwrap());
+            let mut newer = held.clone();
+            newer.generation += if withdraw { 2 } else { 1 };
+            let updated = "For future work only.";
+            seed_role(&state, &newer, updated).await;
             reoffer(&state, &stub, 2, 2).await;
             complete_offer(&state, &driver, false).await;
             assert_eq!(driver.starts.load(SeqCst), 2);
+            let event = db
+                .collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                .find_one(doc! {"turn_id":&row.turn_id,"role":"event"})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!event.get_str("text").unwrap().contains(PRIVATE_ROLE));
+            for (i, report) in driver.reports.lock().unwrap().iter().enumerate() {
+                let (_, body) = report.split_once('\n').unwrap();
+                let input: Value = serde_json::from_str(body).unwrap();
+                let expected = if withdraw && i == 1 {
+                    updated
+                } else {
+                    PRIVATE_ROLE
+                };
+                assert_eq!(input["work"]["role_guidance"], expected);
+            }
             assert_eq!(
                 stub.finishes.lock().unwrap()[1].1["result"]["summary"],
                 "Finished"
@@ -1933,12 +2009,25 @@ async fn check_meter(external: bool) {
 
 #[tokio::test]
 async fn child_result_and_directed_message_resume_only_the_held_parent() {
+    child_result(PRIVATE_ROLE, "Comparison complete").await;
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_fit_with_long_child_results() {
+    let summary = format!("Comparison complete {}", "\u{1}".repeat(19_900));
+    for role in long_roles() {
+        child_result(&role, &summary).await;
+    }
+}
+
+async fn child_result(role: &str, summary: &str) {
     registration::TEST_READY
         .scope((), async {
             use crate::models::guild_link::{self, Link};
             let (state, _, stub, server) = guild::sync::tests::fixture().await;
             let db = &state.db;
             let (held, session) = ready(&state).await;
+            seed_role(&state, &held, role).await;
             let driver = Driver::default();
             let (row, thread) = start(&state, &driver, &held, &session).await;
             response(db, &thread).await;
@@ -2058,7 +2147,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(stub.taken.load(SeqCst), 0);
             w["status"] = json!("completed");
             w["revision"] = json!(3);
-            w["result"] = json!({"summary":"Comparison complete","output":{"values":{"total":0},"other":"omitted data"}});
+            w["result"] = json!({"summary":summary,"output":{"values":{"total":0},"other":"omitted data"}});
             *stub.returned.lock().unwrap() = Some(w.clone());
             push(
                 &state,
@@ -2106,10 +2195,20 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(resumed.admitted_at, row.admitted_at);
             assert!(turn::check_turn(db, &thread).await.is_err());
             assert_eq!(driver.starts.load(SeqCst), 2);
-            assert!(driver.reports.lock().unwrap()[1].contains("Comparison complete"));
-            assert!(driver.reports.lock().unwrap()[1].contains(r#""total":0"#));
-            assert!(!driver.reports.lock().unwrap()[1].contains("omitted data"));
-            assert!(driver.reports.lock().unwrap()[1].contains("Additional data"));
+            {
+                let reports = driver.reports.lock().unwrap();
+                let prompt = &reports[1];
+                assert!(prompt.len() <= limits::MAX_INPUT_BYTES);
+                assert!(prompt.contains(&json!(role).to_string()));
+                assert!(prompt.contains("Comparison complete"));
+                assert!(prompt.contains("Additional data"));
+                assert!(!prompt.contains("omitted data"));
+                if json!(summary).to_string().len() > limits::MAX_INPUT_BYTES {
+                    assert!(prompt.contains(r#""truncated":true"#));
+                } else {
+                    assert!(prompt.contains(r#""total":0"#));
+                }
+            }
             assert_eq!(stub.taken.load(SeqCst), 0);
             let active = engine::get(db, &row.user_id, &thread.id).await.unwrap();
             response(db, &active).await;
@@ -2128,6 +2227,45 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             db.drop().await.unwrap();
         })
         .await
+}
+
+#[tokio::test]
+async fn workspace_role_instructions_fit_with_a_long_correction() {
+    for role in long_roles() {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let (state, _, _, server) = guild::sync::tests::fixture().await;
+                    let (held, session) = ready(&state).await;
+                    seed_role(&state, &held, &role).await;
+                    let driver = Driver::default();
+                    let (row, thread) = start(&state, &driver, &held, &session).await;
+                    finish_values(&state, &row, &thread, "界".repeat(31_000)).await;
+                    let pending = acquire(&state).await;
+                    assert!(values::pending(&pending));
+                    let corrected = resume_correction(&state, &pending, &driver).await;
+                    {
+                        let reports = driver.reports.lock().unwrap();
+                        let prompt = &reports[1];
+                        assert!(prompt.len() <= limits::MAX_INPUT_BYTES);
+                        assert!(prompt.contains(&json!(role).to_string()));
+                        assert!(prompt.contains("Omitted because of length"));
+                    }
+                    let event = state
+                        .db
+                        .collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                        .find_one(doc! {"turn_id":&corrected.turn_id,"role":"event"})
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(!event.get_str("text").unwrap().contains("role_guidance"));
+                    server.abort();
+                    state.db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -2229,6 +2367,7 @@ async fn correct_result(org: bool) {
     let unknown = json!({"name":"arrived","type":"future","description":"Untrusted date"});
     stub.expected.lock().unwrap().push(unknown.clone());
     let (held, session) = ready(&state).await;
+    seed_role(&state, &held, PRIVATE_ROLE).await;
     let driver = Driver::default();
     let (row, thread) = start(&state, &driver, &held, &session).await;
     {
@@ -2275,6 +2414,7 @@ async fn correct_result(org: bool) {
     assert_eq!(corrected.previous_turns, vec![row.turn_id.unwrap()]);
     {
         let prompts = driver.reports.lock().unwrap();
+        assert_eq!(prompts[1].contains(PRIVATE_ROLE), !org);
         assert!(prompts[1].contains("Latest list") && prompts[1].contains("must be a number"));
         assert!(prompts[1].contains("Today") && !prompts[1].contains("Do not show"));
     }

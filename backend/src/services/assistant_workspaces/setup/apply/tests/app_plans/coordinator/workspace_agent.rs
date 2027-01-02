@@ -24,6 +24,7 @@ fn only_the_coordinator_in_an_existing_workspace_can_be_a_workspace_agent() {
         ("access", json!("owner")),
         ("tools", json!("off")),
         ("name", json!("Other")),
+        ("instructions", json!("Check each heading.")),
         ("mode", json!("nyxmode")),
         ("model", json!("model")),
         ("services", json!([{"id":"service"}])),

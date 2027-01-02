@@ -883,12 +883,7 @@ pub(crate) async fn settle(
         &args,
         |tx, &(db, fence, update, replacement, share, transfer)| {
             Box::pin(async move {
-                let result = db
-                    .collection::<Share>(guild_share::COLLECTION_NAME)
-                    .update_one(fence.clone(), update.clone())
-                    .session(&mut *tx)
-                    .await?;
-                if result.matched_count == 0 {
+                if !registration::settle_in_session(db, tx, share, fence, update).await? {
                     return Ok(false);
                 }
                 if let Some(tools) = transfer {

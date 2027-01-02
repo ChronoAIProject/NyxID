@@ -282,10 +282,84 @@ pub(in crate::services::assistant_workspaces::setup) async fn vacancies(
     owner: &str,
     ws: &str,
 ) -> Result<Value> {
+    let mut roles = vec![];
+    for (_, mut role) in open_positions(state, owner, ws).await? {
+        role.as_object_mut()
+            .ok_or(Error::Unavailable)?
+            .remove("instructions");
+        roles.push(role);
+    }
+    Ok(Value::Array(roles))
+}
+
+fn fills(role: &Value, agent: &schema::Agent, coordinator: bool) -> bool {
+    if role["can_create_specialist"] != true
+        || role["coordinator"] != coordinator
+        || role["ref"] != agent.reference
+        || role["job"] != agent.job
+    {
+        return false;
+    }
+    match role["departments"].as_array().map(Vec::as_slice) {
+        Some([]) => coordinator && role["needs_computer"] == false,
+        Some([d]) => {
+            !coordinator
+                && d["lead"] == false
+                && d["department_id"].is_string()
+                && agent.department_id.as_deref() == d["department_id"].as_str()
+        }
+        _ => false,
+    }
+}
+
+pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
+    state: &AppState,
+    owner: &str,
+    plan: &mut Plan,
+    previous: Option<&Value>,
+) -> Result<Vec<String>> {
+    let mut offered = Vec::new();
+    let Some(ws) = &plan.workspace_id else {
+        return Ok(offered);
+    };
+    if let Some(choices) = previous.and_then(|p| p.get("vacancy_overrides")) {
+        plan.vacancy_overrides =
+            serde_json::from_value(choices.clone()).map_err(|_| Error::Unavailable)?;
+    }
+    if !visible(&state.db, owner).await {
+        return Ok(offered);
+    }
     let roles = open_positions(state, owner, ws).await?;
-    Ok(Value::Array(
-        roles.into_iter().map(|(_, role)| role).collect(),
-    ))
+    for agent in &mut plan.agents {
+        if agent.kind != schema::Kind::NewSpecialist {
+            continue;
+        }
+        let text = roles
+            .iter()
+            .find(|(_, role)| fills(role, agent, agent.reference == plan.coordinator))
+            .and_then(|(_, role)| role["instructions"].as_str())
+            .filter(|text| !text.is_empty());
+        if let Some(choice) = &agent.instructions {
+            if Some(choice.as_str()) != text {
+                plan.vacancy_overrides.insert(agent.reference.clone());
+            }
+            continue;
+        }
+        let Some(text) = text else {
+            continue;
+        };
+        if plan.vacancy_overrides.contains(&agent.reference) {
+            agent.instructions = previous
+                .and_then(|p| p["plan"]["agents"].as_array())
+                .and_then(|rows| rows.iter().find(|a| a["ref"] == agent.reference))
+                .and_then(|old| old["instructions"].as_str())
+                .map(str::to_owned);
+        } else {
+            offer_instructions(agent, text);
+            offered.push(agent.reference.clone());
+        }
+    }
+    Ok(offered)
 }
 
 pub(in crate::services::assistant_workspaces::setup) enum VacancyChange {
@@ -332,13 +406,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn coordinator_vacanc
     // Updating an existing vacancy is part of the appointment receipt.
     // The library flag still gates all user-facing template reads and edits.
     for (i, role) in open_positions(state, owner, ws).await? {
-        if role["coordinator"] == true
-            && role["can_create_specialist"] == true
-            && role["needs_computer"] == false
-            && role["ref"] == agent.reference
-            && role["job"] == agent.job
-            && role["departments"].as_array().is_some_and(Vec::is_empty)
-        {
+        if fills(&role, agent, true) {
             security_readiness_service::require_serving(&state.db, READY).await?;
             return Ok(Some(VacancyChange::Hired(ws.clone(), vec![i])));
         }
@@ -364,20 +432,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn snapshot(
         // Coordinator vacancies close separately with the appointment receipt.
         let mut indices = vec![];
         for (i, role) in open_positions(state, owner, ws).await? {
-            if role["can_create_specialist"] != true || role["coordinator"] != false {
-                continue;
-            }
-            let Some([d]) = role["departments"].as_array().map(Vec::as_slice) else {
-                continue;
-            };
-            if d["lead"] == false
-                && d["department_id"].is_string()
-                && plan.agents.iter().any(|a| {
-                    role["ref"] == a.reference
-                        && role["job"] == a.job
-                        && a.department_id.as_deref() == d["department_id"].as_str()
-                })
-            {
+            if plan.agents.iter().any(|a| fills(&role, a, false)) {
                 indices.push(i);
             }
         }
@@ -387,7 +442,21 @@ pub(in crate::services::assistant_workspaces::setup) async fn snapshot(
         return Ok(None);
     }
     let ws = apply::result(run, "workspace", None).ok_or(Error::Changed)?;
-    let roles = open_roles(plan, &payload["template"], Some(run))?;
+    let mut roles = open_roles(plan, &payload["template"], Some(run))?;
+    let source = payload["template"]["plan"]["agents"]
+        .as_array()
+        .ok_or(Error::Changed)?;
+    for role in roles.as_array_mut().ok_or(Error::Changed)? {
+        if role["can_create_specialist"] == true
+            && let Some(text) = source
+                .iter()
+                .find(|a| a["ref"] == role["ref"])
+                .and_then(|a| a["instructions"].as_str())
+                .filter(|s| !s.is_empty())
+        {
+            role["instructions"] = json!(text);
+        }
+    }
     let row = seal(state, owner, ws, 1, "vacancies", &roles).await?;
     Ok(Some(VacancyChange::Created(row)))
 }
