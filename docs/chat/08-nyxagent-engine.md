@@ -106,17 +106,28 @@ decoder otherwise ignores, resets the no-progress bound. A reclaimed orphan
 turn carries its activity and attachment checkpoint forward; running
 activities become `error`.
 
-Failed replies add `action_outcome` for web and mobile clients: fixed server copy,
-`complete`, and a list keyed by activity ID with the tool label, `completed` or
-`uncertain` status, a summary, and `retry_warning`. It is derived from the settled
-activities, not the model's answer. Only an explicit complete zero activity count
-permits “No actions were taken.” An upstream `outcome_unknown` remains uncertain
-even with an empty local list. Empty legacy lists omit the field. Missing or
-truncated evidence and interrupted/error calls never imply that a write was
-rolled back. Completed schedule creation is shown as “Created a scheduled
-automation”; other calls retain metadata-only labels. Existing activity details
-and permission/machine receipts remain available. Permission receipts authorize
-an effect; they alone do not prove completion.
+Failed replies include an `action_outcome` summary, a `complete` flag, actions
+keyed by activity ID, and an optional `retry_warning`. The activity count must
+match the list and the total cannot exceed its length. An upstream
+`outcome_unknown` can follow any failed stored reply, even if no tool ran.
+It makes the record incomplete only if a call was still running. Failed
+turns mark unfinished calls as errors and leave their end time absent.
+Empty legacy lists without a count omit `action_outcome`.
+
+A complete empty record says “No actions were taken.” A complete record
+with only reads or proven refusals says “Nothing was changed. You can try
+again.” Neither has a retry warning. Otherwise the warning lists only
+completed changes or asks the person to check the results if an effect is
+uncertain or the record is incomplete. The web failure notice omits review
+instructions when the record is complete and has no warning.
+
+Each action keeps its metadata-only label. A completed call stays
+`completed`. Completed schedule creation says “Created a scheduled
+automation”. A failed call with `policy_refusal`, `invalid_request` or
+`connection_unavailable` is `refused`. Other failed calls known to have
+no effect are `failed`. A possible change without a confirmed result is
+`uncertain`. Permission and machine receipts keep their own wording.
+Permission alone cannot prove completion.
 
 An assistant turn's own closed stateless catalog model call is its thinking,
 not a service action. A live conversation key using POST, without method override
@@ -226,9 +237,11 @@ unavailable or stale read offers a non-executing status check and request review
 
 Admission rechecks the same evidence in its claim transaction and consumes the
 failed reply once. It restores only original, still-bound uploads. Missing or
-expired uploads, destroyed agents, active turns, consumed replies, unknown
-outcomes, running/errored or digest-less activities, capped activity history,
-and missing or overlong retry ancestry require review. A full 40-entry activity
+expired uploads, destroyed agents, active turns, consumed replies, uncertain
+effects, incomplete records, completed calls without a digest, capped activity
+history and missing or overlong retry ancestry require review. Failed calls
+known to have no effect do not block Retry. Completed reads retain the same
+duplicate protection as other completed calls. A full 40-entry activity
 list is also treated as incomplete during rollout. Legacy turns without a
 complete activity count also require review; no backfill can infer omitted
 effects. Upgrade every serving replica before relying on these retry claims and
@@ -246,9 +259,10 @@ write. If a source read remains fenced or unavailable, request review and report
 setup incomplete. Ordinary new turns can read the enabled pin again using the
 [source continuation contract](../AGENT_SKILLS.md#packages-and-disclosure).
 The web client displays `retry_warning` and requires confirmation before retrying
-when actions are recorded or their outcomes are uncertain. Schedule creation uses
-`nyxid__create_schedule`; its UUID is generated server-side, outside the canonical
-tool arguments, so identical create calls are fenced even if no reply arrived.
+when a change completed or may have occurred, or the record is incomplete.
+Schedule creation uses `nyxid__create_schedule`. The server generates its UUID
+outside the canonical tool arguments, so identical create calls are fenced
+even if no reply arrived.
 An additive v2 activity `business_identity` binds the decoded business tool and
 literal arguments, independent of direct, JSON-string, nested or flat universal
 wrappers. Dispatch and identity share JSON-string → nested → flat precedence;
@@ -3296,10 +3310,12 @@ live failures and reloaded history, and uses the cause as the action summary.
 Insufficient credits, suspended wallets and missing plan access link to Billing
 & Usage. Setup and provider failures explain the service problem and offer
 support or later retry guidance without suggesting a credit purchase.
-Generic copy is “The assistant could not complete this turn. Try again.”;
-`model_interrupted` warns that some actions may already have completed and must
-be checked before retrying. Old rows and old clients remain readable; existing
-failed rows are not backfilled.
+The generic message is “The assistant could not complete this turn. Try again.”
+`model_interrupted` describes an interrupted response. The upstream
+`model_silent` code says “The AI model stopped answering.” and
+`model_connection_lost` says “The connection to the AI model was lost.”
+These reasons never name the model behind the profile. Older clients and
+rows remain readable without a backfill.
 
 Failed turns additionally retain `turn_metadata.failure_reason` in history and
 the terminal event. It contains only `{source,stage,code,http_status,nyxid_error_code}`.
@@ -3572,6 +3588,20 @@ A WebSocket/CONNECT handshake alone does not confirm stream completion.
 Shared-recipient connection-consent steps use the same optional decision metadata, scoped to the acting person. Once, Always and a consumed consent mean allowed, not proven execution; revoked or missing evidence remains unavailable.
 
 ### Service tool outcomes
+
+The optional `TurnActivity.action_class` is `read` or `change`. Native
+calls record the class from the tool and arguments at start, including the
+decoded target of `nyx__call_tool`. A connected call stores the prepared
+operation's class, including method overrides, with its final outcome.
+A program records `read` for zero changes and `change` for any change sent
+or possibly sent. Without a counter the class stays absent unless the
+request failed before admission. Labels and error text never supply a class.
+
+Reads have no effect. A completed call with an unknown class counts as a
+change for compatibility. A failed call has no effect if its recorded stage
+proves it never reached the provider or a complete provider response proves
+refusal. A lost response body cannot prove refusal. An unfinished change
+or unclassified call remains uncertain regardless of the turn error.
 
 Service tool calls made with a chat credential record an optional, metadata-only
 `service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)

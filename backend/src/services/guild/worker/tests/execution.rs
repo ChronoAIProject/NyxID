@@ -2109,6 +2109,7 @@ async fn republish_interrupted(action: Action) {
                             original.turn_id.as_ref().unwrap(),
                             &first,
                             engine::ActivityResult::Tool {
+                                action_class: None,
                                 ok: false,
                                 outcome: Some(&lost),
                             },

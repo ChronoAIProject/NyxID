@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::crypto::jwt;
+use crate::models::assistant_conversation::ActivityClass;
 use crate::models::mcp_session::{MCP_SESSION_COLLECTION, McpSessionRecord};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::{self, AuthMethod};
@@ -3499,7 +3500,15 @@ async fn refuse_retry_duplicate(
     )
 }
 
-tokio::task_local! { static GENERATED_ARTIFACTS_ENABLED: tokio::sync::OnceCell<bool>; }
+tokio::task_local! {
+    static GENERATED_ARTIFACTS_ENABLED: tokio::sync::OnceCell<bool>;
+    static DISPATCH_CLASS: std::cell::Cell<Option<ActivityClass>>;
+}
+
+fn record_dispatch_class(class: Option<ActivityClass>) {
+    let _ = DISPATCH_CLASS.try_with(|slot| slot.set(class));
+}
+
 async fn artifacts_enabled(
     state: &AppState,
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
@@ -3654,13 +3663,16 @@ async fn handle_tools_call(
                     // Keep the large dispatch state out of the diagnostic and
                     // task-local wrappers, including for ordinary non-Lark tools.
                     box_tool_future(|| {
-                        handle_tools_call_inner(
-                            state,
-                            auth,
-                            session_id,
-                            request,
-                            client_accepts_sse,
-                            billing_egress_permit,
+                        DISPATCH_CLASS.scope(
+                            Default::default(),
+                            handle_tools_call_inner(
+                                state,
+                                auth,
+                                session_id,
+                                request,
+                                client_accepts_sse,
+                                billing_egress_permit,
+                            ),
                         )
                     }),
                 ),
@@ -3876,10 +3888,7 @@ async fn handle_tools_call_inner(
                 Some(&chat_activity_digest(params)),
                 Some(&retry_identity::legacy_writer_digest(params)),
                 Some(&chat_retry_digest(params)),
-                chat.org_agent_access
-                    .as_ref()
-                    .is_some_and(|a| a.workspace().is_some())
-                    && retry_identity::workspace_read(params),
+                retry_identity::native_class(params),
             )
             .await
             {
@@ -3998,6 +4007,7 @@ async fn handle_tools_call_inner(
             chat.turn_id.as_deref().unwrap_or_default(),
             &id,
             crate::services::assistant_nyxagent::ActivityResult::Tool {
+                action_class: DISPATCH_CLASS.with(std::cell::Cell::get),
                 ok,
                 outcome: service_outcome.as_ref(),
             },
@@ -4034,6 +4044,13 @@ async fn dispatch_tools_call(
     if programs::target(params) {
         let output =
             programs::execute(state, auth, session_id, params, billing_egress_permit).await;
+        if let Some(changes) = output.changes() {
+            record_dispatch_class(Some(if changes == 0 {
+                ActivityClass::Read
+            } else {
+                ActivityClass::Change
+            }));
+        }
         let mut response = rpc_success(request.id.clone(), output.result());
         if output.waiting() {
             response
@@ -4976,6 +4993,7 @@ fn dispatch_service_tool<'a>(
                 };
             }
         };
+        record_dispatch_class(Some(prepared.action_facts().class.into()));
         if let Err(error) =
             prepared.authorize_agent_operations(&auth.assistant_operation_scopes, service, endpoint)
         {
@@ -7482,6 +7500,7 @@ async fn handle_meta_call_tool(
             };
         }
     };
+    record_dispatch_class(Some(prepared.action_facts().class.into()));
     if !programs::agrees(service, endpoint, &prepared) {
         program::authority_changed();
         return tool_result(request_id, "The operation changed before dispatch", true);

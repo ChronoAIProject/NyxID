@@ -77,6 +77,7 @@ mod fixtures {
 
     pub fn activity(label: &str, status: &str) -> TurnActivity {
         TurnActivity {
+            action_class: None,
             memory_recovery: None,
             decision: None,
             retry_identity: None,

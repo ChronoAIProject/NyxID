@@ -263,6 +263,7 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
     assert!(incomplete.retry_warning.is_some());
     row.activities
         .push(crate::models::assistant_conversation::TurnActivity {
+            action_class: None,
             memory_recovery: None,
             decision: None,
             retry_identity: None,

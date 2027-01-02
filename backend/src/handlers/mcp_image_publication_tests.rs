@@ -825,6 +825,7 @@ async fn image_publication_receipt_failures_never_resubmit_or_derive_error_links
                 &turn.turn_id,
                 &call.id,
                 engine::ActivityResult::Tool {
+                    action_class: None,
                     ok: false,
                     outcome: Some(outcome),
                 },

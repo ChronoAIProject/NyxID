@@ -970,6 +970,8 @@ pub(super) fn execute<'a>(
     permit: BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, Output> {
     box_tool_future(|| async move {
+        // Only exits before the runner can prove non-admission without a counter.
+        record_dispatch_class(Some(ActivityClass::Read));
         if program::active() || !eligible(auth) || !programs_enabled(state, auth).await {
             return Output::error(UNAVAILABLE.0);
         }
@@ -1081,6 +1083,7 @@ pub(super) fn execute<'a>(
             authority,
             audience,
         };
+        record_dispatch_class(None);
         let output = runner::run::Runner {
             journal: &journal,
             tools: &tools,

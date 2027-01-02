@@ -298,7 +298,26 @@ function path(id: string): string {
   return `${ROOT}/conversations/${id}`;
 }
 
-export function storedError(code: string | null, capacityWaitMs?: number | null, modelRouteReason?: string): string {
+export function modelFailureMessage(code: string | null): string | undefined {
+  if (code === "model_silent") return translateUi("The AI model stopped answering.");
+  if (code === "model_connection_lost") return translateUi("The connection to the AI model was lost.");
+}
+
+export function storedError(
+  code: string | null,
+  capacityWaitMs?: number | null,
+  modelRouteReason?: string,
+  outcome?: ChatMessage["actionOutcome"],
+): string {
+  const modelFailure = modelFailureMessage(code);
+  if (modelFailure) return modelFailure;
+  if (outcome?.complete && !outcome.retry_warning) {
+    if (code === "outcome_unknown") return translateUi("The assistant could not complete this turn.");
+    if (code === "model_interrupted") return translateUi("The model's response was interrupted.");
+    if (code === "turn_lost") return translateUi("This turn was interrupted.");
+    if (code === "internal_error") return translateUi("NyxBot hit an internal error on this turn.");
+    if (code === "idle_timeout") return translateUi("The assistant stopped responding.");
+  }
   const billing = billingError(code);
   if (billing) return billing.message;
   if (code === "tool_budget_exhausted" || code === "turn_timeout") return "This task reached its automatic continuation limit. Its context is saved; resume to continue, or adjust the limit in NyxBot settings.";
@@ -556,7 +575,7 @@ export class NyxAgentTransport {
     if (!notice) return undefined;
     const settled = settledInterruptedTurn(this.histories.get(key), notice.turnId);
     if (settled?.error_code === "turn_lost") {
-      return withAssistantTrace(storedError("turn_lost"), settled.turn_id);
+      return withAssistantTrace(storedError("turn_lost", undefined, undefined, settled.action_outcome), settled.turn_id);
     }
     return settled ? undefined : notice.message;
   }
@@ -994,7 +1013,7 @@ export class NyxAgentTransport {
         timestamp: Date.parse(message.created_at),
         turnId: message.turn_id,
         status: failed ? "error" : message.error_code === "cancelled" ? "stopped" : message.status === "completed" ? "complete" : "unknown",
-        error: failed ? storedError(message.error_code, message.error_detail?.capacity_wait_ms, message.turn_metadata?.failure_reason?.model_route?.reason) : undefined,
+        error: failed ? storedError(message.error_code, message.error_detail?.capacity_wait_ms, message.turn_metadata?.failure_reason?.model_route?.reason, message.action_outcome) : undefined,
         workspaceAsk: message.turn_metadata?.workspace_ask,
         channelBotNotices: message.turn_metadata?.channel_bot_notices,
         connectLinks: message.turn_metadata?.connect_links,
@@ -1098,7 +1117,7 @@ export class NyxAgentTransport {
             role: settled?.role ?? message.role,
             feedback: supportedFeedback(settled?.feedback),
             errorCode: settled?.error_code ?? (activeReply ? live.state.activeTurn?.error?.code : undefined),
-            error: activeReply && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms) : undefined,
+            error: activeReply && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms, undefined, settled?.action_outcome) : undefined,
             channelDelivery: settled?.turn_metadata?.channel_delivery,
             connectLinks: settled?.turn_metadata?.connect_links ?? (activeReply ? live.connectLinks : undefined),
             turnMetadata: activeReply ? live.state.activeTurn?.turnMetadata : settled?.turn_metadata

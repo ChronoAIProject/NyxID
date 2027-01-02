@@ -743,7 +743,7 @@ pub async fn proxy_response(
         }
         use super::assistant_nyxagent::ActivityResult;
         let result = if redirected_failure {
-            ActivityResult::Tool { ok: false, outcome: None }
+            ActivityResult::Tool { ok: false, outcome: None, action_class: None }
         } else {
             ActivityResult::ProxyResponse(status)
         };

@@ -1,6 +1,7 @@
 import { findTurnReply } from "../../../../shared/assistantReplyIdentity";
 import allowedCardContinuation from "../../../../shared/allowed-card-continuation.json";
 import { translateApp } from "../../i18n/appTranslation";
+import { modelFailureMessage } from "./assistantTurnPresentation";
 import type {
   AssistantAcknowledgement,
   AssistantHistory,
@@ -191,6 +192,8 @@ function continuationInstruction(row: AssistantAcknowledgement): string {
 }
 
 export function storedAssistantError(code: string | null): string {
+  const modelFailure = modelFailureMessage(code);
+  if (modelFailure) return modelFailure;
   switch (code) {
     case "cancelled":
       return translateApp(

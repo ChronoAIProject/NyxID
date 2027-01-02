@@ -364,25 +364,20 @@ async fn failed_reply_wrapped_change_uses_decoded_arguments() {
 #[tokio::test]
 async fn failed_reply_silent_model_does_not_end_a_running_change() {
     let f = Box::pin(orchestrator_fixture("running_change")).await;
-    engine::activity_started_for_turn(
+    engine::activity_started_with_identity(
         &f.state.db,
         &f.owner,
         &f.row.id,
         f.chat.turn_id.as_deref().unwrap(),
         "send",
+        None,
+        None,
+        None,
+        Some(ActivityClass::Change),
     )
     .await
     .unwrap()
     .unwrap();
-    f.state
-        .db
-        .collection::<bson::Document>(CONVERSATIONS)
-        .update_one(
-            doc! {"_id":&f.row.id},
-            doc! {"$set":{"active_turn.activities.0.action_class":"change"}},
-        )
-        .await
-        .unwrap();
     let reply = failed_reply(&f, "model_silent").await;
     assert_eq!(reply["error_code"], "model_silent");
     assert!(reply["activities"][0]["ended_at"].is_null());
@@ -889,7 +884,7 @@ async fn distinguishes_stopped_turn_when_call_observes_stop() {
         None,
         None,
         None,
-        false,
+        None,
     )
     .await
     .unwrap()
@@ -1732,7 +1727,7 @@ async fn rolling_upgrade_bson_compat_and_settlement_does_not_invent_running_outc
         None,
         None,
         None,
-        false,
+        None,
     )
     .await
     .unwrap()
