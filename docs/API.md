@@ -5294,6 +5294,10 @@ the person's sign-in or same-client access token.
 | `access_token`, `token_type`, `expires_in` | First access token, `Bearer`, 300 seconds |
 | `limited` | Boolean, currently `false` |
 
+An app can ask whether the exchange is offered to it. Send an empty JSON
+object with HTTP Basic and no proof. See
+[the order of these checks](OIDC.md#acting-for-a-caller).
+
 The token's resources always contain the configured service's own address.
 All other resources correspond to currently usable connections on the person's
 list. No refresh token is returned. Exchange the handle at `POST /oauth/token` using form
