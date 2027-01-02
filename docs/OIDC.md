@@ -484,7 +484,8 @@ bound the session or revalidation interval to the acceptable delay.
 ### Caller binding settings
 
 Only a platform admin in a first-party session can [configure caller bindings](API.md#patch-apiv1adminoauth-clientsclient_id)
-for an active confidential app with a secret. Select one active catalog service
+for an active confidential app with a secret. For a disabled app the admin
+can only clear its service. Select one active catalog service
 by ID in `caller_service_id`. It identifies the service whose callers the app
 acts for. Only one active app can name a given service. Saving the setting
 or reactivating the app checks this in the same transaction. An absent or

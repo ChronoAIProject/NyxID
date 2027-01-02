@@ -1744,8 +1744,10 @@ pub async fn admin_update_client(
                 oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             };
             let client = get_client(db, client_id).await?;
-            if !client.is_active
-                || update.is_active == Some(false)
+            let clearing_only = settings.caller_service_id == Some("")
+                && settings.binding_idle_days.is_none()
+                && update.is_active != Some(true);
+            if ((!client.is_active || update.is_active == Some(false)) && !clearing_only)
                 || client.client_type != "confidential"
                 || matches!(client.client_secret_hash.as_str(), "" | "NONE")
             {
@@ -1753,7 +1755,7 @@ pub async fn admin_update_client(
                     "Caller bindings require an active confidential client with a secret".into(),
                 ));
             }
-            filter.insert("is_active", true);
+            filter.insert("is_active", client.is_active);
             filter.insert("client_type", "confidential");
             filter.insert("client_secret_hash", client.client_secret_hash);
             let mut activate = false;
