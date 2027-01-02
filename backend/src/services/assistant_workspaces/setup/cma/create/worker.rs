@@ -213,14 +213,16 @@ pub(super) async fn create(
     if let Some(r) = &row {
         // A legacy 409 releases the reservation even on a replay after a
         // lost reply. Reacquire with the same key and keep any earlier
-        // uncertainty. A settled covered key can never be reopened.
+        // uncertainty. Only a pre-admission refusal permits a covered retry.
         let signing_in = c.action.as_deref() == Some("sign_in") && c.operation.is_none();
         if r.submission_state == "confirmed_not_created"
-            && (r.covered_key.is_some() || (!c.credential_retry && !signing_in))
+            && ((r.covered_key.is_some() && !r.credential_refusal)
+                || (!c.credential_retry && !signing_in))
         {
             return Err(failed("cma_creation_failed"));
         }
         if r.covered_key.is_some()
+            && !r.credential_refusal
             && r.operation_id.is_none()
             && r.first_dispatched_at.is_some()
             && !c.credential_retry
@@ -289,13 +291,7 @@ pub(super) async fn create(
         Box::pin(ctx.links.submit(key, wire, &ticket)).await?
     };
     let earlier_unknown = ticket.earlier_creation_uncertain;
-    let outcome = if caller_enabled
-        && status == 409
-        && (value["code"] == "consent_required" || value["error"] == "consent_required")
-        && ["id", "operation_id", "agent_id", "sandbox_id"]
-            .iter()
-            .all(|&field| value[field].is_null())
-    {
+    let outcome = if caller_enabled && admission::consent_required(status, &value) {
         Err(failed(SIGN_IN))
     } else {
         receipt(&value, op, status)
@@ -536,7 +532,12 @@ async fn settle(state: &AppState, p: Person, id: &str) -> Result<()> {
         .ok_or(Error::Changed)?;
     let row = journal(&state.db, &h, wire, deployment).await?;
     let no_unknown_send = run.steps[1].attempted_at.is_none() || c.credential_retry;
-    let confirmed = if let Some(r) = row.as_ref().filter(|r| r.first_dispatched_at.is_none()) {
+    let confirmed = if row
+        .as_ref()
+        .is_some_and(|r| r.credential_refusal && r.submission_state == "confirmed_not_created")
+    {
+        true
+    } else if let Some(r) = row.as_ref().filter(|r| r.first_dispatched_at.is_none()) {
         // Withdrawal releases this generation even if an older send is unresolved.
         admission::withdraw_pending(&state.db, r).await.is_ok() && no_unknown_send
     } else {

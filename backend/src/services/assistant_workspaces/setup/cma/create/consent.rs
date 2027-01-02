@@ -104,9 +104,10 @@ pub(super) async fn dispatch(
         Err(Error::Changed) => return Ok(Wait),
         Err(e) => return Err(e),
     };
-    // Only the owner's decision resumes a submission once CMA asks for consent.
-    if c.action.as_deref() == Some("sign_in") {
-        return Ok(Wait);
+    // A credential refusal before admission can be retried with exactly
+    // the same request while the owner signs in, without changing the grant.
+    if c.action.as_deref() == Some("sign_in") && c.consent_stamp.is_none() && c.credential_retry {
+        return Ok(CallerEnabled);
     }
     let ready = if let Some(stamp) = &c.consent_stamp {
         match resolve(state, &owner, links, catalog, client).await {
@@ -156,14 +157,12 @@ pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result
             Ok(Some((plan, parent))) => {
                 if let Ok(review) = plan.review(state, browser(p), &parent).await {
                     view["consent"] = json!(review);
+                    view["action"] = json!("allow");
                 }
             }
-            // Keep status and cancellation available even when no complete
-            // selection can be prepared. Never offer an external fallback.
+            // Keep the verified sign-in link when a review is unavailable.
             Err(_) => {}
         }
-        view["login_url"] = Value::Null;
-        view["action"] = json!("allow");
     }
     Ok(view)
 }

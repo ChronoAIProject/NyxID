@@ -6283,6 +6283,7 @@ enum ToolResponseBodyError {
 #[derive(Debug)]
 enum ToolResponseOrigin {
     Downstream,
+    CmaConsent { no_operation: bool },
     PublicationReceipt,
     PublicationUnconfirmed,
     LarkRefusal,
@@ -6381,6 +6382,13 @@ impl ToolResponse {
         self.body_error == Some(ToolResponseBodyError::MalformedUtf8)
     }
 
+    pub(crate) fn cma_wait_without_operation(&self) -> bool {
+        matches!(
+            self.origin,
+            ToolResponseOrigin::CmaConsent { no_operation: true }
+        )
+    }
+
     pub(crate) fn is_policy_refusal(&self) -> bool {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
     }
@@ -6457,6 +6465,9 @@ impl ToolResponse {
     }
 
     pub(crate) fn service_error_text(&self) -> String {
+        if matches!(self.origin, ToolResponseOrigin::CmaConsent { .. }) {
+            return self.text.clone();
+        }
         const MAX_DETAIL_BYTES: usize = 2048;
         if self.has_html_error_page() {
             let status = http::StatusCode::from_u16(self.status)
@@ -8745,6 +8756,7 @@ async fn execute_tool_resolved_inner(
         let unconfirmed_change = redirects == proxy_service::Redirects::SameOriginChange
             && proxy_service::RedirectedFailure::from_response(&response).is_some();
         let status = response.status().as_u16();
+        let consent_advice = response.extensions().get::<super::assistant_cma_admission::ConsentAdvice>().cloned();
         if let (Some(chat), Some(admission)) = (assistant_chat.as_ref(), assistant_admission.as_ref()) {
             admission.response(db, chat, status).await?;
         }
@@ -9037,7 +9049,10 @@ async fn execute_tool_resolved_inner(
                 admission.receipt(db, chat, assistant_auto).await;
             }
         }
-        if response.body_error.is_none() {
+        if let Some(advice) = consent_advice {
+            response.origin = ToolResponseOrigin::CmaConsent { no_operation: advice.no_operation };
+            response.text = advice.text;
+        } else if response.body_error.is_none() {
             if let Some(receipt) = super::cma_operation::agent_lifecycle_receipt(
                 catalog_service_slug, method.as_str(), &path, status, &response.text,
             ) {

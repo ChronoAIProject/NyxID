@@ -828,7 +828,9 @@ again. Before submitting, recheck the mapping and live consent. For a missing
 grant or credential wait, show **Allow** in NyxID using the same requirements.
 The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
 deadline, operation and creation key. Continue polling accepted operations.
-The sign-in link below applies when caller bindings are off.
+Keep the [sign-in link](12-cma-sessions.md#sandbox-creation-refusals) below
+the access decision. Signing in alone preserves the grant. With caller
+bindings or key renewal off, only the sign-in link remains.
 
 The existing leased job uses a distinct `cma_create` pointer. It seals the
 person, workspace and membership, connection decision, deployment and runtime,

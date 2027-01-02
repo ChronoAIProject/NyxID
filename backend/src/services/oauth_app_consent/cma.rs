@@ -121,6 +121,25 @@ pub(super) async fn resolve_connections(
     Ok(Some(ids))
 }
 
+/// Only use the configured frontend and the owner's current quota. The
+/// rejection body cannot choose a URL, client or set of connections.
+pub(crate) fn review_url(frontend: &str, client: &str, quota: &Value) -> Option<String> {
+    let services: Vec<String> =
+        serde_json::from_value(quota["sandbox_creation_services"].clone()).ok()?;
+    if !valid_access_services(&services) || !services.is_sorted() {
+        return None;
+    }
+    let mut url = url::Url::parse(frontend)
+        .ok()?
+        .join("/oauth-consent")
+        .ok()?;
+    url.query_pairs_mut().append_pair("app", client);
+    for service in services {
+        url.query_pairs_mut().append_pair("service", &service);
+    }
+    Some(url.to_string())
+}
+
 pub(crate) struct Plan {
     client: String,
     catalog: String,

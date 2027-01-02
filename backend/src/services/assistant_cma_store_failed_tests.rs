@@ -315,3 +315,86 @@ async fn agent_first_send_releases_with_original_or_covered_wire_key() {
         f.db.drop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn chat_creation_returns_a_trusted_review_and_reuses_the_released_request() {
+    for (route, covered) in [("/api/v1/agents", true), (SANDBOX_ROUTE, false)] {
+        crate::test_utils::init_test_audit_chain_hmac_key();
+        let mut f = Fixture::new().await;
+        if covered {
+            f.config.cma_creation_outcome_epoch = Some("e".repeat(32));
+        }
+        f.db.collection::<bson::Document>(crate::models::oauth_client::COLLECTION_NAME)
+            .insert_one(doc!{"_id":"app","is_active":true,"caller_service_id":&f.catalog.id,"client_key_renewal_enabled":true}).await.unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/v1/account/quota"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"sandbox_creation_services":["model","tools"]}),
+                ),
+            )
+            .mount(&f.server)
+            .await;
+        let permit = permit_for(&f, route).await;
+        let row = permit.creation.as_ref().unwrap();
+        let mut problem = serde_json::json!({"login_url":"https://untrusted.test","detail":"private provider detail"});
+        problem[if covered { "code" } else { "error" }] = "consent_required".into();
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(409).set_body_json(problem))
+            .mount(&f.server)
+            .await;
+        let mut request = f.request(route, "original-key", UNCONFIRMED);
+        permit.prepare_request(&mut request).await.unwrap();
+        let response = reqwest::Client::new().execute(request).await.unwrap();
+        let text = permit
+            .observe_response(response)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!text.contains("untrusted.test") && !text.contains("private provider"));
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        let link = answer["consent_url"].as_str().unwrap();
+        assert_eq!(
+            link,
+            format!(
+                "{}/oauth-consent?app=app&service=model&service=tools",
+                f.config.frontend_url.trim_end_matches('/')
+            )
+        );
+        assert!(answer["message"].as_str().unwrap().contains(link));
+        assert_absent(&f, row).await;
+        let retry = permit_for(&f, route).await;
+        let next = retry.creation.as_ref().unwrap();
+        assert_eq!(next.id, row.id);
+        assert_eq!(next.covered_key, row.covered_key);
+        assert_eq!(next.request_hash, row.request_hash);
+        assert_eq!(next.submission_generation, row.submission_generation + 1);
+        assert_eq!(next.submission_state, "pending");
+        assert!(!next.credential_refusal);
+        let mut request = f.request(route, "original-key", UNCONFIRMED);
+        retry.prepare_request(&mut request).await.unwrap();
+        f.db.drop().await.unwrap();
+    }
+}
+
+#[test]
+fn a_consent_response_with_a_receipt_cannot_release_a_creation() {
+    for field in ["id", "operation_id", "agent_id", "sandbox_id"] {
+        let mut problem = serde_json::json!({"code":"consent_required"});
+        problem[field] = "receipt".into();
+        assert!(!consent_required(409, &problem));
+        assert!(
+            creation_refusal(
+                &creation(),
+                409,
+                &http::HeaderMap::new(),
+                problem.to_string().as_bytes(),
+                false
+            )
+            .is_none()
+        );
+    }
+}
