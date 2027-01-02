@@ -466,6 +466,16 @@ async fn settle(
             ),
         )
         .await?
+    } else if row.organization.is_none() && set.contains_key("ended_generation") {
+        let update = doc! {"$set":set,"$currentDate":{"updated_at":true}};
+        transaction_service::run_db_only(
+            db,
+            &(db, row, fence(row), update),
+            |tx, (db, row, fence, update)| {
+                Box::pin(registration::settle_in_session(db, tx, row, fence, update))
+            },
+        )
+        .await?
     } else {
         shares
             .update_one(

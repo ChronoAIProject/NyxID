@@ -15,7 +15,7 @@ const version = z.number().int().positive();
 // Only the closed editable plan goes back to the server. Never round-trip
 // resolved names, permissions, readiness, or other authority snapshots.
 const agent = z.strictObject({
-  ref, kind, job: id, id: id.optional(), name: id.optional(),
+  ref, kind, job: id, instructions: id.refine(text => Array.from(text).length <= 8000).optional(), id: id.optional(), name: id.optional(),
   mode: mode.optional(), model: id.optional(), access: assignment.optional(), department_id: id.optional(),
   tools: tools.optional(),
   services: z.array(z.strictObject({ id, endpoint_ids: z.array(id).min(1).optional() })).default([]),
@@ -70,7 +70,8 @@ export const inventory = resources.extend({
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({
-  open: z.boolean().optional(), ref, kind, organization, name: id.nullable(), job: id, id: id.nullable(), existing: access, added: access,
+  open: z.boolean().optional(), instructions_too_long: z.boolean().optional(), template_instructions: z.string().optional(),
+  ref, kind, organization, name: id.nullable(), job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
   owner: z.discriminatedUnion("type", [
     z.object({ type: z.literal("you") }),
@@ -135,6 +136,8 @@ export const proposal = reference.extend({
   const refs = new Set(card.agents.map(a => a.ref));
   if (card.version > card.current_version || refs.size !== card.agents.length || refs.size !== card.plan.agents.length ||
       (card.confirm_team && (!card.create_ready || card.needs_review || !card.agents.every(a => a.ready)))) return false;
+  if (card.plan.agents.some(a => a.instructions && (card.confirm_team ||
+    (a.kind !== "new_specialist" && a.kind !== "specialist") || card.agents.find(row => row.ref === a.ref)?.organization))) return false;
   const vacancies = new Set(card.open_roles?.map(r => r.ref));
   if (vacancies.size !== (card.open_roles?.length ?? 0) || vacancies.size !== card.agents.filter(a => a.open).length ||
       card.agents.some(a => !!a.open !== vacancies.has(a.ref) || (a.open && (a.ready || a.id || a.kind !== "connected" || a.access)))) return false;

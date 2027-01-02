@@ -128,8 +128,8 @@ pub struct Share {
     /// A maintainer can narrow settings within the same administrator decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_publication: Option<String>,
-    /// The choice whose registration the workspace itself ended. Only the
-    /// owner's next choice may publish this agent again.
+    /// Last generation outside the current registration, or the current
+    /// generation if the workspace ended it and the owner has not republished.
     #[serde(default)]
     pub ended_generation: Option<i64>,
     /// Digest of the disclosed directory fields, for missed updates.

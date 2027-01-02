@@ -177,17 +177,196 @@ pub(super) async fn open(
     let row = state.db.collection::<Proposal>(COLLECTION_NAME)
         .find_one(doc!{"user_id":&head.user_id,"proposal_id":&head.id,"phase":"proposal","generation":version})
         .await?.ok_or(Error::Missing)?;
-    let payload = unseal(state, &row).await?;
     if row.conversation_id != head.conversation_id
         || row.turn_id != head.turn_id
         || row.draft_expires_at.unwrap_or(row.expires_at)
             != head.draft_expires_at.unwrap_or(head.expires_at)
-        || digest(&row, &payload) != row.digest
         || (version == head.generation && head.digest != row.digest)
     {
         return Err(Error::Unavailable);
     }
+    let mut payload = version_payload(state, &row).await?;
+    if let Some(links) = payload.as_object_mut().and_then(|p| p.remove("role_links")) {
+        if head.creation.is_none() {
+            return Err(Error::Unavailable);
+        }
+        if templates::role::restore(state, &row.user_id, &links, &mut payload).await?
+            && digest(&row, &payload) != row.digest
+        {
+            return Err(Error::Unavailable);
+        }
+    }
     Ok((row, payload))
+}
+
+async fn version_payload(state: &AppState, row: &Proposal) -> Result<Value> {
+    let mut payload = unseal(state, row).await?;
+    let fields = payload.as_object_mut().ok_or(Error::Unavailable)?;
+    if let Some(binding) = fields.remove("role_binding") {
+        if !fields.contains_key("role_links")
+            || binding != digest(row, &json!([row.digest, payload]))
+        {
+            return Err(Error::Unavailable);
+        }
+    } else if fields.contains_key("role_links") || digest(row, &payload) != row.digest {
+        return Err(Error::Unavailable);
+    }
+    Ok(payload)
+}
+
+fn origin<'a>(payload: &'a Value, reference: &'a str) -> &'a str {
+    payload["role_origins"][reference]
+        .as_str()
+        .unwrap_or(reference)
+}
+
+pub(super) fn carry_roles(payload: &mut Value, previous: &Value) -> Result<()> {
+    let mut remaining: Vec<_> = previous["plan"]["agents"]
+        .as_array()
+        .ok_or(Error::Unavailable)?
+        .iter()
+        .collect();
+    let agents = payload["plan"]["agents"]
+        .as_array()
+        .ok_or(Error::Unavailable)?;
+    let mut matched = vec![None; agents.len()];
+    for field in ["ref", "id", "name", "job"] {
+        for (agent, prior) in agents.iter().zip(&mut matched) {
+            if prior.is_none()
+                && agent[field].is_string()
+                && let Some(i) = remaining.iter().position(|old| {
+                    old[field] == agent[field] && (field == "ref" || old["kind"] == agent["kind"])
+                })
+            {
+                *prior = Some(remaining.remove(i));
+            }
+        }
+    }
+    let mut remaining = remaining.into_iter();
+    let mut origins = serde_json::Map::new();
+    for (agent, prior) in agents.iter().zip(matched) {
+        let reference = agent["ref"].as_str().ok_or(Error::Unavailable)?;
+        if let Some(old) = prior.or_else(|| remaining.next()) {
+            let old_ref = old["ref"].as_str().ok_or(Error::Unavailable)?;
+            let original = origin(previous, old_ref);
+            if original != reference {
+                origins.insert(reference.to_owned(), json!(original));
+            }
+        } else if previous["role_origins"]
+            .as_object()
+            .is_some_and(|origins| origins.values().any(|r| r == reference))
+        {
+            origins.insert(reference.to_owned(), json!(Uuid::new_v4()));
+        }
+    }
+    if !origins.is_empty() {
+        payload["role_origins"] = Value::Object(origins);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RoleLinks {
+    pub versions: Vec<(String, bson::Binary)>,
+    pub history: Option<Proposal>,
+}
+
+pub(super) async fn link_role(
+    state: &AppState,
+    head: &Proposal,
+    approved: &Value,
+    agent: &schema::Agent,
+    role: &crate::models::workspace_template::Template,
+) -> Result<RoleLinks> {
+    let original = origin(approved, &agent.reference);
+    let mut history = initial_for(&head.user_id, &head.conversation_id, &head.turn_id)?;
+    history.phase = "proposal".into();
+    history.proposal_id = role.template_id.clone();
+    history.generation = role.generation;
+    let mut texts: Vec<String> = Vec::new();
+    let mut versions = state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find(doc! {"user_id":&head.user_id, "proposal_id":&head.id, "phase":"proposal"})
+        .await?;
+    let mut links = RoleLinks::default();
+    let mut current = false;
+    while let Some(mut row) = versions.try_next().await? {
+        let mut payload = version_payload(state, &row).await?;
+        let mut paths = vec![];
+        let mut earlier = serde_json::Map::new();
+        for (path, field) in [
+            ("/plan/agents", "instructions"),
+            ("/template/plan/agents", "instructions"),
+            ("/resolved/agents", "template_instructions"),
+        ] {
+            let Some(agents) = payload.pointer(path).and_then(Value::as_array) else {
+                continue;
+            };
+            let Some(i) = agents.iter().position(|a| {
+                a["ref"].as_str().is_some_and(|r| {
+                    if path == "/template/plan/agents" {
+                        r == original
+                    } else {
+                        origin(&payload, r) == original
+                    }
+                })
+            }) else {
+                continue;
+            };
+            let path_to_agent = format!("{path}/{i}");
+            let entry = payload
+                .pointer_mut(&path_to_agent)
+                .ok_or(Error::Unavailable)?;
+            let Some(text) = entry[field].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if field == "instructions" && Some(text) == agent.instructions.as_deref() {
+                current |= path == "/plan/agents"
+                    && row.generation == head.generation
+                    && row.digest == head.digest
+                    && entry["ref"] == agent.reference;
+                paths.push(path_to_agent);
+            } else {
+                let index = texts.iter().position(|s| s == text).unwrap_or_else(|| {
+                    texts.push(text.to_owned());
+                    texts.len() - 1
+                });
+                earlier.insert(format!("{path_to_agent}/{field}"), json!(index));
+            }
+            if path == "/template/plan/agents" {
+                entry[field] = json!("");
+            } else {
+                entry
+                    .as_object_mut()
+                    .ok_or(Error::Unavailable)?
+                    .remove(field);
+            }
+        }
+        if paths.is_empty() && earlier.is_empty() {
+            continue;
+        }
+        if !paths.is_empty() {
+            payload["role_links"][&role.id] = json!(paths);
+        }
+        if !earlier.is_empty() {
+            payload["role_links"][&history.id] = Value::Object(earlier);
+        }
+        payload["role_binding"] = json!(digest(&row, &json!([row.digest, payload])));
+        seal(state, &mut row, &payload).await?;
+        links
+            .versions
+            .push((row.id, row.sealed.ok_or(Error::Unavailable)?));
+    }
+    if !texts.is_empty() {
+        let content = json!(texts);
+        bind_intent(&mut history, &content);
+        seal(state, &mut history, &content).await?;
+        links.history = Some(history);
+    }
+    (current || agent.instructions.is_none())
+        .then_some(links)
+        .ok_or(Error::Changed)
 }
 
 // A stand-alone, short-lived intent has no mutable creation head.
