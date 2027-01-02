@@ -1613,7 +1613,7 @@ Create a new API key. The full key is returned only in this response and cannot 
 |--------------|--------|----------|----------------------------------------------|
 | `name`       | string | Yes      | Human-readable name for the key              |
 | `scopes`     | string | No       | Space-separated scopes (default: `"read"`)   |
-| `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days. Stored and returned at millisecond precision. |
+| `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days for ordinary keys. Personal keys created with a caller access token default to 30 days and accept only a shorter explicit lifetime. Stored and returned at millisecond precision. |
 | `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. |
 | `description` | string | No      | Optional description of key purpose          |
 | `allowed_service_ids` | string[] | No | UserService IDs this key can proxy; omitted means empty. Incompatible with `allow_all_services: true`. |
