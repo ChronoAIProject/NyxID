@@ -225,7 +225,7 @@ async fn cma_signin_tracks_only_the_exact_credential_wait_across_recovery_reads(
     // exposing a login URL or changing the reservation.
     let apps =
         f.db.collection::<Document>(crate::models::oauth_client::COLLECTION_NAME);
-    apps.insert_one(doc! {"_id":"app","is_active":true,"caller_service_id":&c.cma_service_id})
+    apps.insert_one(doc! {"_id":"app","is_active":true,"client_key_renewal_enabled":true,"caller_service_id":&c.cma_service_id})
         .await
         .unwrap();
     let held = parent(&f, &c).await;

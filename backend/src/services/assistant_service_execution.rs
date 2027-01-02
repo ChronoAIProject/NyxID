@@ -326,6 +326,7 @@ pub fn check<'a>(
         false,
         false,
         None,
+        None,
     ))
 }
 
@@ -347,6 +348,7 @@ pub(crate) fn check_mcp<'a>(
     semantic_input: Option<(&'a [u8], Option<&'a str>)>,
     resource_replay: bool,
     display: &'a crate::models::assistant_acknowledgement::CardPresentation,
+    gateway_config: super::oauth_app_consent::card::GatewayConfig<'a>,
 ) -> futures::future::BoxFuture<'a, AppResult<Decision>> {
     Box::pin(check_inner(
         db,
@@ -365,6 +367,7 @@ pub(crate) fn check_mcp<'a>(
         resource_replay,
         false,
         Some(display),
+        Some(gateway_config),
     ))
 }
 
@@ -444,6 +447,7 @@ async fn check_inner(
     resource_replay: bool,
     archive_leg: bool,
     display: Option<&crate::models::assistant_acknowledgement::CardPresentation>,
+    gateway_config: Option<super::oauth_app_consent::card::GatewayConfig<'_>>,
 ) -> AppResult<Decision> {
     chat.ensure_live_turn(db, None, None, "assistant.service_execution")
         .await?;
@@ -946,7 +950,7 @@ async fn check_inner(
             .is_some_and(|a| a.execution().guest)
         && super::assistant_guest_model_setup::is_setup(db, &chat.conversation_id).await?;
     box_confirmation(move || async move {
-        let creation=super::oauth_app_consent::card::marker(db,chat,target,effective_owner,service.catalog_service_id.as_deref(),operation).await?;
+        let creation=super::oauth_app_consent::card::marker(db,chat,target,effective_owner,service.catalog_service_id.as_deref(),operation,gateway_config,acknowledgement).await?;
         if let Some(marker)=&creation {
             args["cma_creation"]=json!(marker);
         }

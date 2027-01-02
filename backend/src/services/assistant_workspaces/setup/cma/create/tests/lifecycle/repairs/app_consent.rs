@@ -430,3 +430,42 @@ async fn consent_required_without_a_caller_service_remains_a_refusal() {
     assert_eq!(t.agent_posts().await.len(), 1);
     t.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn mixed_servers_and_disabled_renewal_keep_the_original_creation_format() {
+    use crate::services::security_readiness_service as readiness;
+    for mixed in [true, false] {
+        let t = Box::pin(Case::new()).await;
+        let (client, _) = t.enable_consent().await;
+        let db = &t.state.db;
+        if mixed {
+            let older = readiness::overlapping_test_replica(db).await;
+            readiness::remove_test_replica_capability(db, &older, readiness::APP_CONSENT).await;
+        } else {
+            db.collection::<Document>(oauth_client::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":client},
+                    doc! {"$set":{"client_key_renewal_enabled":false}},
+                )
+                .await
+                .unwrap();
+        }
+        t.require(json!(["model"]));
+        assert!(t.place().await["choices"][0].get("consent").is_none());
+        let id = t.submit_existing().await;
+        let raw = db
+            .collection::<Document>(COLLECTION_NAME)
+            .find_one(doc! {"_id":&id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !raw.get_document("cma")
+                .unwrap()
+                .contains_key("consent_stamp")
+        );
+        t.tick(&id).await;
+        assert_eq!(t.settled(&id).await["status"], "ready");
+        assert_eq!(t.agent_posts().await.len(), 1);
+    }
+}

@@ -334,6 +334,13 @@ capabilities across the fleet. Every receiving server must accept both
 the `/oauth-consent?app=…` page before activation. Selecting the service
 enables the new identity fields immediately.
 
+The app consent page, CMA confirmation cards and workspace creation stamps
+also require `oauth:app-consent-v1` on every serving replica. Until then,
+CMA uses the existing creation format and sign-in link. Clearing the caller
+service or disabling client key renewal restores that flow for waiting jobs.
+Before rolling back, drain creations and chats that use the new format or
+keep compatible readers available.
+
 To roll back, follow these steps in order.
 
 1. Stop new issuance, clear the service, restore the 7-day default, disable

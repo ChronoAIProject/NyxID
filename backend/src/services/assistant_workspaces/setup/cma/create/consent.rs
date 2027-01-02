@@ -100,8 +100,8 @@ pub(super) async fn dispatch(
     let owner = p.user.to_string();
     let (catalog, client) = match app(state, &owner, links).await {
         Ok(Some(app)) => app,
-        Ok(None) if c.consent_stamp.is_none() => return Ok(Ordinary),
-        Ok(None) | Err(Error::Changed) => return Ok(Wait),
+        Ok(None) => return Ok(Ordinary),
+        Err(Error::Changed) => return Ok(Wait),
         Err(e) => return Err(e),
     };
     // Only the owner's decision resumes a submission once CMA asks for consent.

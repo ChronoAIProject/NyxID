@@ -13,8 +13,8 @@ use super::{
     consent_service::{self, grant_changed},
     erasure_admission,
     oauth_broker_service::caller,
-    retired_service_service, security_effect_service, service_display, session_authority,
-    transaction_service,
+    retired_service_service, security_effect_service, security_readiness_service as readiness,
+    service_display, session_authority, transaction_service,
 };
 use crate::{
     AppState,
@@ -140,6 +140,7 @@ async fn selection(
     ids: &[String],
     for_page: bool,
 ) -> AppResult<(Selection, Option<Consent>)> {
+    readiness::require_serving(db, readiness::APP_CONSENT).await?;
     browser.check(db, tx).await?;
     let owner = browser.user.to_string();
     let client = db

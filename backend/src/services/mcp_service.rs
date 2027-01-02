@@ -7541,6 +7541,7 @@ async fn execute_tool_resolved_inner(
                         Some(semantic_input),
                         prepared.resource_source.is_some(),
                         &display,
+                        (jwt_keys, config),
                     )
                     .await?
                 };

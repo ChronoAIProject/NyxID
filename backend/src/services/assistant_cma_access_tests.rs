@@ -522,11 +522,30 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         connection_id: Some(connection.clone()),
     };
     let op = execution::http_operation(&target, "POST", "/api/v1/agents", None, b"{}");
+    let config = Some((&f.state.jwt_keys, &f.state.config));
+    let conversations =
+        db.collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME);
+    conversations
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.first_party_owner":false}},
+        )
+        .await
+        .unwrap();
     assert!(
-        card::marker(db, &f.chat, Some(&target), &f.owner, Some(&catalog.id), &op)
-            .await
-            .unwrap()
-            .is_none()
+        card::marker(
+            db,
+            &f.chat,
+            Some(&target),
+            &f.owner,
+            Some(&catalog.id),
+            &op,
+            config,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     crate::services::security_readiness_service::ready_test_replica(db).await;
     let (client, _) = oauth_client_service::create_client(
@@ -562,12 +581,50 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
     .await
     .unwrap();
     assert!(
-        card::marker(db, &f.chat, Some(&target), &f.owner, Some(&catalog.id), &op)
-            .await
-            .unwrap()
-            .is_none()
+        card::marker(
+            db,
+            &f.chat,
+            Some(&target),
+            &f.owner,
+            Some(&catalog.id),
+            &op,
+            config,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     crate::services::consent_service::revoke_consent(db, &f.owner, &client.id)
+        .await
+        .unwrap();
+    use crate::services::security_readiness_service as readiness;
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, readiness::APP_CONSENT).await;
+    assert!(
+        card::marker(
+            db,
+            &f.chat,
+            Some(&target),
+            &f.owner,
+            Some(&catalog.id),
+            &op,
+            config,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    db.collection::<bson::Document>(crate::models::security_replica::COLLECTION_NAME)
+        .delete_one(doc! {"_id":older.id})
+        .await
+        .unwrap();
+    conversations
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.first_party_owner":true}},
+        )
         .await
         .unwrap();
     let services = std::sync::Arc::new(std::sync::Mutex::new(json!(["model"])));
@@ -656,6 +713,43 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
             .unwrap()
             .allowed_service_ids,
         Some(vec![model])
+    );
+    assert!(
+        card::marker(
+            db,
+            &f.chat,
+            Some(&target),
+            &f.owner,
+            Some(&catalog.id),
+            &op,
+            config,
+            Some(id)
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    conversations
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.first_party_owner":false}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        card::marker(
+            db,
+            &f.chat,
+            Some(&target),
+            &f.owner,
+            Some(&catalog.id),
+            &op,
+            config,
+            None
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     assert!(
         server

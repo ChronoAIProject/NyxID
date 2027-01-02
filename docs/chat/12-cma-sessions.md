@@ -521,7 +521,10 @@ and `sandboxes.rs` (Sandbox detail/list and mutation routes).
 When the CMA catalog service has [caller bindings](../OIDC.md#caller-binding-settings)
 enabled and the owner has a live grant covering all services for that app,
 creation follows the ordinary action policy and uses CMA's existing sign-in.
-For other owners with caller bindings enabled, the private NyxBot turn
+A named grant covering all five permissions and all connections required by
+the current quota also follows ordinary policy. A continuation of an approved
+card must still consume the exact action. With app consent available on every
+serving replica, a private NyxBot turn missing the required access
 requires a creation card even in Full access. Check the running user turn,
 owner, conversation and credential before issuing the card. A background task, schedule, webhook, guest or shared
 thread cannot offer this grant. Bind the card to the deployment, connection,

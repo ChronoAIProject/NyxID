@@ -28,6 +28,12 @@ fn creation(op: &Value) -> bool {
         || matches!(path.split('/').collect::<Vec<_>>().as_slice(),["","api","v1","workspaces",id,"agents"] if gateway::validate_remote_id(id).is_ok())
 }
 
+pub(crate) type GatewayConfig<'a> = (
+    &'a crate::crypto::jwt::JwtKeys,
+    &'a crate::config::AppConfig,
+);
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn marker(
     db: &Database,
     chat: &acks::ChatAuthority,
@@ -35,6 +41,8 @@ pub(crate) async fn marker(
     owner: &str,
     catalog: Option<&str>,
     op: &Value,
+    config: Option<GatewayConfig<'_>>,
+    acknowledgement: Option<&str>,
 ) -> AppResult<Option<String>> {
     let Some(target) = target.filter(|t| t.catalog_slug.as_deref() == Some(gateway::CMA_SLUG))
     else {
@@ -50,8 +58,14 @@ pub(crate) async fn marker(
     let Some(client) = cma::registration(db, &target.service.id).await? else {
         return Ok(None);
     };
-    origin(db, chat).await?;
-    if cma::unrestricted(db, owner, &client).await? {
+    let grant = consent_service::check_consent(
+        &transaction_service::durable_database(db),
+        owner,
+        &client,
+        "",
+    )
+    .await?;
+    if grant.as_ref().is_some_and(|g| g.allow_all_services) {
         return Ok(None);
     }
     let live = crate::services::catalog_service::get_downstream_service_by_slug(
@@ -66,10 +80,34 @@ pub(crate) async fn marker(
     {
         return Err(grant_changed());
     }
-    Ok(Some(identity(
-        &client,
-        &gateway::catalog_execution_fingerprint(&live),
-    )))
+    let deployment = gateway::catalog_execution_fingerprint(&live);
+    let marker = identity(&client, &deployment);
+    if grant.is_some_and(|g| caller::covers_scopes(&g.scopes)) {
+        let (keys, config) = config.ok_or(AppError::OAuthAuthorityUnavailable)?;
+        let gateway = CatalogCmaGateway::from_parts(db, keys, config, &live.id);
+        let quota = gateway.creation_quota(owner).await?;
+        let plan =
+            cma::Plan::resolve(db, owner, live.id.clone(), client, &deployment, &quota).await?;
+        if plan.covered(db, owner).await? {
+            // A just-approved card still has to consume its exact action.
+            // Keep its digest intact without asking for consent on a new call.
+            if let Some(id) = acknowledgement
+                && db
+                    .collection::<Document>(assistant_service_execution::COLLECTION)
+                    .find_one(doc! {"_id":id,"kind":"card_binding","user_id":owner,
+                    "conversation_id":&chat.conversation_id,"api_key_id":&chat.api_key_id,
+                    "catalog_service_id":&live.id,"cma_creation":&marker})
+                    .projection(doc! {"_id":1})
+                    .await?
+                    .is_some()
+            {
+                return Ok(Some(marker));
+            }
+            return Ok(None);
+        }
+    }
+    origin(db, chat).await?;
+    Ok(Some(marker))
 }
 
 pub(crate) async fn origin(db: &Database, chat: &acks::ChatAuthority) -> AppResult<()> {

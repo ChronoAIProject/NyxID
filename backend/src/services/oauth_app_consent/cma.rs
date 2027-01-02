@@ -13,14 +13,31 @@ use serde_json::{Value, json};
 pub(crate) async fn registration(db: &Database, catalog: &str) -> AppResult<Option<String>> {
     let rows: Vec<Document> = db
         .collection(oauth_client::COLLECTION_NAME)
-        .find(doc! {"caller_service_id":catalog,"is_active":true})
+        .find(doc! {"caller_service_id":catalog,"is_active":true,"client_key_renewal_enabled":true})
         .projection(doc! {"_id":1})
         .limit(2)
         .await?
         .try_collect()
         .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    // Keep the original creation and sign-in flow while older readers serve.
+    match readiness::require_serving_all(
+        db,
+        &[
+            readiness::CLIENT_KEY_RENEWAL,
+            readiness::CALLER_BINDINGS,
+            readiness::APP_CONSENT,
+        ],
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(AppError::SecurityReadinessUnavailable) => return Ok(None),
+        Err(e) => return Err(e),
+    }
     match rows.as_slice() {
-        [] => Ok(None),
         [app] => Ok(Some(
             app.get_str("_id").map_err(|_| grant_changed())?.into(),
         )),
