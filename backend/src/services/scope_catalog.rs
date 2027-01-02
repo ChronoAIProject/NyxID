@@ -189,8 +189,7 @@ pub(crate) fn canonical_scope<'a>(slug: &str, scope: &'a str) -> &'a str {
 }
 
 pub(crate) fn granted_scopes<'a>(slug: &str, raw: &'a str) -> std::collections::BTreeSet<&'a str> {
-    raw.split(|c: char| c.is_whitespace() || (slug == "twitter" && c == ','))
-        .filter(|scope| !scope.is_empty())
+    raw.split_whitespace()
         .map(|scope| canonical_scope(slug, scope))
         .collect()
 }

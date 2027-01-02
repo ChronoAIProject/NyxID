@@ -3765,8 +3765,12 @@ The browser receives only `authorization_url` and `attempt_nonce` in the respons
 body. Open the URL only when its state is `2cc_` followed by that nonce.
 An older server's ordinary popup response requires a fresh start.
 The [connection contract](AI_SERVICES_ARCHITECTURE.md#image-consent-on-an-existing-x-connection)
-defines the callback checks. Reload the connection after success and preview
-the post again. Consent does not upload or publish anything.
+defines the callback checks. When splitting a shared grant, the completion
+page receives `code=image_refresh_required` if X omits a new refresh token.
+The existing connection stays intact and the owner can retry. A successful
+upgrade invalidates older sign-in requests for the same key. Reload the
+connection after success and preview the post again. Consent does not upload
+or publish anything.
 
 **Response (200):**
 

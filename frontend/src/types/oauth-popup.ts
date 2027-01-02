@@ -10,6 +10,7 @@ export const OAUTH_ERROR_CODES = [
   "state_invalid",
   "session_mismatch",
   "session_required",
+  "image_refresh_required",
   "exchange_failed",
   "server_error",
 ] as const;

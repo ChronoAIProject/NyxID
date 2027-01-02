@@ -223,7 +223,7 @@ pub(super) async fn load(
     db: &mongodb::Database,
     state: &OAuthState,
     provider: &ProviderConfig,
-) -> AppResult<Option<(UserApiKey, bson::Document)>> {
+) -> AppResult<Option<(UserApiKey, bson::Document, bool)>> {
     let Some(consent) = state.image_consent.as_ref() else {
         if state.id.starts_with(PREFIX) {
             return Err(changed());
@@ -244,14 +244,36 @@ pub(super) async fn load(
     }
     let mut filter = key_filter(state, consent);
     filter.insert("oauth_attempt_nonce", &state.id);
-    let raw = db
+    let mut raw = db
         .collection::<bson::Document>(USER_API_KEYS)
-        .find_one(filter)
+        .aggregate([
+            doc! {"$match": filter},
+            doc! {"$lookup": {
+                "from": COLLECTION_NAME,
+                "localField": "connection_id",
+                "foreignField": "connection_id",
+                "pipeline": [
+                    {"$match": {
+                        "user_id": &state.user_id,
+                        "provider_config_id": &state.provider_config_id,
+                        "connection_id": null, "token_type": "oauth2",
+                    }},
+                    {"$limit": 1},
+                    {"$project": {"_id": 1}},
+                ],
+                "as": "shared",
+            }},
+        ])
+        .await?
+        .try_next()
         .await?
         .ok_or_else(changed)?;
+    let Some(bson::Bson::Array(shared)) = raw.remove("shared") else {
+        return Err(changed());
+    };
     let predicate = exact_source_filter(USER_API_KEYS, &raw)?;
     let key = bson::from_document(raw).map_err(|_| changed())?;
-    Ok(Some((key, predicate)))
+    Ok(Some((key, predicate, !shared.is_empty())))
 }
 
 pub(super) async fn verify(

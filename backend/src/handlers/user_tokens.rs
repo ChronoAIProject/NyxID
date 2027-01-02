@@ -1349,6 +1349,10 @@ async fn finish_connector_callback(
                     "state_expired"
                 } else if oauth_state.consumed {
                     "state_replayed"
+                } else if oauth_state.image_consent.is_some()
+                    && matches!(&e, AppError::BadRequest(message) if message == user_token_service::IMAGE_REFRESH_REQUIRED)
+                {
+                    "image_refresh_required"
                 } else {
                     "exchange_failed"
                 };

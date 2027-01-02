@@ -627,17 +627,20 @@ permissions (`tweet.read`, `users.read`, `tweet.write`). Only when these are
 recorded and neither `media` nor `media.write` is granted does the card show
 **This connection cannot send images yet** and **Allow images**. Use ordinary
 reconnect for missing or unknown text grants. Provider defaults stay unchanged.
-Agent sign-in, reauthorization cards and connection handover treat `media`
-and `media.write` as equivalent for X.
+Agent sign-in, reauthorization cards, connection handover, scope pickers and
+platform entry reviews treat `media` and `media.write` as equivalent for X.
+All other recorded grants match exactly as whitespace-separated scopes.
 
 The [OAuth launch](API.md#get-apiv1providersprovider_idconnectoauth) uses PKCE
 and an explicit `allow_images=true` flag. Ordinary reconnects keep their existing
 behavior. The server limits image consent to ten starts per person per hour
 across servers. It preserves every existing grant, including `offline.access`,
 and adds only `media` once. It binds the attempt to the owner, service, key,
-credential revision, provider and OAuth app. Only the latest attempt can
+credential revision, provider and OAuth app. Only the latest image attempt can
 replace the credential. Its versioned nonce cannot match an older callback
-writer's bare nonce.
+writer's bare nonce. A successful swap invalidates older authorization requests
+for the same key in the same transaction. An ordinary reconnect that finishes
+first invalidates the pending image attempt by changing the key revision.
 
 The server refreshes expired access before checking the account. For legacy
 connections it uses the current shared token and updates all eligible copies
@@ -646,10 +649,16 @@ The server calls `GET /2/users/me` at most once before redirect and
 once after token exchange. Both responses must identify the same account by
 `data.id`. Missing or partial grants, account mismatch, denial and stale
 callbacks leave the working tokens and grants intact. Success updates only the
-selected key, keeping its refresh token if the response omits one. A legacy
-key gains its staged connection ID at that write. Sibling keys keep their
-existing permissions. The credential version increases on success, so the
-owner must grant any permanent agent permissions for this connection again.
+selected key. A legacy key gains its staged connection ID at that write.
+Splitting a key from a shared grant requires a fresh refresh token from X.
+If it is missing, the owner can retry and both keys keep using the shared
+grant. A key with its own refresh token can keep it when X omits one.
+Sibling keys keep their existing permissions.
+
+After a manual launch, the dialog immediately offers **Start again** in case
+the provider window closes without a result. The credential version increases
+on success, so the dialog links to **Approvals** to grant agents permanent
+permissions again when they next request access.
 
 ### Legacy provider credentials
 

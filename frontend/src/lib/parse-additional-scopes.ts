@@ -1,15 +1,23 @@
+import { canonicalMediaScope } from "@/lib/image-consent";
 import type { ScopeCatalogEntry } from "@/types/keys";
 
 export function includeRequiredScopes(
   scopes: readonly string[],
   catalog: readonly ScopeCatalogEntry[] = [],
+  catalogSlug = "",
 ): readonly string[] {
-  return [
-    ...new Set([
-      ...scopes,
-      ...catalog.filter((entry) => entry.required).map((entry) => entry.scope),
-    ]),
-  ];
+  const required = catalog.filter((entry) => entry.required).map((entry) => entry.scope);
+  const selected = new Map<string, string>();
+  for (const scope of [...scopes, ...required]) {
+    const name = canonicalMediaScope(catalogSlug, scope);
+    if (!selected.has(name)) selected.set(name, scope);
+  }
+  return [...selected.values()];
+}
+
+export function includesScope(slug: string, scopes: readonly string[], scope: string) {
+  const name = canonicalMediaScope(slug, scope);
+  return scopes.some((s) => canonicalMediaScope(slug, s) === name);
 }
 
 /**

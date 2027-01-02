@@ -27,7 +27,7 @@ import {
 } from "@/hooks/use-providers";
 import { ApiError, api } from "@/lib/api-client";
 import { UpstreamScopePicker } from "@/components/shared/upstream-scope-picker";
-import { includeRequiredScopes } from "@/lib/parse-additional-scopes";
+import { includeRequiredScopes, includesScope } from "@/lib/parse-additional-scopes";
 import { copyToClipboard } from "@/lib/utils";
 import { Button, ButtonIcon } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -1513,6 +1513,7 @@ function OAuthStep({
   const selectedScopes = includeRequiredScopes(
     scopeSelection,
     catalogEntry.scope_catalog ?? [],
+    catalogEntry.slug,
   );
   // In-dialog authorization handoff. The whole-tab `hardRedirect` this
   // replaced destroyed any surface hosting the dialog — fatal for the
@@ -1530,6 +1531,7 @@ function OAuthStep({
     string | null | undefined
   >(undefined);
   const [popupMayBeClosed, setPopupMayBeClosed] = useState(false);
+  const [openedManually, setOpenedManually] = useState(false);
   const authorizing = authorizationUrl !== null;
   const pendingKey = useKeyAuthorizationStatus(
     pendingKeyId,
@@ -1561,10 +1563,10 @@ function OAuthStep({
       if (imageConsentKey) return imageScopes(grantedScopes);
       if (catalogEntry.supports_oauth_scopes === false) return [];
       return platformScopeAllowlist
-        ? selectedScopes.filter((scope) => platformScopeAllowlist.includes(scope))
+        ? selectedScopes.filter((scope) => includesScope(catalogEntry.slug, platformScopeAllowlist, scope))
         : selectedScopes;
     },
-    [catalogEntry.supports_oauth_scopes, platformScopeAllowlist, selectedScopes, imageConsentKey, grantedScopes],
+    [catalogEntry.slug, catalogEntry.supports_oauth_scopes, platformScopeAllowlist, selectedScopes, imageConsentKey, grantedScopes],
   );
 
   useEffect(() => {
@@ -1734,6 +1736,7 @@ function OAuthStep({
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     setPopupMayBeClosed(false);
+    setOpenedManually(false);
     if (popup) {
       const began = useOAuthPopupStore.getState().begin({
         launchId: popup.launchId,
@@ -1892,6 +1895,7 @@ function OAuthStep({
 
         <a
           href={authorizationUrl}
+          onClick={() => setOpenedManually(true)}
           target="_blank"
           rel="noopener noreferrer"
           className="flex w-full items-center justify-center gap-2 rounded-lg bg-primary px-3 py-2 type-row-title text-primary-foreground transition-opacity hover:opacity-90"
@@ -1928,6 +1932,12 @@ function OAuthStep({
           )}
         </div>
 
+        {authorized && imageConsentKey ? (
+          <a href="/assistant/approvals" className="block text-14 text-primary underline">
+            {translateUi("Grant agents permanent permissions again in Approvals the next time they ask.")}
+          </a>
+        ) : null}
+
         {authorized && pendingKeyId ? (
           <Button
             variant="primary"
@@ -1952,7 +1962,7 @@ function OAuthStep({
           >{translateUi("Try again")}</Button>
         )}
 
-        {popupMayBeClosed && !authorized && !authorizationFailed ? (
+        {(popupMayBeClosed || (imageConsentKey && openedManually)) && !authorized && !authorizationFailed ? (
           <Button
             variant="outline"
             className="w-full"
@@ -1983,6 +1993,7 @@ function OAuthStep({
 
       {!imageConsentKey && catalogEntry.supports_oauth_scopes !== false && (
         <UpstreamScopePicker
+          catalogSlug={catalogEntry.slug}
           catalog={catalogEntry.scope_catalog ?? []}
           defaultScopes={catalogEntry.default_scopes ?? []}
           value={selectedScopes}
@@ -2426,6 +2437,7 @@ function DeviceCodeStep({
 
         {supportsAdditionalScopes ? (
           <UpstreamScopePicker
+            catalogSlug={catalogEntry.slug}
             catalog={catalogEntry.scope_catalog ?? []}
             defaultScopes={catalogEntry.default_scopes ?? []}
             value={selectedScopes}

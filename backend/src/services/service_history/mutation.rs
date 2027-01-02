@@ -61,33 +61,66 @@ pub(crate) async fn fence_backing_reference(
     Ok(false)
 }
 
-pub(crate) async fn update_linked_key(
+pub(crate) enum OAuthCompletion<'a> {
+    Image { service: Document, states: Document },
+    Reconnect(&'a str),
+}
+
+pub(crate) async fn update_oauth_key(
     db: &Database,
-    service: Document,
     key: Document,
     update: Vec<Document>,
+    completion: OAuthCompletion<'_>,
 ) -> mongodb::error::Result<UpdateResult> {
-    let context = (db, service, key, update);
-    super::transaction::run_send(db, &context, |tx, (db, service, key, update)| {
+    let context = (db, key, update, completion);
+    super::transaction::run_send(db, &context, |tx, (db, key, update, completion)| {
         Box::pin(async move {
             let result = collection::<Document>(db, "user_api_keys")
                 .update_one(key.clone(), update.clone())
                 .session(&mut *tx)
                 .await?;
-            if result.matched_count == 1 {
-                // Fence a concurrent unlink in the same transaction as the credential swap.
-                let linked = db
-                    .collection::<Document>("user_services")
-                    .update_one(
-                        service.clone(),
-                        doc! {"$inc":{"service_history_ref_epoch":1_i64}},
-                    )
-                    .session(&mut **tx)
-                    .await?;
-                if linked.matched_count != 1 {
-                    return Err(mongodb::error::Error::custom(
-                        "The connection changed during consent",
-                    ));
+            if result.matched_count != 1 {
+                return Ok(result);
+            }
+            let launches = db.collection::<Document>(crate::models::oauth_state::COLLECTION_NAME);
+            match completion {
+                OAuthCompletion::Image { service, states } => {
+                    // Fence a concurrent unlink in the same transaction as the credential swap.
+                    let linked = db
+                        .collection::<Document>("user_services")
+                        .update_one(
+                            service.clone(),
+                            doc! {"$inc":{"service_history_ref_epoch":1_i64}},
+                        )
+                        .session(&mut **tx)
+                        .await?;
+                    if linked.matched_count != 1 {
+                        return Err(mongodb::error::Error::custom(
+                            "The connection changed during consent",
+                        ));
+                    }
+                    launches
+                        .delete_many(states.clone())
+                        .session(&mut **tx)
+                        .await?;
+                }
+                OAuthCompletion::Reconnect(id) => {
+                    // Image consent can invalidate a claimed request during the provider exchange.
+                    if launches
+                        .delete_one(doc! {"_id": *id, "consumed": true})
+                        .session(&mut **tx)
+                        .await?
+                        .deleted_count
+                        != 1
+                    {
+                        return Err(
+                            crate::services::api_key_mutation_service::abort_transaction(
+                                crate::errors::AppError::BadRequest(
+                                    "Invalid or expired OAuth state".into(),
+                                ),
+                            ),
+                        );
+                    }
                 }
             }
             Ok(result)

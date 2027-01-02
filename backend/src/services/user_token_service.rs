@@ -23,6 +23,8 @@ use crate::services::user_credentials_service;
 
 mod image_consent;
 
+pub(crate) const IMAGE_REFRESH_REQUIRED: &str = "X did not grant lasting access. Try again.";
+
 /// Decrypted token ready for injection.
 pub struct DecryptedProviderToken {
     pub token_type: String,
@@ -2490,7 +2492,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
     // `ProviderConfig`) happened to be present, and Lark would reject
     // the exchange with `redirect_uri_mismatch` / `invalid_client`.
     let image_key = image_consent::load(db, oauth_state, &provider).await?;
-    let resolved = if let Some((key, _)) = &image_key
+    let resolved = if let Some((key, _, _)) = &image_key
         && key.user_oauth_client_id_encrypted.is_some()
     {
         user_credentials_service::decrypt_claimed_key_oauth_credentials(
@@ -2669,11 +2671,13 @@ pub(crate) async fn complete_claimed_oauth_callback(
             // helper owns encryption end-to-end (encrypts from plaintext).
             // Letting them drop naturally at end-of-scope is functionally
             // identical to dropping them explicitly.
-            if oauth_state.flow_kind.as_deref() == Some(OAuthFlowKind::ChatConnect.as_wire()) {
+            let chat = oauth_state.flow_kind.as_deref() == Some(OAuthFlowKind::ChatConnect.as_wire());
+            let reconnect_state = (provider.slug == "twitter" && !chat).then_some(state);
+            if chat {
                 let nonce = oauth_state.attempt_nonce.as_deref().ok_or_else(|| {
                     AppError::BadRequest("Invalid chat OAuth attempt".to_string())
                 })?;
-                let image_write = if let Some((key, predicate)) = image_key {
+                let image_write = if let Some((key, predicate, shared)) = image_key {
                     let consent = oauth_state.image_consent.as_ref().ok_or_else(image_consent::changed)?;
                     if token_data.get("errors").is_some()
                         || token_payload.get("errors").is_some()
@@ -2681,11 +2685,15 @@ pub(crate) async fn complete_claimed_oauth_callback(
                     {
                         return Err(image_consent::changed());
                     }
+                    if shared && refresh_token.is_none_or(|token| token.trim().is_empty()) {
+                        return Err(AppError::BadRequest(IMAGE_REFRESH_REQUIRED.into()));
+                    }
                     image_consent::verify(consent, &key, &provider, scope, access_token).await?;
                     Some(super::user_api_key_service::ImageWrite {
                         key,
                         predicate,
                         service_id: &consent.service_id,
+                        started_at: oauth_state.created_at,
                         app: &resolved,
                     })
                 } else {
@@ -2721,32 +2729,26 @@ pub(crate) async fn complete_claimed_oauth_callback(
                 token_expires_at,
                 Some(resolved.app_source),
                 issuing_app.as_ref(),
+                reconnect_state,
             ))
             .await
             .inspect_err(|e| {
-                // Multi-connection write failed (e.g. UserApiKey was
-                // deleted mid-flow). The OAuth state row is still alive
-                // with `consumed: true` and will be cleaned up by TTL.
-                // Logging here so the rare race is visible to ops without
-                // requiring a heavier audit-log emission.
                 tracing::warn!(
                     user_id = %user_id,
                     provider_id = %provider_id,
                     connection_id = %conn_id,
                     error = %e,
-                    "multi-connection write failed; OAuthState left consumed=true (TTL will sweep)"
+                    "multi-connection write failed"
                 );
             })?;
             }
 
-            // Best-effort cleanup of the consumed OAuth state. Identical
-            // ordering to the legacy branch (done last so reconcile's "no
-            // live state => abandoned" inference can never observe an
-            // in-flight window where the new token isn't yet visible).
-            let _ = db
-                .collection::<OAuthState>(OAUTH_STATES)
-                .delete_one(doc! { "_id": state })
-                .await;
+            if reconnect_state.is_none() && oauth_state.image_consent.is_none() {
+                let _ = db
+                    .collection::<OAuthState>(OAUTH_STATES)
+                    .delete_one(doc! { "_id": state })
+                    .await;
+            }
 
             tracing::info!(
                 user_id = %user_id,

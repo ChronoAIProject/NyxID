@@ -52,6 +52,10 @@ const ERROR_COPY = {
     "NyxID session required",
     "Sign in to NyxID and start again.",
   ],
+  image_refresh_required: [
+    "X did not grant lasting access",
+    "Your existing connection is unchanged. Try again.",
+  ],
   exchange_failed: [
     "Connection could not be saved",
     "Try again. Your existing connection was not replaced.",
@@ -213,7 +217,7 @@ export function OAuthCompletePage() {
   const serviceName = displayContext?.serviceName;
   const title = success
     ? "Authorization response received"
-    : (errorCopy?.[0] ?? "Authorization failed");
+    : t(errorCopy?.[0] ?? "Authorization failed");
 
   return (
     <OAuthResultShell
@@ -225,7 +229,7 @@ export function OAuthCompletePage() {
           ? serviceName
             ? t("Return to your NyxID chat — the {{serviceName}} connection's status appears there and updates automatically.", { serviceName: serviceName })
             : t("Return to NyxID while the connection is verified.")
-          : (errorCopy?.[1] ?? t("Return to NyxID and try again."))}
+          : t(errorCopy?.[1] ?? "Return to NyxID and try again.")}
       </p>
       {!success && retryable && expectedProviderOrigin === null ? (
         <div className="mt-5 rounded-md border border-border bg-muted/40 px-3 py-2 text-12 text-foreground">{t("Return to your NyxID tab and start the connection again there.")}</div>

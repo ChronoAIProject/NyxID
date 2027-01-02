@@ -1,8 +1,8 @@
+use super::service_history::mutation::{OAuthCompletion, update_oauth_key};
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
 use mongodb::{Database, options::ReturnDocument};
-use std::future::IntoFuture;
 use uuid::Uuid;
 
 use crate::crypto::aes::EncryptionKeys;
@@ -852,6 +852,7 @@ pub async fn write_oauth_tokens_to_key(
         expires_at,
         app_source,
         None,
+        None,
     )
     .await
 }
@@ -867,6 +868,7 @@ pub async fn write_oauth_tokens_to_key_with_issuing_app(
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     app_source: Option<OAuthAppSource>,
     issuing_app: Option<&crate::models::user_api_key::OAuthIssuingApp>,
+    reconnect_state: Option<&str>,
 ) -> AppResult<()> {
     use super::credential_record_service as records;
     let selector = doc! {"connection_id":connection_id,"status":{"$nin":["revoked","failed"]}};
@@ -978,17 +980,25 @@ pub async fn write_oauth_tokens_to_key_with_issuing_app(
         &set_doc.clone(),
         access_token,
         refresh_token,
-        crate::services::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
-            .update_one(
-                predicate,
-                vec![
-                    doc! { "$set": set_doc },
-                    doc! { "$unset": ["oauth_attempt_nonce"] },
-                ],
-            )
-            .into_future(),
+        async {
+            let update = vec![
+                doc! { "$set": set_doc },
+                doc! { "$unset": ["oauth_attempt_nonce"] },
+            ];
+            match reconnect_state {
+                Some(state) => {
+                    update_oauth_key(db, predicate, update, OAuthCompletion::Reconnect(state)).await
+                }
+                None => {
+                    super::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
+                        .update_one(predicate, update)
+                        .await
+                }
+            }
+        },
     )
-    .await??;
+    .await?
+    .map_err(super::api_key_mutation_service::map_transaction_error)?;
 
     if result.matched_count == 0 {
         return Err(AppError::NotFound(format!(
@@ -1040,6 +1050,7 @@ pub(crate) struct ImageWrite<'a> {
     pub key: UserApiKey,
     pub predicate: bson::Document,
     pub service_id: &'a str,
+    pub started_at: chrono::DateTime<Utc>,
     pub app: &'a super::user_credentials_service::ResolvedOAuthCredentials,
 }
 
@@ -1079,7 +1090,7 @@ pub(crate) async fn write_chat_oauth_tokens_to_key_with_issuing_app(
         (
             image.key,
             image.predicate,
-            Some((image.service_id, image.app)),
+            Some((image.service_id, image.app, image.started_at)),
         )
     } else {
         let mut selector =
@@ -1166,7 +1177,7 @@ pub(crate) async fn write_chat_oauth_tokens_to_key_with_issuing_app(
         observation.insert("issuing_app", doc!{"$literal":bson::to_bson(app).map_err(|_| AppError::Internal("Invalid issuing application".into()))?});
     }
 
-    let linked_service = if let Some((service, app)) = image {
+    let completion = if let Some((service, app, started_at)) = image {
         set_doc.insert("connection_id", doc! {"$literal":connection_id});
         set_doc.insert("credential_source", app.app_source.as_str());
         if key.user_oauth_client_id_encrypted.is_none() && app.app_source == OAuthAppSource::Byo {
@@ -1181,10 +1192,16 @@ pub(crate) async fn write_chat_oauth_tokens_to_key_with_issuing_app(
                 .await?,
             );
         }
-        Some(
-            doc! {"_id": service, "user_id": &key.user_id, "api_key_id": &key.id,
+        Some(OAuthCompletion::Image {
+            service: doc! {"_id": service, "user_id": &key.user_id, "api_key_id": &key.id,
             "is_active": true, "credential_binding":{"$ne":"platform"}, "deleted_at":null},
-        )
+            states: doc! {
+                "user_id": &key.user_id,
+                "provider_config_id": &key.provider_config_id,
+                "created_at": {"$lte": bson::DateTime::from_chrono(started_at)},
+                "$or": [{"connection_id": connection_id}, {"image_consent.key_id": &key.id}],
+            },
+        })
     } else {
         None
     };
@@ -1198,13 +1215,8 @@ pub(crate) async fn write_chat_oauth_tokens_to_key_with_issuing_app(
         access_token,
         refresh_token,
         async {
-            match linked_service {
-                Some(service) => {
-                    super::service_history::mutation::update_linked_key(
-                        db, service, predicate, update,
-                    )
-                    .await
-                }
+            match completion {
+                Some(completion) => update_oauth_key(db, predicate, update, completion).await,
                 None => {
                     super::service_history::collection::<UserApiKey>(db, COLLECTION_NAME)
                         .update_one(predicate, update)
