@@ -227,6 +227,16 @@ impl Case {
         tx.abort_transaction().await.unwrap();
         (b, k)
     }
+    // The app's own address is always there, each available connection once.
+    fn addresses(&self, slugs: &[&str]) -> Vec<String> {
+        let mut all: Vec<_> = slugs
+            .iter()
+            .map(|slug| oauth_resource_service::user_service_resource_uri(&self.state.config, slug))
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
     fn check(&self, v: &Value, services: &[String]) {
         assert_eq!(v["token_type"], "Bearer");
         assert_eq!(v["expires_in"], 300);
@@ -243,15 +253,11 @@ impl Case {
         assert_eq!(t.exp - t.iat, 300);
         assert_eq!(t.allow_all_services, Some(false));
         assert_eq!(t.allowed_service_ids.as_deref(), Some(services));
-        let expected = if services.is_empty() {
-            Vec::new()
-        } else {
-            vec![oauth_resource_service::user_service_resource_uri(
-                &self.state.config,
-                "demo",
-            )]
-        };
-        assert_eq!(t.resources, Some(expected));
+        let mut slugs = vec![self.service.slug.as_str()];
+        if !services.is_empty() {
+            slugs.push("demo");
+        }
+        assert_eq!(t.resources, Some(self.addresses(&slugs)));
     }
     async fn grant(&self, ids: Vec<String>) {
         consent_service::grant_consent_with_services(
@@ -1274,7 +1280,10 @@ async fn exchanges_track_available_personal_and_organization_connections() {
     let mut ids = claims.allowed_service_ids.unwrap();
     ids.sort();
     assert_eq!(ids, expected);
-    assert_eq!(claims.resources.unwrap().len(), 3);
+    assert_eq!(
+        claims.resources.unwrap(),
+        t.addresses(&[t.service.slug.as_str(), "demo", "extra", "team"])
+    );
     db.drop().await.unwrap();
 }
 

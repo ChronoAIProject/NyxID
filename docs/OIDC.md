@@ -527,8 +527,11 @@ The client and the person's existing consent must cover
 and only the active connections on the explicit list that the person can
 still use. A connection with an unresolved node route is omitted along
 with its node grants. Each exchange rechecks this list, so restored connections return
-automatically. An empty list grants no service resources. A missing list
-requires consent. The app
+automatically. An empty list grants no connection. A missing list
+requires consent. The token's `resources` always name the app's own
+service as well. The app needs this to accept the restricted token as one
+made for it. It opens no connection, because `allowed_service_ids` alone
+decides which connections can be used. The app
 cannot select additional resources or request offline access. The exchange
 itself never grants consent.
 

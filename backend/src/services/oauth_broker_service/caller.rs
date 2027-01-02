@@ -289,7 +289,9 @@ impl<'a> Request<'a> {
                 .await?;
         let mut nodes = std::collections::BTreeSet::new();
         let mut services = Vec::new();
-        let mut resources = Vec::new();
+        // The app accepts a restricted token only when it names the app's own
+        // address. This grants no connection: that list is `services` alone.
+        let mut resources = vec![user_service_resource_uri(config, &service.slug)];
         for id in selected {
             if let Some(slug) = connections
                 .get(&id)
