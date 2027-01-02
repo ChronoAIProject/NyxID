@@ -1,6 +1,9 @@
 // Shared bare-URL boundaries; vectors live in autolink-punctuation.json.
 const SENTENCE_PUNCTUATION =
   /(?![\p{L}\p{N}])[。，、！？；：…・\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3000-\u303F]/u;
+// The marks that end an address inside a run of text. Symbols such as ＋ and 〒 are part of it.
+const PROSE_START =
+  /[\u2026\u3001\u3002\u3008-\u3011\u3014-\u301B\u301D-\u301F\u30FB\uFF01\uFF02\uFF07-\uFF09\uFF0C\uFF0E\uFF1A\uFF1B\uFF1F\uFF3B\uFF3D\uFF5B\uFF5D\uFF5F-\uFF65]/u;
 const PAIRS: Record<string, string> = {
   ")": "(",
   "]": "[",
@@ -28,7 +31,7 @@ function asciiLinkEnd(value: string): number {
       value.slice(index + 1),
     ) ? index : value.length;
   }
-  if (!SENTENCE_PUNCTUATION.test(ch)) return value.length;
+  if (!PROSE_START.test(ch)) return value.length;
   if (/\p{Ps}/u.test(ch) && !/[a-z0-9]/i.test(value[index - 1] ?? ""))
     return value.length;
   return index;

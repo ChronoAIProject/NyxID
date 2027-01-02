@@ -29,7 +29,7 @@ for (const fixture of fixtures)
         .filter((token) => token.type === "text")
         .map((token) => token.content)
         .join(""),
-      fixture.text,
+      decodeURI(fixture.text),
     );
     // ASCII punctuation is bounded by markdown-it; the open-path defence handles CJK.
     if (
@@ -108,7 +108,7 @@ test("CJK suffixes preserve every fixture's link safety outcome, including schem
           .filter((token) => token.type === "text")
           .map((token) => token.content)
           .join(""),
-        text,
+        decodeURI(text),
       );
     }
   }

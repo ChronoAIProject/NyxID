@@ -269,5 +269,21 @@
   {
     "text": "https://example.com/a〇",
     "hrefs": ["https://example.com/a%E3%80%87"]
+  },
+  {
+    "text": "https://example.com/a%EF%BC%8Cb",
+    "hrefs": ["https://example.com/a%EF%BC%8Cb"]
+  },
+  {
+    "text": "https://example.com/s?q=%E4%B8%AD，后文",
+    "hrefs": ["https://example.com/s?q=%E4%B8%AD"]
+  },
+  {
+    "text": "https://example.com/s?q=C＋＋入門",
+    "hrefs": ["https://example.com/s?q=C%EF%BC%8B%EF%BC%8B%E5%85%A5%E9%96%80"]
+  },
+  {
+    "text": "https://example.com/〒100-0001",
+    "hrefs": ["https://example.com/%E3%80%92100-0001"]
   }
 ]

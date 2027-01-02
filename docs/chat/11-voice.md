@@ -2232,7 +2232,8 @@ text, as does a closing curly quote before Chinese or Japanese text. An opening
 bracket after a letter or digit starts a label, while a bracket after `/` or
 `=` can start a path segment or query value. Once a URL contains non-ASCII
 text, interior punctuation stays in the URL. The characters 々 and 〇 count as
-text. Trailing sentence punctuation and unmatched closers remain visible
+text, and symbols such as ＋ and 〒 belong to the URL. A percent-encoded
+character never ends it. Trailing sentence punctuation and unmatched closers remain visible
 outside the link. One-time connect links still end at the ASCII token boundary.
 Schemeless links retain the same allow/deny outcome as without CJK suffixes.
 
