@@ -1,7 +1,7 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { WorkflowData } from "@/hooks/use-workflows";
 import type { Workflow } from "@/schemas/workspace-contracts";
-import { isolate } from "./words";
+import { isolate, words } from "./words";
 
 type Template = WorkflowData["library"][number];
 
@@ -39,11 +39,18 @@ function visibleName(name: string) {
   return name.replace(/\p{Bidi_Control}/gu, "").replace(/\s+/g, " ").trim();
 }
 
+// A template's name is shown translated, so a copy can look the same in one language only.
+function shownNames(name: string) {
+  return [visibleName(name), visibleName(words(name))];
+}
+
 // Compare names alone so the ID stays the same even where checks are unknown.
+// A run can show a later name than the directory, so both count for its workflow.
 export function copyId({ contracts, otherContracts = [], directoryIncomplete }: WorkflowData,
   { id, name }: Pick<Workflow, "id" | "name">, unapproved = false) {
-  const label = visibleName(name);
-  const matches = [...contracts, ...otherContracts].filter(c => c.id !== id && visibleName(c.name) === label);
+  const all = [...contracts, ...otherContracts];
+  const own = new Set([name, ...all.filter(c => c.id === id).map(c => c.name)].flatMap(shownNames));
+  const matches = all.filter(c => c.id !== id && shownNames(c.name).some(label => own.has(label)));
   if (!unapproved && !directoryIncomplete && !matches.length) return "";
   let n = 4;
   while (n < id.length && matches.some(c => c.id.slice(-n) === id.slice(-n))) n++;

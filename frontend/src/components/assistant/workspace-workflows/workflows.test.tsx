@@ -6,7 +6,7 @@ import type { WorkflowService } from "@/hooks/use-workflows";
 import { approved, builtIn, entry, graph, hasProof, releaseFor, version } from "@/schemas/workspace-contracts";
 import { nameOf, words } from "./words";
 import { WorkflowPages } from "./index";
-import { templateChains } from "./catalog";
+import { copyId, templateChains } from "./catalog";
 import { harness, reviewedHarness, writing } from "@/test/fixtures/workflow-library";
 import { workflowExamples } from "@/test/fixtures/workflows";
 import { ApproveForm, StartForm } from "./forms";
@@ -1481,4 +1481,25 @@ it("distinguishes copies by their approved check agents and the shortest distinc
   rerender(<WorkflowPages {...props} page={{ id: c.id }} access={{ write: true, manage: true }} service={{ ...service(), data }} />);
   fireEvent.click(button("Start workflow"));
   expect(screen.getByRole("dialog")).toHaveAccessibleDescription(/Writer.*Editor.*00001/);
+});
+
+it.each(["zh-CN", "zh-TW"])("tells a copy from a template when only the shown name in %s is the same", async language => {
+  const c = sample().contracts[0]!;
+  const original = { ...c, id: c.id.slice(0, -4) + "0001", name: "Write a text" };
+  const data = (name: string) => ({ contracts: [original, { ...c, id: c.id.slice(0, -4) + "0002", name }], versions: [], library: [], people: [], recent: [] });
+  await appI18n.changeLanguage(language);
+  try {
+    const same = data(words("Write a text"));
+    expect(same.contracts[1]!.name).not.toBe("Write a text");
+    expect(same.contracts.map(x => copyId(same, x))).toEqual(["0001", "0002"]);
+    const different = data("Reading room guide");
+    expect(different.contracts.map(x => copyId(different, x))).toEqual(["", ""]);
+  } finally { await appI18n.changeLanguage("en"); }
+});
+
+it("keeps the copy ID on runs that show a later name", () => {
+  const c = sample().contracts[0]!;
+  const contracts = ["0001", "0002"].map(end => ({ ...c, id: c.id.slice(0, -4) + end, name: "Guide" }));
+  const data = { contracts, versions: [], library: [], people: [], recent: [] };
+  expect(contracts.map(x => copyId(data, { id: x.id, name: "Reading room guide" }))).toEqual(["0001", "0002"]);
 });
