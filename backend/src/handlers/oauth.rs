@@ -3701,7 +3701,9 @@ async fn confidential_client(
     .await
     {
         Ok(Ok(client)) if client.client_type == "confidential" => client,
-        Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return Err(invalid_client()),
+        Ok(Ok(_) | Err(AppError::Unauthorized(_) | AppError::AuthenticationFailed(_))) => {
+            return Err(invalid_client());
+        }
         _ => return Err(unavailable()),
     };
     Ok(client)

@@ -70,12 +70,19 @@ impl From<mongodb::error::Error> for Refusal {
 }
 pub(crate) type Answer<T> = Result<T, Refusal>;
 
+pub(crate) fn covers_scopes(scopes: &str) -> bool {
+    SCOPE
+        .split_whitespace()
+        .all(|required| scopes.split_whitespace().any(|scope| scope == required))
+}
+
 pub(crate) async fn enabled(db: &Database, client: &OauthClient) -> Answer<()> {
     if client
         .caller_service_id
         .as_deref()
         .is_none_or(str::is_empty)
         || !client.client_key_renewal_enabled
+        || !covers_scopes(&client.allowed_scopes)
         || !client.is_active
         || client.client_type != "confidential"
         || matches!(client.client_secret_hash.as_str(), "" | "NONE")
@@ -227,6 +234,7 @@ impl<'a> Request<'a> {
         let catalog = client.caller_service_id.as_deref().ok_or(NotAllowed)?;
         if client.caller_service_id != self.client.caller_service_id
             || !client.client_key_renewal_enabled
+            || !covers_scopes(&client.allowed_scopes)
             || !(1..=90).contains(&client.binding_idle_days)
         {
             return Err(NotAllowed.into());
@@ -259,10 +267,7 @@ impl<'a> Request<'a> {
             doc!{"user_id":user,"client_id":app,"allow_all_services":{"$ne":true},"allowed_service_ids":{"$type":"array"},
                 "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::from_chrono(now)}}]},
             doc!{"$set":{"issuance_fence":Uuid::new_v4().to_string()}}).session(&mut *tx).await?.ok_or(Refusal::Consent)?;
-        if !SCOPE.split_whitespace().all(|s| {
-            client.allowed_scopes.split_whitespace().any(|v| v == s)
-                && grant.scopes.split_whitespace().any(|v| v == s)
-        }) {
+        if !covers_scopes(&grant.scopes) {
             return Err(Refusal::Consent.into());
         }
         let reference = consent_service::protected_reference(&grant)?;

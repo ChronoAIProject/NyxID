@@ -1391,3 +1391,122 @@ async fn service_changes_end_each_exchanged_binding_and_queue_one_notice() {
     }
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn client_scope_changes_use_the_registered_scope_set() {
+    let t = Box::pin(Case::new()).await;
+    let first = t.create().await;
+    let raw = first["binding_id"].as_str().unwrap();
+    let clients =
+        t.f.db
+            .collection::<OauthClient>(oauth_client::COLLECTION_NAME);
+    for omitted in caller::SCOPE.split_whitespace() {
+        let partial = caller::SCOPE
+            .split_whitespace()
+            .filter(|s| *s != omitted)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(matches!(
+            t.save_service(&t.service.id, Some(&partial)).await,
+            Err(AppError::ValidationError(_))
+        ));
+        clients
+            .update_one(
+                doc! {"_id":&t.f.client.id},
+                doc! {"$set":{"allowed_scopes":&partial}},
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            t.save_service(&t.service.id, None).await,
+            Err(AppError::ValidationError(_))
+        ));
+        assert_eq!(
+            read(t.rotate(raw, Some(&t.key)).await, 403).await["error"],
+            "exchange_not_allowed"
+        );
+        t.save_service(&t.service.id, Some(caller::SCOPE))
+            .await
+            .unwrap();
+    }
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reserved_client_gets_the_standard_client_response() {
+    let t = Box::pin(Case::new()).await;
+    let mut h = t.headers(None, "POST", CREATE);
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode("nyxid-workspaces-example:fixture");
+    h.insert(
+        header::AUTHORIZATION,
+        format!("Basic {basic}").parse().unwrap(),
+    );
+    assert_eq!(
+        read(t.send("POST", CREATE, h, json!({})).await, 401).await["error"],
+        "invalid_client"
+    );
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_proof_is_used_once_and_secret_rotation_keeps_the_binding_and_new_key() {
+    let mut t = Box::pin(Case::new()).await;
+    let h = t.headers(Some(&t.key), "POST", CREATE);
+    let assertion = t.signed_in().await;
+    let first = read(
+        t.send(
+            "POST",
+            CREATE,
+            h.clone(),
+            json!({"subject_token_type":IDENTITY,"subject_token":assertion}),
+        )
+        .await,
+        201,
+    )
+    .await;
+    let raw = first["binding_id"].as_str().unwrap();
+    let second = t.signed_in().await;
+    assert_eq!(
+        read(
+            t.send(
+                "POST",
+                CREATE,
+                h,
+                json!({"subject_token_type":IDENTITY,"subject_token":second})
+            )
+            .await,
+            400
+        )
+        .await["error"],
+        "invalid_proof"
+    );
+    let token = first["access_token"].as_str().unwrap();
+    let fresh = read(
+        t.bearer(token, "/api/v1/api-keys", t.selection()).await,
+        200,
+    )
+    .await;
+    let (client, secret) = crate::services::oauth_client_service::rotate_client_secret_for_creator(
+        &t.f.db,
+        &t.f.client.id,
+        &t.f.user,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(t.rotate(raw, Some(&t.key)).await, 401).await["error"],
+        "invalid_client"
+    );
+    t.f.secret = secret;
+    t.f.client = client;
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    assert!(
+        key_service::validate_api_key(&t.f.db, fresh["full_key"].as_str().unwrap())
+            .await
+            .is_ok()
+    );
+    assert_eq!(t.counts().await, (1, 2));
+    t.f.db.drop().await.unwrap();
+}
