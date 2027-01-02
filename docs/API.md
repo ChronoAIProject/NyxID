@@ -1613,8 +1613,8 @@ Create a new API key. The full key is returned only in this response and cannot 
 |--------------|--------|----------|----------------------------------------------|
 | `name`       | string | Yes      | Human-readable name for the key              |
 | `scopes`     | string | No       | Space-separated scopes (default: `"read"`)   |
-| `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days. Stored and returned at millisecond precision. |
-| `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. |
+| `expires_at` | string/null | No | Future RFC3339 instant or date-only UTC end of day. Omitted, null or empty means creation time + 90 days for ordinary keys. For personal keys created with a caller access token, 30 days is the default and the maximum. Stored and returned at millisecond precision. |
+| `never_expires` | boolean | No | Explicitly select no expiry (default false); cannot be true with a nonempty `expires_at`. Refused for keys created with a caller access token. |
 | `description` | string | No      | Optional description of key purpose          |
 | `allowed_service_ids` | string[] | No | UserService IDs this key can proxy; omitted means empty. Incompatible with `allow_all_services: true`. |
 | `allowed_node_ids` | string[] | No | Node IDs this key can route through; omitted means empty. Incompatible with `allow_all_nodes: true`. |
@@ -5276,6 +5276,56 @@ Authorization error pages map known error codes to fixed translated public messa
 
 NyxID implements the OpenID Connect Authorization Code flow with mandatory PKCE.
 
+#### POST /oauth/bindings
+
+Creates a [caller binding](OIDC.md#acting-for-a-caller) for a confidential
+app with both caller access and client key renewal enabled. Use HTTP Basic
+and one fresh `DPoP` proof for this method and endpoint. Send a JSON object
+with `subject_token` and `subject_token_type`. The type is
+`urn:nyxid:params:oauth:token-type:identity-assertion` for the service's
+signed call identity or `urn:ietf:params:oauth:token-type:access_token` for
+the person's sign-in or same-client access token.
+
+| Field on 201 | Value |
+|---|---|
+| `binding_id` | Opaque handle held by the app |
+| `scope` | `openid profile email roles proxy` |
+| `services` | Array of the consented UserService IDs that can be used now, possibly empty |
+| `access_token`, `token_type`, `expires_in` | First access token, `Bearer`, 300 seconds |
+| `limited` | Boolean, currently `false` |
+
+The token's resources always contain the configured service's own address.
+All other resources correspond to currently usable connections on the person's
+list. No refresh token is returned. Exchange the handle at `POST /oauth/token` using form
+fields `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+`subject_token_type=urn:nyxid:params:oauth:token-type:binding-id` and
+`subject_token` set to the handle. Use the handle within one hour, then
+within the configured idle interval. Each successful exchange returns a
+fresh five-minute Bearer token for the current grant. Do not override its
+scopes, services, nodes or resources.
+
+Return the handle at `DELETE /oauth/bindings/{binding_id}`. Both exchange
+and return require HTTP Basic and a new DPoP proof from the original
+key for the exact method and endpoint. Successful return or an absent
+binding gives 204. Use DELETE for caller bindings.
+
+| Status and error | Meaning |
+|---|---|
+| 400 `invalid_request` | Invalid input or requested grant overrides |
+| 400 `invalid_proof` | Missing or invalid proof, wrong key, invalid subject or wrong service |
+| 400 `invalid_grant` | The handle has ended or no longer exists |
+| 401 `invalid_client` | Client authentication or ownership failed, including on DELETE |
+| 403 `exchange_not_allowed` | Settings or serving support do not permit exchange |
+| 403 `person_required` | Requires a person's call. Show the returned `consent_url` |
+| 409 `consent_required` | A current explicit grant is needed. Show `consent_url` |
+| 409 `proof_used` | This call identity has already been exchanged |
+| 409 `account_inactive` | The account is inactive |
+| 429 `rate_limited` | Wait for `Retry-After` |
+| 503 `temporarily_unavailable` | NyxID could not verify authority. Retry later |
+
+Personal keys created with this token at `POST /api/v1/api-keys` belong to
+the app. See [key rules](API_KEY_ISSUANCE.md#caller-access).
+
 #### GET /oauth/authorize
 
 Authorization endpoint. A first-party account session approves the grant for every scope. Browsers can start the flow before sign-in. NyxID validates the OAuth client and parameters before issuing an authorization code. Only `response_type=code` is supported. PKCE with `S256` method is required for all requests.
@@ -5608,7 +5658,7 @@ Token revocation endpoint per [RFC 7009](https://tools.ietf.org/html/rfc7009). R
 | `client_id`       | string | Yes      | OAuth client ID                          |
 | `client_secret`   | string | No       | OAuth client secret (required for confidential clients) |
 
-**Response:** Always returns `200 OK` with an empty body, per RFC 7009. This applies even if the token is invalid, already revoked, or client authentication fails.
+**Response** is `200 OK` with an empty body for supported types, including unknown or already revoked tokens and failed client authentication. An authenticated request with a `bnd_c_` caller handle returns `400` with `{"error":"unsupported_token_type"}` regardless of the hint. Return that handle through `DELETE /oauth/bindings/{binding_id}` with a fresh proof from the original key.
 
 Refresh tokens are revoked in the database. Access JWT authentication also checks the live active user, with additional session and token-class fences. First-party session revocation applies immediately to NyxID requests. Ordinary OAuth client access tokens currently have a consent-revocation window until expiry (default 15 minutes plus configured verification leeway); external relying parties validating offline cannot observe immediate database revocation. Token expiry and supported remote-provider revocation are separate lifecycle effects.
 
@@ -7867,6 +7917,14 @@ curl --get "http://localhost:3001/api/v1/admin/oauth-clients" \
 
 ---
 
+#### GET /api/v1/admin/oauth-clients/{client_id}/consents
+
+Alongside `consents`, this admin read returns two integer counts from one
+snapshot. `live_caller_bindings` covers unrevoked caller handles within their
+unused or idle window with a live backing record. `active_app_keys` covers
+live keys, keys still within their renewal window and admitted creations
+and renewals. See [rollback](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings).
+
 #### PATCH /api/v1/admin/oauth-clients/{client_id}
 
 Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic Client Registration rows (`created_by = "dynamic_registration"`). Client secrets are never returned. Changing `redirect_uris`, `allowed_scopes`, `broker_capability_enabled`, or deactivating the client clears unused pending authorization codes for that client.
@@ -7883,6 +7941,8 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
+| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Selecting a service requires all five client scopes (`openid profile email roles proxy`). Removing any later stops exchanges with `exchange_not_allowed`. Defaults to off. An empty string disables new exchanges. Clearing or replacing the service permanently ends existing caller bindings. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and an active confidential client with a secret. All serving replicas must support activation. NyxID audits each change. |
+| `binding_idle_days` | integer | Idle limit since the last exchange, 1–90 days inclusive. Defaults to 7. |
 | `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. Enabling requires support on all serving replicas. NyxID audits each change. Turning it off stops creation, renewal and explicit confirmation immediately. Ordinary use and ending a key still work. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
 | `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
@@ -10917,7 +10977,7 @@ For body fields, [`expected`](chat/14-guild.md#workspace-setup-requests)
 lists the type, choices or limits from the operation's contract.
 
 Each entry takes an `operation`, the fields below and a `body` object that
-matches the corresponding Guild contract. Text, including external IDs, push
+matches the corresponding Workspaces contract. Text, including external IDs, push
 URLs and nested extension keys and values, must pass the
 [workspace text checks](chat/14-guild.md#workspace-setup-requests).
 Integers anywhere in the body, including nested extension values, must
@@ -10931,6 +10991,10 @@ so the review page can display them exactly.
 | `putConnection` | `workspace_id`, `runtime_id` |
 | `createDepartment` | `workspace_id` |
 | `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
+| `updateWorkspace` | `workspace_id`, `revision` for If-Match |
+| `createTrigger` | `workspace_id` |
+| `updateTrigger` | `workspace_id`, `trigger_id`, `revision` for If-Match |
+| `createAgent` | `workspace_id` |
 
 A connected app can instead submit **one specialist operation** with the
 person’s OAuth access token and `proxy`. Send the same key and optional
@@ -10991,9 +11055,113 @@ changing that result. NyxID withdraws a new share and reports
 `registration_refused` on refusal or after seven days without confirmation.
 Compatible work and questions wait for registration before resuming.
 
-The following delivery rules apply to the five setup operations in the
-table above. A list can update a department only once, even with different revisions.
-A repeat returns 400 at the later entry’s `requests[i].department_id`.
+#### Setup delivery rules
+
+Each update needs the current revision (1–9,007,199,254,740,991). Update
+each workspace, department or trigger only once per list. A repeat returns
+400 at the later `workspace_id`, `department_id` or `trigger_id`.
+
+The last four operations require [all serving replicas](SECURITY_ROLLOUT_READINESS.md)
+to support `assistant:workspace-requests-expanded-v1` and the workspace service
+to report a compatible contract version of at least 1.1.0. Otherwise a new
+submission returns 400 at the first such `requests[i].operation`.
+Workspace limits require contract 1.2.0 or later. On 1.1.0, an update
+can change only the coordinator. Limits return 400 at
+`requests[i].body.limits`. Lists with only the first five operations keep the
+same format and readiness checks.
+
+* `updateWorkspace` changes the coordinator, limits or both. Send the
+  agent ID in `coordinator` together with `coordinator_reads_all: true`,
+  or send `coordinator: null` to remove the coordinator. Only an
+  appointment accepts `coordinator_reads_all: true`. The only other field
+  is `limits`, a nonempty set of numeric ceilings or `period_seconds` from
+  `UpdateWorkspaceLimits`. Null limits are invalid.
+* `createTrigger` requires a name, a schedule source (five cron fields
+  and a known IANA time zone) and a work template. `updateTrigger`
+  changes one or more of `name`, `enabled`, `source` and `template`.
+  Both the current and replacement sources must be schedules. Starts
+  must be at least five minutes apart and have a future occurrence.
+  If either day field starts with `*`, both must match. Otherwise
+  either can match. Skipped times run at the end of the clock gap.
+  Repeated times run only at the first occurrence.
+  In a new or replacement template, a person or agent cannot review
+  their own assigned work (400 at the ID in `body.template.review`).
+  Leader review needs a department, either as the assignee or in
+  `department_id` (400 at `body.template.review.type`).
+  A replacement must keep or lower each stored limit and keep the same
+  required review. A review of type `none` imposes no requirement.
+  Omitted `on_failure` and `blocker_failed` stay in force. A department
+  assignment keeps an omitted role for the same department. Leader review
+  keeps an omitted role when the department and review type stay the same.
+  The review page blocks the whole list if any requirement is missing,
+  a limit rises or a required review changes. The app sends a corrected list.
+* `createAgent` registers an agent that signs in by itself. Supply a
+  single-line `key_id` for the person's own agent key and an `agent` whose
+  `owner` is exactly `{"type":"person","id":"<your user ID>"}`. Send
+  the key ID only. Reusing the same key in the same workspace returns
+  400 at the later `requests[i].body.key_id`. Different workspaces can
+  use the same key. Unknown fields and unsupported enum values are invalid.
+
+#### Example setup list
+
+The coordinator, every department leader and the agent that gets the
+scheduled work must already exist and be active before submission.
+An agent or department created in this list cannot be named elsewhere
+in it because its ID is not known yet. Replace the sample IDs and
+revision with the current ones. Keep or lower each ceiling and keep
+or lengthen the period. Compare against the default for an unset value.
+
+```json
+{
+  "requests": [
+    {
+      "operation": "updateWorkspace",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "revision": 3,
+      "body": {
+        "coordinator": "agt_00000000000000000000000000",
+        "coordinator_reads_all": true,
+        "limits": { "max_depth": 2, "max_runs_per_period": 100 }
+      }
+    },
+    {
+      "operation": "createDepartment",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "body": {
+        "name": "Research",
+        "external_id": "research",
+        "leader": { "type": "agent", "id": "agt_00000000000000000000000001" },
+        "routing": "leader"
+      }
+    },
+    {
+      "operation": "createDepartment",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "body": {
+        "name": "Editing",
+        "external_id": "editing",
+        "leader": { "type": "agent", "id": "agt_00000000000000000000000002" },
+        "routing": "open"
+      }
+    },
+    {
+      "operation": "createTrigger",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "body": {
+        "name": "Daily report",
+        "source": { "type": "schedule", "cron": "0 9 * * *", "time_zone": "Asia/Singapore" },
+        "template": {
+          "title": "Report",
+          "goal": "Summarize the day",
+          "assignee": { "type": "agent", "id": "agt_00000000000000000000000000" }
+        }
+      }
+    }
+  ]
+}
+```
+
+#### Computer references and receipts
 
 Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
 It selects an earlier `createRuntime` with that external ID, otherwise
@@ -11033,6 +11201,17 @@ the next entry) or `outcome_unknown` (an entry in progress timed out).
 Previously sent entries keep their answers. Unstarted entries
 stay `not_sent`. Poll the same ID while sending, including during retries.
 
+A lost answer or 401 retries at the ordinary interval. For 429, 5xx or
+`idempotency_in_flight`, delivery also respects the reported `Retry-After`.
+A definite refusal stops delivery. An unfamiliar 4xx code other than a
+401 or 429 is stored as `unknown`. The workspace service compares each proposed
+limit with its stored value or the default when unset. A first ceiling
+above the default and a shorter `period_seconds` both count as raises.
+NyxID checks the input range and shows the comparison. The service
+decides at delivery. Raising or removing a limit returns 403
+`person_required` for the entire update, including any coordinator change
+in it. The list fails with `request_refused`.
+
 ### Review and decision
 
 The signed-in owner opens `/assistant/workspace-requests/{id}`.
@@ -11048,8 +11227,45 @@ Only a first-party human session can use these private, uncached routes.
   `missing` means the owner has no such runtime. If the lookup itself
   fails, `runtime` is absent.
   Department updates include `current_revision` and `department_name`.
-  If a target cannot be read safely, the entry lists its kind in
-  `unreadable` (`workspace`, `runtime` or `department`, omitted when empty).
+  Workspace updates include `current_revision`, the proposed
+  `coordinator_name` and, when present, `current_coordinator` and
+  `current_coordinator_name`. For each proposed limit, `current_limits`
+  gives the stored value or contract default. `default_limits` lists
+  the keys that used defaults.
+  Schedule templates include `assignee_name`, `reviewer_name` and
+  `department_name` beside the body when applicable. Updates include `trigger_name`,
+  `current_revision` and `current` with the existing enabled state, source,
+  full template, resolved names, `originator`, `originator_name` and any
+  `switched_off` reason. `has_coordinator` reflects the coordinator after
+  the whole list, while `current.has_coordinator` describes the workspace
+  before the changes. A replacement that drops a stored limit or required
+  review lists each missing field in `missing_template_fields` as
+  `limits.<key>` or `review`. Each increase appears in `raised_template_limits`
+  with its `key`, `before` and `after` values. A change to a different
+  required review sets `template_review_changed` to true. Each of these
+  findings blocks approval and leaves the list without a digest.
+  The digest covers the stored template, including fields the client
+  does not recognize. For enabled schedules, `next_start`
+  is recalculated in UTC after the digest. A restart that could leave
+  another stop in force has no predicted start. After delivery,
+  `delivered_enabled` is present only if the service confirms the state.
+  A workspace limit refusal sets `limit_refused` on the refused entry.
+  A schedule refusal with `person_required` sets `schedule_refused` to true.
+  Agent creation includes `key_name`.
+  `inactive` names each destination that blocks approval. Reasons include
+  `archived`, `paused` and `left`, plus `workspace_archived` for an archived
+  workspace and `will_archive` for a department the list archives in any
+  position. Restoring an archived department with `state: "active"`
+  makes it available to later schedules in that workspace only.
+  A new or replacement template needs available targets. Choosing an
+  agent with `takes_work: false` for work or review adds `takes_no_work`.
+  Keeping the same agent in the same role does not trigger this check.
+  Switching a schedule on without replacing its template checks the stored
+  targets. Switching it off, renaming it or changing only the time does
+  not require those targets. The schedule owner must still be a member.
+  If a required target cannot be read safely, the entry lists its kind in
+  `unreadable` (`workspace`, `runtime`, `department`, `agent`, `member`,
+  `trigger` or `key`, omitted when empty).
   Names are read with the owner's own sign-in. A workspace
   administrator can use another member's private computer by its ID here only
   if it is already connected to a workspace they belong to.
@@ -11060,9 +11276,10 @@ Only a first-party human session can use these private, uncached routes.
   returns the same review shape. One decision covers the whole list.
   NyxID schedules delivery immediately after storing approval. Poll the
   result route for completion.
-  Approve requires a digest and a fresh resolution of every target under
-  the owner’s sign-in. A name change invalidates the digest. A verified
-  department revision mismatch at review or approval ends the request as
+  Approve requires a digest and a fresh resolution of every required target under
+  the owner’s sign-in. Changes to names or current values invalidate the
+  digest. A verified workspace, trigger or department revision mismatch
+  at review or approval ends the request as
   `failed` with `revision_changed`. Unknown and other owners’ IDs return 404.
 
 For a specialist operation the same owner routes show the current and

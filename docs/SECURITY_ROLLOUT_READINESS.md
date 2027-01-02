@@ -317,6 +317,44 @@ verified, including the database-clock purge grace of two minutes and TTL lag.
 Keep the receipt indexes available during recovery. D16 defines the
 [saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
+### Caller binding settings
+
+Selecting a service or changing the idle limit to a nondefault value in
+[caller binding settings](OIDC.md#caller-binding-settings) requires recorded
+activation and support for `oauth:caller-bindings-v1` on every serving
+replica. Keeping the same settings, clearing the service and restoring the
+7-day default work during a mixed deployment. Older servers may accept
+an update and ignore the two fields. Read back both `caller_service_id`
+and `binding_idle_days` from an updated server after every change.
+Confirm the saved values before continuing.
+
+Before selecting the service, enable client key renewal and verify both
+capabilities across the fleet. Every receiving server must accept both
+`owner_turn` and `owner_session` in signed identities. Deploy and verify
+the `/oauth-consent?app=…` page before activation. Selecting the service
+enables the new identity fields immediately.
+
+To roll back, follow these steps in order.
+
+1. Stop new issuance, clear the service, restore the 7-day default, disable
+   renewal and drain in-flight requests. Read back the settings. End the
+   remaining app keys.
+2. Wait out the last token's full five-minute lifetime plus the allowed
+   clock difference (60 seconds by default). Measure from the last possible
+   issuance, including in-flight exchanges. Neither count tracks issued tokens.
+3. Read `GET /api/v1/admin/oauth-clients/{client_id}/consents` as an admin.
+   Require both `live_caller_bindings` and `active_app_keys` to be zero.
+   An unavailable read cannot establish this.
+4. Only after the wait and the zero counts may older servers return to
+   service, subject to the additional rollback requirements below.
+
+The counts include handles within their time window even during a
+temporary suspension, keys within 90 days of expiry that can still be
+renewed, and admitted creations and renewals. A successful issuance
+replaces its pending count with a key atomically. After interruption the
+pending count may remain for five minutes plus TTL cleanup. Wait for it
+to clear. Follow the additional server rollback requirements below.
+
 ### OAuth client keys
 
 Turning on [client key renewal](OIDC.md#client-keys) for a confidential
@@ -348,6 +386,7 @@ feature flags requires deployment readiness:
 | `assistant:workspace-plan-hire-v1` | Require every serving replica before writing [plans for existing workspaces](API.md#workspace-plans-from-a-connected-app), deciding them or applying their steps. Ordinary new workspace plans keep their format during overlap. Disable writers and finish, stop or expire outstanding hires before rollback. |
 | `assistant:workspace-plan-hire-access-v1` | Require every serving replica before storing, confirming or applying [department hires with explicit assignment and tools](API.md#workspace-setup-proposals). Hires without these choices keep their previous format. Disable new writes and let affected jobs and retained cards expire before rollback. |
 | `assistant:workspace-create-v1` | Require fleet readiness to prepare creation versions and start or resume workspace creation under the existing setup flag. Drain before rollback. |
+| `assistant:workspace-requests-expanded-v1` | Before accepting workspace updates, schedules or self-calling agents in [setup requests](API.md#workspace-setup-requests), require all serving replicas and workspace contract 1.1.0 or later. Workspace limits require 1.2.0 or later. Older readers cannot open these lists. Keep readers until affected requests finish and retained results expire before rollback. Original lists need only the existing capability. |
 | `assistant:workspace-requests-v1` | Require all serving replicas for [setup requests](API.md#workspace-setup-requests), including enabling `assistant:workspace-requests` or clearing a deny that restores access. Drain waiting and sending requests before rollback. Keep erasure and encrypted-record readers until retained results expire. |
 | `assistant:workspace-share-specialist-v1` | Require every serving replica before accepting, previewing or approving [specialist sharing](API.md#workspace-setup-requests). Deploy readers first. The existing request states and envelope stay readable. A separate deployment digest keeps older handlers from opening a sharing request as a delivery list. No delivery is scheduled. |
 | `assistant:workspace-change-specialist-tools-v1` | Apply the same gate independently to tools-only requests. Keep legacy requests available during overlap. For both kinds, stop writers, drain waiting reviews and saved registrations, and keep readers through the last seven-day purge before rollback. Verify no `guild_shares.pending_request` markers remain. If an older writer ran during the drain, pause registration and reconcile each marker against its sealed request before restarting. Clear stale markers on withdrawn or already confirmed shares and when the share generation differs from the reviewed generation plus one. Preserve the current share, never credit an older writer’s confirmation to the request, and let the receipt check report supersession. |

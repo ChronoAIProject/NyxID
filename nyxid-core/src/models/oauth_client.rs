@@ -19,6 +19,11 @@ pub enum ScopeProvenance {
 }
 
 pub const COLLECTION_NAME: &str = "oauth_clients";
+pub const DEFAULT_BINDING_IDLE_DAYS: i32 = 7;
+
+fn default_binding_idle_days() -> i32 {
+    DEFAULT_BINDING_IDLE_DAYS
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OauthClient {
@@ -62,6 +67,12 @@ pub struct OauthClient {
     pub organization_directory_enabled: bool,
     #[serde(default)]
     pub client_key_renewal_enabled: bool,
+    /// Catalog service whose callers this app can act for. Absent disables caller exchanges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_service_id: Option<String>,
+    /// Maximum idle time since the last exchange of a caller binding.
+    #[serde(default = "default_binding_idle_days")]
+    pub binding_idle_days: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_event_url: Option<String>,
     #[serde(default, with = "crate::models::bson_bytes::optional")]
@@ -182,6 +193,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -249,6 +262,8 @@ mod tests {
         assert!(!restored.first_party_management);
         assert!(!restored.organization_directory_enabled);
         assert!(!restored.client_key_renewal_enabled);
+        assert!(restored.caller_service_id.is_none());
+        assert_eq!(restored.binding_idle_days, 7);
         assert!(restored.identity_event_url.is_none());
         assert!(restored.identity_event_secret_encrypted.is_none());
         assert!(restored.org_ids.is_empty());
@@ -276,6 +291,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -322,6 +339,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,
@@ -362,6 +381,8 @@ mod tests {
             first_party_management: false,
             organization_directory_enabled: false,
             client_key_renewal_enabled: false,
+            caller_service_id: None,
+            binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
             identity_event_url: None,
             identity_event_secret_encrypted: None,
             identity_event_generation: None,

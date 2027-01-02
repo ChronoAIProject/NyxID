@@ -673,7 +673,17 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
             .ok_or_else(|| AppError::Internal("Client key needs a transaction".into()))?;
         let created = client_keys::creation_time(db, tx, &own.client_id, user_id, now).await?;
         own.issued_at = (created != now).then_some(now);
-        (created, NewKeyExpiry::At(now + client_keys::LIFETIME))
+        let ceiling = now + client_keys::LIFETIME;
+        let expiry = match expires_at.into() {
+            NewKeyExpiry::At(at) if at <= ceiling => at,
+            NewKeyExpiry::Default => ceiling,
+            NewKeyExpiry::At(_) | NewKeyExpiry::NeverExpires(_) => {
+                return Err(AppError::ValidationError(
+                    "Client keys must expire within 30 days".into(),
+                ));
+            }
+        };
+        (created, NewKeyExpiry::At(expiry))
     } else {
         (now, expires_at.into())
     };

@@ -745,6 +745,7 @@ pub(in crate::services::billing) fn request_holds(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{TEST_WAIT_TIMEOUT, with_manual_clock};
     use mongodb::bson::Bson;
     use std::sync::{Arc, Mutex};
 
@@ -864,13 +865,24 @@ mod tests {
             .await
             .unwrap();
         commands.lock().unwrap().clear();
-        // The aggregate runs on a real socket. Don't spend the simulated
-        // decode deadline waiting for the first batch on a busy server.
-        let failure = crate::test_utils::with_manual_clock(async {
+        // Both scans use real sockets. Allow time for snapshot retry sleeps
+        // without spending the client budget waiting for a database reply.
+        let read = || async {
+            let retries = async {
+                loop {
+                    futures_timer::Delay::new(Duration::from_millis(500)).await;
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = scan(&db, GRANTS, 100) => result,
+                () = retries => unreachable!(),
+                () = futures_timer::Delay::new(TEST_WAIT_TIMEOUT) => panic!("grant scan stalled"),
+            }
+        };
+        let failure = with_manual_clock(async {
             let started = tokio::time::Instant::now();
-            let result = CURSOR_PAUSE
-                .scope(CursorPause::Expire, scan(&db, GRANTS, 100))
-                .await;
+            let result = CURSOR_PAUSE.scope(CursorPause::Expire, read()).await;
             assert!(started.elapsed() >= CLIENT_TIMEOUT);
             result.err().unwrap()
         })
@@ -879,7 +891,7 @@ mod tests {
         assert_eq!(failure.stage, "decode");
         assert_eq!(failure.database_code, None);
         // Cancelling the query drops the session and the driver queues an abort.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
             while !commands
                 .lock()
                 .unwrap()
@@ -891,7 +903,9 @@ mod tests {
         })
         .await
         .unwrap();
-        let result = scan(&db, GRANTS, 100).await.unwrap();
+        // Only the first scan should expire. The recovery check uses a fresh
+        // snapshot and the same real database, even if its reply arrives late.
+        let result = with_manual_clock(read()).await.unwrap();
         assert_eq!(result.totals["credits"].held, "1.0000008".parse().unwrap());
         db.drop().await.unwrap();
     }

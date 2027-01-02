@@ -738,6 +738,8 @@ pub(crate) async fn apply_user_security_state_in_session(
         ));
     }
     if !active {
+        super::oauth_broker_service::caller::end_matching(db, session, doc! {"user_id":user_id})
+            .await?;
         super::guild::registration::revoke_in_session(db, session, user_id, None).await?;
         super::org_membership_authority::fence_person_authority_loss(
             db,

@@ -13,7 +13,7 @@ export function WorkspaceAssignment({ value, choose, disabled, nyxbot, departmen
   choose?: (value: Assignment) => void;
   disabled?: boolean;
 }) {
-  const labels = { ...assignmentLabels(), ...(organization && { owner: t("Workspace administrators") }) };
+  const labels = assignmentLabels(organization);
   return <div className="min-w-0 space-y-1">
     {choose ? <Label className="block space-y-1 text-foreground">
       <span>{t("Who can assign work")}</span>

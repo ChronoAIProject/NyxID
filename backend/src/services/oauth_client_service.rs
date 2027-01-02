@@ -295,6 +295,8 @@ pub async fn seed_default_clients(db: &mongodb::Database) -> AppResult<()> {
         first_party_management: false,
         organization_directory_enabled: false,
         client_key_renewal_enabled: false,
+        caller_service_id: None,
+        binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
         identity_event_url: None,
         identity_event_secret_encrypted: None,
         identity_event_generation: None,
@@ -553,6 +555,8 @@ pub async fn create_client_with_id(
         first_party_management: false,
         organization_directory_enabled: false,
         client_key_renewal_enabled: false,
+        caller_service_id: None,
+        binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
         identity_event_url: None,
         identity_event_secret_encrypted: None,
         identity_event_generation: None,
@@ -1346,6 +1350,23 @@ async fn apply_client_update(
                 if result.matched_count == 0 {
                     return Ok(result);
                 }
+                // Revocation and the setting share one transaction. Returning
+                // to a previous service cannot restore the old proof keys.
+                let set = mutation.get_document("$set").ok();
+                let cleared = mutation
+                    .get_document("$unset")
+                    .is_ok_and(|u| u.contains_key("caller_service_id"));
+                let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
+                if cleared
+                    || replacement.is_some()
+                    || set.is_some_and(|s| s.get_bool("is_active").ok() == Some(false))
+                {
+                    let mut filter = doc! {"client_id":&client_id};
+                    if let Some(id) = replacement {
+                        filter.insert("caller_service_id", doc! {"$ne":id});
+                    }
+                    super::oauth_broker_service::caller::end_matching(db, session, filter).await?;
+                }
                 if let Some(intent) = audit.as_ref() {
                     super::security_effect_service::enqueue_in_session(
                         db,
@@ -1546,6 +1567,8 @@ pub struct AdminSettings<'a> {
     pub first_party_management: Option<bool>,
     pub organization_directory_enabled: Option<bool>,
     pub client_key_renewal_enabled: Option<bool>,
+    pub caller_service_id: Option<&'a str>,
+    pub binding_idle_days: Option<i32>,
     pub receiver: Option<ReceiverUpdate<'a>>,
     pub intent: SecurityEffectIntent,
 }
@@ -1656,6 +1679,85 @@ pub async fn admin_update_client(
             filter.insert("client_type", "confidential");
             filter.insert("client_secret_hash", client.client_secret_hash);
             set_doc.insert("client_key_renewal_enabled", enabled);
+        }
+        if settings.caller_service_id.is_some() || settings.binding_idle_days.is_some() {
+            use super::security_readiness_service as readiness;
+            use crate::models::{
+                downstream_service::{COLLECTION_NAME, DownstreamService},
+                oauth_client::DEFAULT_BINDING_IDLE_DAYS,
+            };
+            let client = get_client(db, client_id).await?;
+            if !client.is_active
+                || update.is_active == Some(false)
+                || client.client_type != "confidential"
+                || matches!(client.client_secret_hash.as_str(), "" | "NONE")
+            {
+                return Err(AppError::ValidationError(
+                    "Caller bindings require an active confidential client with a secret".into(),
+                ));
+            }
+            filter.insert("is_active", true);
+            filter.insert("client_type", "confidential");
+            filter.insert("client_secret_hash", client.client_secret_hash);
+            let mut activate = false;
+            if let Some(days) = settings.binding_idle_days {
+                if !(1..=90).contains(&days) {
+                    return Err(AppError::ValidationError(
+                        "Choose an idle time from 1 to 90 days".into(),
+                    ));
+                }
+                if days != DEFAULT_BINDING_IDLE_DAYS {
+                    if client.binding_idle_days == days {
+                        filter.insert("binding_idle_days", days);
+                    } else {
+                        activate = true;
+                    }
+                }
+                set_doc.insert("binding_idle_days", days);
+            }
+            if let Some(id) = settings.caller_service_id {
+                if id.is_empty() {
+                    unset.insert("caller_service_id", "");
+                } else {
+                    let scopes = update.allowed_scopes.unwrap_or(&client.allowed_scopes);
+                    if !super::oauth_broker_service::caller::covers_scopes(scopes) {
+                        return Err(AppError::ValidationError(
+                            "Caller bindings require openid, profile, email, roles and proxy scopes".into(),
+                        ));
+                    }
+                    if update.allowed_scopes.is_none() {
+                        filter.insert("allowed_scopes", &client.allowed_scopes);
+                    }
+                    if id.len() > 128
+                        || db
+                            .collection::<DownstreamService>(COLLECTION_NAME)
+                            .find_one(doc! {"_id":id,"is_active":true})
+                            .await?
+                            .is_none_or(|s| super::retired_service_service::is_retired(&s))
+                    {
+                        return Err(AppError::ValidationError(
+                            "Select an active catalog service".into(),
+                        ));
+                    }
+                    if client.caller_service_id.as_deref() == Some(id) {
+                        filter.insert("caller_service_id", id);
+                    } else {
+                        activate = true;
+                    }
+                    set_doc.insert("caller_service_id", id);
+                }
+            }
+            if activate {
+                readiness::require_serving(db, readiness::CALLER_BINDINGS)
+                    .await
+                    .map_err(|e| match e {
+                        AppError::SecurityReadinessUnavailable => AppError::ValidationError(
+                            "Wait until all servers support caller bindings before enabling them."
+                                .into(),
+                        ),
+                        other => other,
+                    })?;
+            }
         }
         if let Some(receiver) = &settings.receiver {
             if receiver.url.is_empty() {
@@ -2870,6 +2972,8 @@ mod tests {
                 first_party_management: false,
                 organization_directory_enabled: false,
                 client_key_renewal_enabled: false,
+                caller_service_id: None,
+                binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -2950,6 +3054,8 @@ mod tests {
                 first_party_management: false,
                 organization_directory_enabled: false,
                 client_key_renewal_enabled: false,
+                caller_service_id: None,
+                binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,
@@ -3489,6 +3595,8 @@ mod tests {
                     first_party_management: false,
                     organization_directory_enabled: false,
                     client_key_renewal_enabled: false,
+                    caller_service_id: None,
+                    binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                     identity_event_url: None,
                     identity_event_secret_encrypted: None,
                     identity_event_generation: None,
@@ -3756,6 +3864,8 @@ mod tests {
                     first_party_management: false,
                     organization_directory_enabled: false,
                     client_key_renewal_enabled: false,
+                    caller_service_id: None,
+                    binding_idle_days: crate::models::oauth_client::DEFAULT_BINDING_IDLE_DAYS,
                     identity_event_url: None,
                     identity_event_secret_encrypted: None,
                     identity_event_generation: None,
