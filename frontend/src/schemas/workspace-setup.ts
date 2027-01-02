@@ -34,6 +34,7 @@ const diagram = z.strictObject({
     ref, title: z.string(), kind: z.enum(["nyxbot", "connected", "specialist"]),
     name: z.string().optional(), job: z.string(), instructions: z.string(), needs: z.array(z.string()),
     model_wish: z.string().optional(), skills: z.array(z.string()),
+    skill_refs: z.array(z.strictObject({ name: id, id, version: id })).max(32).optional(),
   })).min(1).max(32),
   departments: z.array(z.strictObject({
     name: z.string(), lead: z.string(), agents: z.array(z.string()), description: z.string().optional(), instructions: z.string().optional(),
@@ -69,7 +70,17 @@ export const inventory = resources.extend({
   computer_available: z.boolean().optional(), cma_available: z.boolean().optional(), cma_incomplete: z.boolean().optional(),
   organizations: z.array(named), models: z.array(named),
 });
+const roleSkill = z.object({
+  name: id, id: id.optional(), version: id.optional(),
+  state: z.enum(["selected", "suggested", "not_selected", "missing"]),
+  publisher: z.object({
+    kind: z.enum(["platform", "organization", "service_account", "person", "unknown"]),
+    label: id.nullish(),
+  }).optional(),
+});
+export type RoleSkill = z.infer<typeof roleSkill>;
 const resolved = availability.extend({
+  role_skills: z.array(roleSkill).optional(),
   open: z.boolean().optional(), instructions_too_long: z.boolean().optional(), template_instructions: z.string().optional(),
   ref, kind, organization, name: id.nullable(), job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),

@@ -434,6 +434,38 @@ it("keeps limited operations separate from all operations and never edits an exi
   });
 });
 
+it("shows which role goes without a skill and sends only the chosen suggestion ID", async () => {
+  longWriterTemplate(plan);
+  const role = current.template!.plan.agents[2]!;
+  role.title = "Copywriter";
+  role.skills = ["Brand voice", "Editing", "Proofreading"];
+  Object.assign(current.agents[2]!, { role_skills: [
+    { name: "Brand voice", id: "voice", version: "1.1", state: "selected" },
+    { name: "Editing", id: "first", version: "1.0", state: "suggested", publisher: { kind: "organization", label: "Studio" } },
+    { name: "Editing", id: "second", version: "2.0", state: "suggested", publisher: { kind: "person" } },
+    { name: "Proofreading", state: "missing" },
+  ] });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  const card = within(screen.getByRole("dialog"));
+  expect(card.getByText(/Copywriter.*without.*Proofreading/)).toBeVisible();
+  expect(card.getByText(/Editing.*1\.0.*Studio/)).toBeVisible();
+  await u.click(click("Edit"));
+  await u.click(await screen.findByText("Additional access"));
+  expect(screen.getByLabelText(/Brand voice/)).toBeChecked();
+  const first = screen.getByLabelText(/Editing.*1\.0/);
+  const second = screen.getByLabelText(/Editing.*2\.0/);
+  expect(first).not.toBeChecked();
+  expect(second).not.toBeChecked();
+  await u.click(first);
+  await u.click(second);
+  expect(first).not.toBeChecked();
+  expect(second).toBeChecked();
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[0]!.data.plan as Plan).agents[2]).toEqual({ ...plan.agents[2], skill_ids: ["voice", "second"] });
+});
+
 it("keeps leads implicit, blocks reporting cycles and clears removed references", async () => {
   const u = mount();
   await u.click(await screen.findByRole("button", { name: "Edit" }));
@@ -2390,6 +2422,35 @@ it("edits roles and departments in the setup editor without selecting an agent o
   content.plan.agents[0]!.title = "Director general";
   expect(writes.at(-1)?.data).toEqual({ action: "save", template_id: id, version: 2, digest: "edit",
     content, confirm: true, keep: [], remove: [] });
+});
+
+it("keeps only the identities of unchanged template skill names", async () => {
+  allowTemplates();
+  const existing = { name: "Editing", id, version: "1.1" };
+  const source = structuredClone(template);
+  Object.assign(source.content.plan.agents[0]!, {
+    skills: ["Editing", "Publishing"],
+    skill_refs: [existing, { name: "Publishing", id: "10000000-0000-4000-8000-000000000002", version: "2.0" }],
+  });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "gallery") return Response.json({ templates: [source] });
+    if (data.action === "preview") return Response.json({ decision: "save", digest: "edit", content: data.content, findings: [] });
+    return Response.json(source);
+  };
+  const u = library();
+  await u.click(click("Start from a template"));
+  await u.click(await screen.findByRole("button", { name: "Preview" }));
+  await u.click(await screen.findByRole("button", { name: "Edit template" }));
+  const second = screen.getByLabelText("Public skill names 2");
+  await u.clear(second);
+  await u.type(second, "Proofreading");
+  await u.click(click("Review template"));
+  await screen.findByRole("button", { name: "Save template" });
+  expect(writes.at(-1)?.data.content).toMatchObject({
+    plan: { agents: [{ skills: ["Editing", "Proofreading"], skill_refs: [existing] }, {}] },
+  });
 });
 
 it("reviews organization sharing and link renewal from an owner's gallery", async () => {

@@ -18,6 +18,7 @@ import { review, templateRequest, type TemplateReview } from "./template-api";
 
 const entry = z.object({
   template_id: z.union([z.uuid(), z.literal("engineering")]), version: z.number().int().positive(),
+  format: z.number().int().positive().optional(),
   content: templateContent, shared_by: z.string().optional(), computers: z.number().int().nonnegative(),
 });
 const gallery = z.object({ templates: z.array(entry), next: z.uuid().nullish() });

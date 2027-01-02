@@ -45,9 +45,30 @@ pub(crate) struct Role {
     pub model_wish: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_refs: Vec<SkillRef>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkillRef {
+    pub name: String,
+    pub id: String,
+    pub version: String,
 }
 
 impl Role {
+    fn valid_refs(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        self.skill_refs.iter().all(|r| {
+            self.skills.contains(&r.name)
+                && names.insert(&r.name)
+                && ids.insert(&r.id)
+                && crate::services::agent_skill_service::literal(&r.id, &r.version).is_ok()
+        })
+    }
+
     fn unbound(&self, coordinator: &str, bot: &str) -> Result<Value> {
         // Connected without a name or key is the legacy unbound shape.
         // The sealed diagram alone distinguishes optional vacancies.
@@ -127,6 +148,7 @@ impl Content {
                     || !valid(&a.instructions, 20000)
                     || !strings(&a.needs, 240)
                     || !strings(&a.skills, 100)
+                    || !a.valid_refs()
                     || a.model_wish.as_ref().is_some_and(|s| {
                         !matches!(
                             s.as_str(),
@@ -146,11 +168,21 @@ impl Content {
         if value.to_string().len() > 65536 {
             return Err(schema::issue("content", "too_large"));
         }
+        if self.plan.agents.iter().any(|role| !role.valid_refs()) {
+            return Err(Error::Invalid);
+        }
         let mut findings = vec![];
         inspect(&mut value, "content", &mut findings)?;
-        let clean: Self = serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
+        let mut clean: Self = serde_json::from_value(value).map_err(|_| Error::Invalid)?;
+        clean.drop_redacted_refs();
         clean.validate(human)?;
-        Ok((value, findings))
+        Ok((json!(clean), findings))
+    }
+
+    fn drop_redacted_refs(&mut self) {
+        for role in &mut self.plan.agents {
+            role.skill_refs.retain(|r| role.skills.contains(&r.name));
+        }
     }
 }
 
@@ -194,6 +226,9 @@ fn inspect(value: &mut Value, path: &str, findings: &mut Vec<Value>) -> Result<(
         }
         Value::Object(fields) => {
             for (key, v) in fields.iter_mut() {
+                if key == "skill_refs" {
+                    continue;
+                }
                 inspect(v, &format!("{path}.{key}"), findings)?;
             }
         }
@@ -244,9 +279,9 @@ pub(super) fn decide(preview: &Value, keep: &[usize], remove: &[usize]) -> Resul
         }
         text.replace_range(start..end, "Removed");
     }
-    let (clean, checked) = serde_json::from_value::<Content>(value)
-        .map_err(|_| Error::Invalid)?
-        .review(true)?;
+    let mut decided: Content = serde_json::from_value(value).map_err(|_| Error::Invalid)?;
+    decided.drop_redacted_refs();
+    let (clean, checked) = decided.review(true)?;
     if checked.iter().map(|f| (&f["path"], &f["text"])).ne(findings
         .iter()
         .enumerate()

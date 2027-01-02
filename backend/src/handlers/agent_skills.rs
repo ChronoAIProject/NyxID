@@ -6,7 +6,7 @@ use crate::{
     services::{
         agent_skill_preload as preload,
         agent_skill_service::{
-            self as skills, OrnnCode, OrnnLocalRefusal, OrnnOutcome, OrnnReader,
+            self as skills, CardReader, OrnnCode, OrnnLocalRefusal, OrnnOutcome, OrnnReader,
         },
         assistant_acknowledgement_service::{self as acks, ChatAuthority},
         assistant_system_skills_service as system, assistant_team_service as team,
@@ -24,7 +24,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(crate) use crate::services::agent_skill_service::OrnnSkillRead;
+pub(crate) use crate::services::agent_skill_service::{OrnnSkillRead, Reader};
 
 use crate::services::channel_guest_access::skills as guest_skills;
 
@@ -252,14 +252,6 @@ pub(crate) struct OrnnSkillPublication;
 /// Optional card metadata and format checks must not leave a service approval behind.
 #[derive(Clone, Copy)]
 pub(crate) struct OrnnSkillPreflight;
-#[derive(Clone)]
-pub(crate) struct Reader<'a> {
-    pub(crate) state: &'a AppState,
-    pub(crate) person: &'a str,
-    pub(crate) thread_key: Option<&'a str>,
-    pub(crate) scopes: Option<&'a crate::models::agent_operation_scope::OperationScopes>,
-    pub(crate) chat: Option<std::sync::Arc<ChatAuthority>>,
-}
 
 /// A proposal owner's signed identity (no chat key), for admin-initiated
 /// maintenance reads of that owner's private skills. Callers return only
@@ -343,9 +335,6 @@ struct OrnnFetch<'a> {
         crate::models::assistant_agent::AssistantAgent,
     )>,
 }
-
-/// Optional labels keep the calling thread's key, scopes and approval policy.
-struct CardReader<'a>(&'a Reader<'a>);
 
 #[async_trait::async_trait]
 impl skills::OrnnReader for CardReader<'_> {

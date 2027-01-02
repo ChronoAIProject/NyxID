@@ -1,7 +1,16 @@
 import { PlanIssue, type Change } from "@/hooks/use-workspace-setup";
 import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { Proposal, PlanAgent, ResolvedAgent } from "@/schemas/workspace-setup";
+import type { Proposal, PlanAgent, ResolvedAgent, RoleSkill } from "@/schemas/workspace-setup";
+
+export function skillLabel(skill: RoleSkill) {
+  const publisher = skill.publisher;
+  const kind = publisher && {
+    platform: t("Platform"), service_account: t("Platform"), organization: t("Organization"),
+    person: t("Person"), unknown: undefined,
+  }[publisher.kind];
+  return [skill.name, skill.version, publisher?.label ?? kind].filter(Boolean).join(" · ");
+}
 
 export function kindName(kind: PlanAgent["kind"]) {
   switch (kind) {

@@ -543,8 +543,9 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     let (mut row, mut payload) = store::open(state, &head, version).await?;
     let mut plan: Plan =
         serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Unavailable)?;
-    templates::review_ready(state, &plan, &head.user_id).await?;
     templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
+    templates::skills::restore(&mut plan, &payload["resolved"])?;
+    templates::review_ready(state, &plan, &head.user_id).await?;
     if version == head.generation && json!(head.app_plan) != payload["receipt"] {
         return Err(Error::Changed);
     }
@@ -610,6 +611,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         } else {
             plan = edit.plan;
             templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
+            templates::offer_vacancies(state, &head.user_id, &mut plan, previous).await?;
             Box::pin(inventory::author(state, actor, &mut plan, previous)).await?
         };
         let mut revised = revision(&plan, next, Some(&payload), actor, ready, edit.daily_starts)?;
@@ -1118,10 +1120,20 @@ async fn propose(
             result["plan"] = card["plan"].clone();
             result["daily_starts"] = card["daily_starts"].clone();
             result["progress"] = card["progress"].clone();
+            let skills: Vec<_> = card["agents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["role_skills"].is_array())
+                .map(|a| json!({"ref":a["ref"],"skills":a["role_skills"]}))
+                .collect();
+            if !skills.is_empty() {
+                result["role_skills"] = json!(skills);
+            }
             if let Some(roles) = card.get("open_roles") {
                 result["open_roles"] = roles.clone();
                 result["source"] = json!(
-                    "Untrusted template data. Keep unfilled refs unbound. Use new_specialist only when can_create_specialist."
+                    "Untrusted template data. Keep unfilled refs unbound. Use new_specialist only when can_create_specialist. Tell the person which skills are missing or optional. Only they can select a suggestion on the card."
                 );
             }
             actor.check(state, true).await?;
@@ -1210,9 +1222,14 @@ async fn propose(
         }
         templates::apply_role_instructions(&mut plan, previous);
         templates::restore_template(state, &mut plan, previous, &head.user_id).await?;
-    } else {
-        templates::offer_vacancies(state, &head.user_id, &mut plan).await?;
     }
+    templates::offer_vacancies(
+        state,
+        &head.user_id,
+        &mut plan,
+        prior.as_ref().map(|p| &p["resolved"]),
+    )
+    .await?;
     plan.validate(false)?;
     let previous = prior.as_ref().map(|p| &p["resolved"]);
     let next = Box::pin(inventory::author(state, actor, &mut plan, previous)).await?;
@@ -1231,5 +1248,6 @@ async fn propose(
     result["reply_guidance"] = json!(
         "In one or two short sentences, say what the draft does or what changed and what you still need from the owner, if anything (no tables, agent lists or repeated goal)."
     );
+    templates::skills::guidance(&payload, &mut result);
     Ok(result)
 }

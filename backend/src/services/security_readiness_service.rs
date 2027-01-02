@@ -203,6 +203,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::SPEND_READY,
     super::assistant_workspaces::setup::CREATE_READY,
     super::assistant_workspaces::setup::templates::READY,
+    super::assistant_workspaces::setup::templates::SKILLS_READY,
     super::assistant_workspaces::setup::SETUP_IDS_READY,
     super::assistant_workspaces::setup::templates::SHARE_READY,
     super::assistant_workspaces::setup::cma::create::READY,

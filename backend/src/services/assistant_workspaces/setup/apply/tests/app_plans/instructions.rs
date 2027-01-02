@@ -304,7 +304,7 @@ async fn workspace_role_instructions_are_reviewed_when_a_vacancy_is_filled_later
     let content = json!({"plan":{"name":"Studio","key_prefix":"ST","coordinator":"chief",
         "agents":[{"ref":"chief","kind":"nyxbot","title":"Lead","job":"Coordinate"},
             {"ref":"lead","kind":"specialist","title":"Editor","job":"Edit"},
-            {"ref":"writer","kind":"specialist","title":"Writer","job":"Write copy","instructions":text}],
+            {"ref":"writer","kind":"specialist","title":"Writer","job":"Write copy","instructions":text,"skills":["editing"]}],
         "departments":[{"name":"Design","lead":"lead","agents":["writer"]}]}});
     let preview = template(&f, person, json!({"action":"preview","content":content}))
         .await
@@ -337,6 +337,7 @@ async fn workspace_role_instructions_are_reviewed_when_a_vacancy_is_filled_later
     }
     let open = templates::vacancies(&f.state, &f.owner, WS).await.unwrap();
     assert!(!open.to_string().contains("checklist"));
+    assert!(open[0].get("skills").is_none());
     let request = hire();
     let draft = Box::pin(propose(
         &f.state,
@@ -349,6 +350,10 @@ async fn workspace_role_instructions_are_reviewed_when_a_vacancy_is_filled_later
     let id = proposal_id(&draft);
     let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
     assert_eq!(card["plan"]["agents"][0]["instructions"], text);
+    assert_eq!(
+        card["agents"][0]["role_skills"],
+        json!([{"name":"editing","state":"missing"}])
+    );
     assert_eq!(
         signed(&f, person, id, confirm_hire(&card)).await,
         Err(Error::Conflict)
@@ -381,6 +386,7 @@ async fn workspace_role_instructions_are_reviewed_when_a_vacancy_is_filled_later
     .await
     .unwrap();
     assert_eq!(card["plan"]["agents"][0]["instructions"], text);
+    assert!(card["agents"][0].get("role_skills").is_none());
     assert_eq!(card["confirm_team"], false);
 }
 

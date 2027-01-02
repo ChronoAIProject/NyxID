@@ -3,7 +3,7 @@ pub(crate) mod assignment;
 pub(crate) mod capacity;
 mod card;
 pub(crate) mod notices;
-pub(crate) use card::profile_label;
+pub(crate) use card::{profile_label, published_skills};
 mod config;
 pub(crate) mod credit;
 mod directory;

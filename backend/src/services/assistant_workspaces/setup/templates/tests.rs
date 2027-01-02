@@ -241,6 +241,143 @@ async fn preview_is_stateless_decisions_are_private_and_versions_are_independent
 }
 
 #[tokio::test]
+async fn role_skills_keep_legacy_digests_during_rollout() {
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let mut content = json!(Content::builtin().unwrap());
+    content["plan"]["agents"][1]["skills"] = json!(["editing"]);
+    let replica = security_readiness_service::overlapping_test_replica(&f.state.db).await;
+    security_readiness_service::remove_test_replica_capability(&f.state.db, &replica, SKILLS_READY)
+        .await;
+    let legacy = content.clone();
+    assert!(legacy["plan"]["agents"][1].get("skill_refs").is_none());
+    let digest = canonical_digest(&legacy);
+    let preview = request(
+        &f.state,
+        person,
+        json!({"action":"preview","content":content}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(canonical_digest(&preview["content"]), digest);
+    let saved = save_reviewed(&f.state, person, &preview).await.unwrap();
+    assert_eq!(saved["format"], 1);
+    let draft = request(
+        &f.state,
+        person,
+        json!({"action":"use","template_id":saved["template_id"],"version":1}),
+    )
+    .await
+    .unwrap();
+    let head = store::current(
+        &f.state.db,
+        &f.owner,
+        draft["proposal_id"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, mut payload) = store::open(&f.state, &head, 1).await.unwrap();
+    assert!(
+        payload["resolved"]["agents"][1]
+            .get("role_skills")
+            .is_none()
+    );
+    let mut plan: Plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    restore(&f.state, &mut plan, &payload, &f.owner)
+        .await
+        .unwrap();
+    payload["template"] = legacy;
+    payload["plan"] = json!(plan);
+    assert_eq!(store::digest(&head, &payload), head.digest);
+}
+
+#[tokio::test]
+async fn role_skills_validate_saved_identities_and_require_all_readers() {
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let mut content = json!(Content::builtin().unwrap());
+    content["plan"]["agents"][1]["skills"] = json!(["editing"]);
+    let id = Uuid::new_v4().to_string();
+    for (name, identity, version) in [
+        ("other", id.as_str(), "1.0"),
+        ("editing", "bad", "1.0"),
+        ("editing", id.as_str(), "latest"),
+    ] {
+        content["plan"]["agents"][1]["skill_refs"] =
+            json!([{"name":name,"id":identity,"version":version}]);
+        assert!(
+            request(
+                &f.state,
+                person,
+                json!({"action":"preview","content":content})
+            )
+            .await
+            .is_err()
+        );
+    }
+    content["plan"]["agents"][1]["skill_refs"] =
+        json!([{"name":"editing","id":id,"version":"1.0"}]);
+    let preview = request(
+        &f.state,
+        person,
+        json!({"action":"preview","content":content}),
+    )
+    .await
+    .unwrap();
+    assert!(!preview["findings"].to_string().contains(&id));
+    let saved = save_reviewed(&f.state, person, &preview).await.unwrap();
+    let read = request(
+        &f.state,
+        person,
+        json!({"action":"read","template_id":saved["template_id"]}),
+    )
+    .await
+    .unwrap();
+    for action in [
+        json!({"action":"list"}),
+        json!({"action":"gallery","section":"mine"}),
+    ] {
+        let response = request(&f.state, person, action).await.unwrap();
+        let summary = response["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["template_id"] == saved["template_id"])
+            .unwrap();
+        assert_eq!(summary["format"], 2);
+    }
+    assert_eq!(read["format"], 2);
+    assert_eq!(read["content"], content);
+    let replica = security_readiness_service::overlapping_test_replica(&f.state.db).await;
+    security_readiness_service::remove_test_replica_capability(&f.state.db, &replica, SKILLS_READY)
+        .await;
+    assert_eq!(
+        save_reviewed(&f.state, person, &preview).await,
+        Err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn role_skills_redact_a_flagged_name_once_and_drop_its_identity() {
+    let mut content = Content::builtin().unwrap();
+    let role = &mut content.plan.agents[1];
+    let name = "editing-abcdefghijklmnop";
+    role.skills = vec![name.into()];
+    role.skill_refs = vec![content::SkillRef {
+        name: name.into(),
+        id: Uuid::new_v4().to_string(),
+        version: "1.0".into(),
+    }];
+    let (content, findings) = content.review(true).unwrap();
+    assert_eq!(findings.len(), 1);
+    let preview = json!({"content":content,"findings":findings});
+    assert_eq!(content::decide(&preview, &[0], &[]).unwrap(), content);
+    let clean = content::decide(&preview, &[], &[0]).unwrap();
+    assert_eq!(clean["plan"]["agents"][1]["skills"], json!(["Removed"]));
+    assert!(clean["plan"]["agents"][1].get("skill_refs").is_none());
+}
+
+#[tokio::test]
 async fn full_map_preserves_nested_leads_and_gates_older_readers() {
     let (f, person) = fixture().await;
     let mut value = super::super::tests::plan(&f.chat.agent_id);

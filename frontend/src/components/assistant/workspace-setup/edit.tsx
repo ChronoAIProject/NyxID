@@ -11,9 +11,9 @@ import { SheetTitle } from "@/components/ui/sheet";
 import { PlanIssue, useInventory, type Scope } from "@/hooks/use-workspace-setup";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { z } from "zod";
-import type { Inventory, Plan, PlanAgent, Proposal, templateContent } from "@/schemas/workspace-setup";
+import type { Inventory, Plan, PlanAgent, Proposal, RoleSkill, templateContent } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
-import { failure, kindName, reasonText } from "./labels";
+import { failure, kindName, reasonText, skillLabel } from "./labels";
 import { Problem } from "./common";
 import { WorkspaceAssignment } from "../workspace-assignment";
 import { Modes } from "./review";
@@ -42,7 +42,8 @@ export function RoleInstructions({ agent, update, original }: {
   </>;
 }
 
-export function Additions({ agent, inventory, update, problem: issue }: {
+export function Additions({ agent, inventory, update, problem: issue, roleSkills = [] }: {
+  roleSkills?: RoleSkill[];
   problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
 }) {
@@ -52,7 +53,14 @@ export function Additions({ agent, inventory, update, problem: issue }: {
   const problem = issue === corrected ? undefined : issue;
   const failed = problem?.path.match(/\.services\[(\d+)\]\.endpoint_ids\[(\d+)\]$/);
   const existing = inventory.agents.find(a => agentKey(a) === agentKey(agent))?.existing;
-  const skills = inventory.skills.filter(s => !existing?.skills.some(x => x.id === s.id));
+  const choices = new Map(inventory.skills.map(s => [s.id, { id: s.id, name: s.name, label: s.name + " · " + s.version }]));
+  for (const skill of roleSkills) {
+    if (!skill.id || skill.state === "missing") continue;
+    const ambiguous = roleSkills.some(s => s.name === skill.name && s.id !== skill.id);
+    const label = skillLabel(skill) + (ambiguous ? " · " + skill.id : "");
+    choices.set(skill.id, { id: skill.id, name: skill.name, label });
+  }
+  const skills = [...choices.values()].filter(s => !existing?.skills.some(x => x.id === s.id));
   const machines = inventory.machines.filter(m => !existing?.machines.some(x => x.id === m.id));
   const services = inventory.services.filter(s => !existing?.services.some(x => x.id === s.id));
   const hint = (key: string) => problem && (problem.path.endsWith("." + key) || problem.path.includes("." + key + ".")) && <span role="alert" className="block text-ask">{failure(problem)}</span>;
@@ -115,7 +123,11 @@ export function Additions({ agent, inventory, update, problem: issue }: {
     {missing("skill_ids", skills)}
     {skills.map(s => <Label className={check} key={s.id}>
       <input type="checkbox" checked={agent.skill_ids.includes(s.id)}
-        onChange={() => update({ ...agent, skill_ids: toggle(agent.skill_ids, s.id) })} />{s.name} · {s.version}{hint("skill_ids[" + agent.skill_ids.indexOf(s.id) + "]")}
+        onChange={() => {
+          const ids = toggle(agent.skill_ids, s.id).filter(id => id === s.id || choices.get(id)?.name !== s.name);
+          update({ ...agent, skill_ids: ids });
+        }} />
+      <bdi className="[overflow-wrap:anywhere]">{s.label}</bdi>{hint("skill_ids[" + agent.skill_ids.indexOf(s.id) + "]")}
     </Label>)}
     {!skills.length && t("None")}
   </details>;
@@ -302,7 +314,8 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           {!external && <>
             <Modes value={agent.mode ?? source?.mode ?? resolved?.mode ?? "nyxmode"} choose={mode => update({ ...agent, mode })} />
             {hint(prefix+".mode")}
-            {!source?.organization && <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update} />}
+            {!source?.organization && <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update}
+              roleSkills={card.agents.find(a => a.ref === agent.ref)?.role_skills} />}
           </>}
         </div>
         </TeamFields>
@@ -460,7 +473,10 @@ export function TemplateFields({ content, pending, save }: {
             <option value="connected">{t("Needs a computer")}</option>
           </NativeSelect></Label>
           <Lines label={t("What this role needs")} value={role.needs} change={needs => update({ needs })} />
-          <Lines label={t("Public skill names")} value={role.skills} change={skills => update({ skills })} />
+          <Lines label={t("Public skill names")} value={role.skills} change={skills => {
+            const refs = role.skill_refs?.filter(s => skills.includes(s.name));
+            update({ skills, skill_refs: refs?.length ? refs : undefined });
+          }} />
           <Label className="block">{t("Model preference")}<NativeSelect className={field} value={role.model_wish ?? ""}
             onChange={e => update({ model_wish: e.target.value || undefined })}>
             <option value="">{t("None")}</option>

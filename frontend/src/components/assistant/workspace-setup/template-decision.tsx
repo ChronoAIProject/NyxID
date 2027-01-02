@@ -154,7 +154,10 @@ export function TemplatePreview({ content }: { content: z.infer<typeof templateC
       {plan.agents.map(a => <div key={a.ref}>
         <p className="type-body-strong">{[a.ref, a.title, a.name, a.kind === "nyxbot" && "NyxBot", a.kind === "connected" && t("Needs a computer")].filter(Boolean).join(" · ")}</p>
         <p dir="auto">{a.job}</p><p dir="auto">{a.instructions}</p>
-        <p>{[...a.needs, a.model_wish, ...a.skills].filter(Boolean).join(" · ")}</p>
+        <p>{[...a.needs, a.model_wish, ...a.skills.filter(name => !a.skill_refs?.some(s => s.name === name))].filter(Boolean).join(" · ")}</p>
+        {a.skill_refs?.map(s => <p key={s.id} className="[overflow-wrap:anywhere]">
+          <bdi>{s.name}</bdi> · {s.version} · <bdi dir="ltr">{s.id}</bdi>
+        </p>)}
       </div>)}
     </div>
   </>;

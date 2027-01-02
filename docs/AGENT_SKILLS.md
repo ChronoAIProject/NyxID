@@ -102,7 +102,7 @@ response remains within `MAX_ARCHIVE`; failures carry stable status/reason only.
 Raw JSON/error bodies, author fields and private/sharing metadata are never
 logged or forwarded. Deserialization and stored projections use field allowlists.
 Version lists consume only `version`; public name search consumes only `guid`
-and `name`. Name resolution selects one unambiguous GUID; exact-version detail
+and `name`. Admin name resolution requires one unambiguous GUID. Detail
 reads verify the requested literal version.
 
 The reader locally permits only GET on these exact shapes:
@@ -124,6 +124,15 @@ identity/name/email is discarded. Reconcile outcomes and curator review are
 specified only in the catalog contract. This display-only anonymous lane grants
 no tool access and does not change `ornn_operation_allowed`, `OwnerReader` or
 runtime `BoundSkillReader` authority.
+
+Workspace template review can use the anonymous reader to suggest up
+to five distinct public GUIDs for an exact role skill name. It checks
+the latest literal version of each match and shows only the catalog's
+publisher kind and permitted label. A person's name stays private.
+Only the signed-in owner may select a suggestion from the preceding
+review. Selection and saved identities use the acting person's skill
+reader to verify the version, package hash and dependencies. The review
+seals the resulting pins for [workspace setup](API.md#workspace-setup-proposals).
 
 ## Organization specialists in Workspaces
 

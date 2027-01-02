@@ -1838,6 +1838,7 @@ async fn private_nyxbot_hires_with_one_draft_and_one_signed_click() {
 
 mod coordinator;
 mod instructions;
+mod role_skills;
 
 async fn template(f: &fixtures::Fixture, person: Person, args: Value) -> Result<Value> {
     let action = serde_json::from_value(args).unwrap();

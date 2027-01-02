@@ -34,7 +34,7 @@ function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) 
           <HireTools value={agent.tools ?? "off"} choose={tools => update({ ...agent, tools })} />
         </>}
         <RoleInstructions agent={agent} update={update} original={card.agents[i]?.template_instructions} />
-        {agent.kind === "new_specialist" && inventory.data && <Additions agent={agent} inventory={inventory.data} update={update} />}
+        {agent.kind === "new_specialist" && inventory.data && <Additions agent={agent} inventory={inventory.data} update={update} roleSkills={card.agents[i]?.role_skills} />}
       </fieldset>;
     })}
     {change.error && <Problem error={change.error} />}

@@ -1937,6 +1937,25 @@ the full text and can edit or clear it before confirming access. Leave
 text over 8,000 characters unapplied and offer it in the editor for
 shortening. Vacancies saved without text have no default.
 
+For the owner's own published skills, keep the GUID and exact version
+beside the skill name in `skill_refs`. Scan the name as free text and
+validate the other two fields as literals. Sharing and copying retain
+these references. Require `assistant:workspace-role-skills-v1` on every
+serving replica before saving references or using the new choices.
+
+When a vacant role becomes a new specialist with no submitted skill IDs,
+verify the saved identities and prefer the person's own pinned versions.
+This also applies to a later chat hire that matches a saved vacancy by
+role, job and department or coordinator position. App plans keep their
+existing inventory choices.
+Show the selections before confirmation. The existing limit of 16 personal
+pins applies in role order. Show any remaining skills as unselected.
+Existing agents keep their current skills unless the owner adds and
+confirms a selection. A name alone can offer up to five exact public
+matches. NyxBot explains that the person can choose on the card or proceed
+without them. Only a signed-in edit can select a suggestion, at the
+version shown for this role in the previous review.
+
 All agent choices, services, machine access and sharing decisions belong
 to the person in ordinary setup. Changing or deleting a template never
 changes the resulting drafts or workspaces.

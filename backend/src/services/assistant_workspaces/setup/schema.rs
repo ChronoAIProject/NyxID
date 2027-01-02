@@ -54,6 +54,8 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     // Set only from a sealed template snapshot, never by the client.
     #[serde(skip)]
     pub open: bool,
+    #[serde(skip)]
+    pub role_skills: super::templates::skills::RoleSkills,
     #[serde(rename = "ref")]
     pub reference: String,
     pub kind: Kind,

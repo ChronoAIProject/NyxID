@@ -20,6 +20,19 @@ use std::{
     io::{Cursor, Read},
 };
 
+#[derive(Clone)]
+pub(crate) struct Reader<'a> {
+    pub(crate) state: &'a crate::AppState,
+    pub(crate) person: &'a str,
+    pub(crate) thread_key: Option<&'a str>,
+    pub(crate) scopes: Option<&'a crate::models::agent_operation_scope::OperationScopes>,
+    pub(crate) chat:
+        Option<std::sync::Arc<super::assistant_acknowledgement_service::ChatAuthority>>,
+}
+
+pub(crate) struct CardReader<'a>(pub(crate) &'a Reader<'a>);
+
+pub(crate) const MAX_PERSONAL_SKILLS: usize = 16;
 pub const MAX_ARCHIVE: usize = 4 * 1024 * 1024;
 const MAX_EXPANDED: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 256;
@@ -752,7 +765,7 @@ pub(crate) fn line(s: &str, max: usize) -> String {
 }
 
 pub fn validate(selection: &Selection) -> AppResult<()> {
-    if selection.expected_revision < 0 || selection.skills.len() > 16 {
+    if selection.expected_revision < 0 || selection.skills.len() > MAX_PERSONAL_SKILLS {
         return Err(invalid(
             "At most 16 skills and a nonnegative revision are required",
         ));

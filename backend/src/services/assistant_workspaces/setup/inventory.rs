@@ -29,6 +29,7 @@ struct Inventory {
     keys: BTreeMap<String, PersonalKey>,
     machines: BTreeMap<String, Value>,
     skills: BTreeMap<String, SkillReference>,
+    ambiguous: HashSet<String>,
     services: Services,
     models: BTreeMap<String, Value>,
     partial: bool,
@@ -476,6 +477,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         keys: connected(db, owner).await?,
         services,
         skills,
+        ambiguous,
         machines,
         partial,
         organizations,
@@ -930,9 +932,11 @@ async fn resolve_agent(
     let mut pins = vec![];
     for (j, id) in a.skill_ids.iter().enumerate() {
         let field = format!("skill_ids[{j}]");
-        let pin = inv
-            .skills
+        let pin = a
+            .role_skills
+            .pins
             .get(id)
+            .or_else(|| inv.skills.get(id))
             .ok_or_else(|| bad(&field, "unknown_skill"))?;
         if agent.skills.iter().any(|p| p.skill_id == *id) {
             return Err(bad(&field, "already_granted"));
@@ -1090,6 +1094,15 @@ pub(super) async fn author(
         );
     }
     normalize(&state.db, plan, &inv.services).await?;
+    Box::pin(templates::skills::prepare(
+        state,
+        actor,
+        plan,
+        previous,
+        &inv.skills,
+        &inv.ambiguous,
+    ))
+    .await?;
     resolve_inner(state, actor, plan, &inv, Resolution::Draft(previous)).await
 }
 
@@ -1299,6 +1312,9 @@ async fn resolve_inner(
             } else {
                 resolved["department"] = target["departments"][index].clone();
             }
+        }
+        if !agent.role_skills.review.is_empty() && resolved.is_object() {
+            resolved["role_skills"] = json!(agent.role_skills.review);
         }
         agents.push(resolved);
         revisions.push(revision);

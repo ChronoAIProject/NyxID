@@ -401,8 +401,9 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
-            let plan: Plan =
+            let mut plan: Plan =
                 serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Invalid)?;
+            templates::skills::restore(&mut plan, &payload["resolved"])?;
             templates::review_ready(state, &plan, &old.user_id).await?;
             if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.

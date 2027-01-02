@@ -9,11 +9,22 @@ use zeroize::Zeroizing;
 pub(super) const BUILTIN: &str = "engineering";
 pub(super) const MAX_TEMPLATES: u64 = 100;
 
+fn format(content: &Value) -> u8 {
+    if content["plan"]["agents"]
+        .as_array()
+        .is_some_and(|roles| roles.iter().any(|r| r.get("skill_refs").is_some()))
+    {
+        2
+    } else {
+        1
+    }
+}
+
 pub(super) fn summary(id: &str, version: i64, content: &Value) -> Result<Value> {
     let plan = &content["plan"];
     let roles = plan["agents"].as_array().ok_or(Error::Unavailable)?;
     Ok(
-        json!({"template_id":id,"version":version,"name":plan["name"],"purpose":content["purpose"],
+        json!({"template_id":id,"version":version,"format":format(content),"name":plan["name"],"purpose":content["purpose"],
         "roles":roles.len(),"computers":roles.iter().filter(|r| r["kind"]=="connected").count(),
         "departments":plan["departments"].as_array().ok_or(Error::Unavailable)?.len()}),
     )
@@ -170,6 +181,9 @@ pub(super) async fn change(
     }
     let actor = Actor::Human(person);
     let owner = actor.owner();
+    if content.is_some_and(|c| format(c) == 2) {
+        security_readiness_service::require_serving(&state.db, SKILLS_READY).await?;
+    }
     let row = match content {
         Some(value) => Some(seal(state, &owner, id, version + 1, "template", value).await?),
         None if version > 0 => None,
@@ -284,9 +298,10 @@ pub(in crate::services::assistant_workspaces::setup) async fn vacancies(
 ) -> Result<Value> {
     let mut roles = vec![];
     for (_, mut role) in open_positions(state, owner, ws).await? {
-        role.as_object_mut()
-            .ok_or(Error::Unavailable)?
-            .remove("instructions");
+        let fields = role.as_object_mut().ok_or(Error::Unavailable)?;
+        for field in ["instructions", "skills", "skill_refs"] {
+            fields.remove(field);
+        }
         roles.push(role);
     }
     Ok(Value::Array(roles))
@@ -316,22 +331,44 @@ pub(in crate::services::assistant_workspaces::setup) async fn offer_vacancies(
     state: &AppState,
     owner: &str,
     plan: &mut Plan,
+    previous: Option<&Value>,
 ) -> Result<()> {
     let Some(ws) = &plan.workspace_id else {
         return Ok(());
     };
+    let reviewed = |agent: &schema::Agent| {
+        previous.is_none_or(|v| {
+            v["agents"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["ref"] == agent.reference && row["role_skills"].is_array())
+            })
+        })
+    };
+    if !plan.agents.iter().any(reviewed) {
+        return Ok(());
+    }
     if !visible(&state.db, owner).await {
         return Ok(());
     }
     let roles = open_positions(state, owner, ws).await?;
     for agent in &mut plan.agents {
         if agent.kind == schema::Kind::NewSpecialist
-            && agent.instructions.is_none()
+            && reviewed(agent)
             && let Some((_, role)) = roles
                 .iter()
                 .find(|(_, role)| fills(role, agent, agent.reference == plan.coordinator))
         {
-            offer_instructions(agent, role["instructions"].as_str());
+            if previous.is_none() && agent.instructions.is_none() {
+                offer_instructions(agent, role["instructions"].as_str());
+            }
+            if let Some(names) = role.get("skills") {
+                agent.role_skills.names =
+                    serde_json::from_value(names.clone()).map_err(|_| Error::Unavailable)?;
+                if let Some(refs) = role.get("skill_refs") {
+                    agent.role_skills.refs =
+                        serde_json::from_value(refs.clone()).map_err(|_| Error::Unavailable)?;
+                }
+            }
         }
     }
     Ok(())
@@ -422,14 +459,25 @@ pub(in crate::services::assistant_workspaces::setup) async fn snapshot(
         .as_array()
         .ok_or(Error::Changed)?;
     for role in roles.as_array_mut().ok_or(Error::Changed)? {
-        if role["can_create_specialist"] == true
-            && let Some(text) = source
-                .iter()
-                .find(|a| a["ref"] == role["ref"])
-                .and_then(|a| a["instructions"].as_str())
-                .filter(|s| !s.is_empty())
-        {
+        if role["can_create_specialist"] != true {
+            continue;
+        }
+        let original = source
+            .iter()
+            .find(|a| a["ref"] == role["ref"])
+            .ok_or(Error::Changed)?;
+        if let Some(text) = original["instructions"].as_str().filter(|s| !s.is_empty()) {
             role["instructions"] = json!(text);
+        }
+        if plan
+            .agents
+            .iter()
+            .any(|a| role["ref"] == a.reference && !a.role_skills.review.is_empty())
+        {
+            role["skills"] = original["skills"].clone();
+            if let Some(refs) = original.get("skill_refs") {
+                role["skill_refs"] = refs.clone();
+            }
         }
     }
     let row = seal(state, owner, ws, 1, "vacancies", &roles).await?;

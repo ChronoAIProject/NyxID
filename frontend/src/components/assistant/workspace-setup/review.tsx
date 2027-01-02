@@ -13,7 +13,7 @@ import { tools, type PlanAgent, type Proposal, type ResolvedAgent } from "@/sche
 import { AssistantButton as Button } from "../ui/button";
 import { DecisionButton } from "../workspace-decision-button";
 import { Avatar } from "../workspace-map/team";
-import { kindName, payerName } from "./labels";
+import { kindName, payerName, skillLabel } from "./labels";
 import { WorkspaceAssignment } from "../workspace-assignment";
 import { Blocked } from "./common";
 
@@ -44,6 +44,29 @@ function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string
       <p className="type-secondary text-muted-foreground">{label}</p>{children}
     </div>
   </div>;
+}
+
+function RoleSkills({ card, agent }: { card: Proposal; agent: ResolvedAgent }) {
+  const skills = agent.role_skills;
+  if (!skills?.length) return null;
+  const title = card.template?.plan.agents.find(a => a.ref === agent.ref)?.title ?? agent.name;
+  const states = { selected: t("Selected"), suggested: t("Suggested"), not_selected: t("Not selected"), missing: t("Missing") };
+  const available = new Set([...agent.existing.skills, ...agent.added.skills].filter(s => !s.disabled).map(s => s.id));
+  const without = new Set(skills.map(s => s.name));
+  for (const skill of skills) {
+    if (skill.state === "selected" || (skill.id && available.has(skill.id))) without.delete(skill.name);
+  }
+  return <section className="space-y-1 type-secondary [overflow-wrap:anywhere]">
+    <h4 className="type-secondary-emphasis text-foreground">{t("Role skills")} · <bdi>{title}</bdi></h4>
+    {skills.map(skill => <p key={skill.id ?? skill.name}>
+      <bdi>{skillLabel(skill)}</bdi> · {states[skill.state]}
+      {skill.id && skills.some(s => s.name === skill.name && s.id !== skill.id) && <> · <bdi dir="ltr">{skill.id}</bdi></>}
+    </p>)}
+    {skills.some(s => s.state === "suggested") && <p>{t("Only you can select a suggestion in Additional access.")}</p>}
+    {!agent.open && without.size > 0 && <p className="text-ask">{t("{{role}} will start without {{skills}}.", {
+      role: title, skills: [...without].join(", "),
+    })}</p>}
+  </section>;
 }
 
 function Grants({ access, title, selectedSkillIds }: {
@@ -177,6 +200,7 @@ export function TeamAccess({ card, owner, confirm, pending, review }: {
             : agent.owner.name ? t("Another member ({{name}})", { name: agent.owner.name }) : t("Another member")}
         </p>}
         <AgentDetails agent={agent} instructions={planned.instructions} />
+        <RoleSkills card={card} agent={agent} />
         {agent.appointment && <>
           <p className="type-body-strong text-foreground">{agent.appointment.replaces
             ? t("{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.", {
@@ -238,6 +262,7 @@ export function Review({ scope, card, agent, submit, edit, pending, error }: {
     <SheetTitle>{t("Open role")} · <bdi>{role.title}</bdi></SheetTitle>
     <p className="my-3 type-body">{role.job}</p>
     <p className="type-secondary">{role.needs.join(" · ")}</p>
+    <RoleSkills card={card} agent={agent} />
     {submit && edit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
   </>;
   return <>
@@ -247,6 +272,7 @@ export function Review({ scope, card, agent, submit, edit, pending, error }: {
     </SheetTitle>
     {agent.sharing && <h3 className="mt-3 type-secondary-emphasis">{t("Workspace description")}</h3>}
     <div className="my-3 space-y-2"><AgentDetails agent={agent} instructions={planned.instructions} /></div>
+    <RoleSkills card={card} agent={agent} />
     {!agent.ready && <Blocked agent={agent} />}
     {agent.kind === "cma" ? <div className="space-y-3 type-body">
       {agent.cma_preset && <CmaTerms preset={agent.cma_preset} />}

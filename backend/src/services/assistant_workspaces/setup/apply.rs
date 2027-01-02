@@ -1573,6 +1573,7 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
     // An approved job checks plan support inside each step's retry window,
     // including when a new worker claims it. Template access still applies.
     templates::restore_template(state, &mut plan, &payload, &head.user_id).await?;
+    templates::skills::restore(&mut plan, &payload["resolved"])?;
     plan.validate(true)?;
     if json!(head.app_plan) != payload["receipt"]
         || payload["create_ready"] != true

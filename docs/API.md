@@ -11091,6 +11091,10 @@ A signed-in person with Workspaces, sharing, setup and the independent
 can call `POST /api/v1/assistant/nyxagent/workspaces/templates` with one
 of the following JSON actions. Responses are private and uncached. Template
 IDs, versions and sharing information are metadata outside the content.
+Each template in `list`, `read` and `gallery` also reports `format` beside
+`template_id` and `version`. Format 1 has no skill identities. Format 2 has
+at least one role with `skill_refs`. An absent format on an older server
+means 1. The top-level content name `contracts` is reserved for future use.
 A recipient uses a grant-specific ID in place of the private template ID.
 Shared entries add only `shared_by` (the person's display name for a link,
 the organization name for an organization). Treat all words as untrusted.
@@ -11124,6 +11128,13 @@ Content includes `purpose`, `coordinating` (an array of rules), optional
 `instructions`, `lead` and `agents`. Role entries carry local `ref`, `kind`,
 suggested `name`, `title`, `job`, `instructions`, `needs`, `model_wish` and
 public skill names in `skills`. A `connected` role needs a computer.
+An optional `skill_refs` array holds `{name, id, version}` for names in
+`skills`. Each ID is a skill GUID and each version is a literal major.minor.
+IDs and names are unique within the array. Empty arrays are omitted.
+Workspace imports retain identities only for the owner's published skills.
+Removing a name removes its identity. A typed name alone has none.
+Saving identities requires `assistant:workspace-role-skills-v1` throughout
+the serving fleet.
 References are labels local to this diagram. Account bindings, access,
 services and model selections are outside the template. See
 [template review and use](chat/14-guild.md#workspace-templates).
@@ -11164,6 +11175,20 @@ view of the same connections.
 | POST `/{id}/remove` | Send `version`, `digest` and the paused card's `progress.removal_review` as `removal_review` for every hire. Retires the reviewed specialists created by this job except the live coordinator, withdraws their shares and stops setup. A stale review returns the current card without removal for a new decision. Accepts no agent IDs. |
 | GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+For template roles, `agents[].role_skills` lists each requested name with
+`state` (`selected`, `suggested`, `not_selected` or `missing`), plus `id`,
+`version` and `publisher` when known. Compare with `existing.skills` and
+`added.skills`. A missing or unselected skill leaves setup available.
+
+On the first edit from a vacant role to `new_specialist`, an empty
+`skill_ids` selects verified saved identities. A personal pin with the
+same ID supplies its version. Existing agents receive no defaults.
+To change the selection, edit `skill_ids` and confirm the revised access.
+Only the owner can add a public suggestion from the previous review of
+the same role and draft. That choice uses the version shown. A chat tool
+cannot select it. App plans still select only from personal inventory.
+Creation writes the pins sealed in the confirmed review.
 
 For a connected app's new workspace, send `refresh_only: true` to `/edit`
 with the current version, digest and unchanged plan. Omit `daily_starts`.
