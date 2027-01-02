@@ -108,7 +108,7 @@ async fn a_link_can_offer_a_new_connection_without_preselecting_it() {
 }
 
 #[tokio::test]
-async fn a_disabled_personal_connection_keeps_its_id_and_stays_unavailable() {
+async fn a_disabled_catalog_connection_keeps_its_id_and_stays_unavailable() {
     let f = Fixture::new().await;
     let id = f.default_connection().await;
     let db = &f.state.db;
@@ -129,6 +129,43 @@ async fn a_disabled_personal_connection_keeps_its_id_and_stays_unavailable() {
     );
     assert_eq!(
         rows.count_documents(doc! {"_id":id,"is_active":false})
+            .await
+            .unwrap(),
+        1
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disabled_custom_connection_keeps_its_slug_beside_a_new_platform_connection() {
+    let f = Fixture::new().await;
+    let custom = f.connection(&f.owner, "autoplatform", None).await;
+    let db = &f.state.db;
+    let rows = db.collection::<Document>(user_service::COLLECTION_NAME);
+    rows.update_one(
+        doc! {"_id":&custom},
+        doc! {"$set":{"is_active":false,"created_at":mongodb::bson::DateTime::from_millis(0)}},
+    )
+    .await
+    .unwrap();
+
+    let (status, review) = f.propose(&["autoplatform"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let platform = rows
+        .find_one(doc! {"user_id":&f.owner,"slug":"autoplatform","is_active":true})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(platform.get_str("catalog_service_id").is_ok());
+    assert_eq!(review["services"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        review["services"][0]["id"],
+        platform.get_str("_id").unwrap()
+    );
+    assert!(f.grant().await.is_none());
+    assert_eq!(f.propose(&[&custom]).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        rows.count_documents(doc! {"_id":custom,"slug":"autoplatform","is_active":false})
             .await
             .unwrap(),
         1

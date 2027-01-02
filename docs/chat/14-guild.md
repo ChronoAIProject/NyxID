@@ -832,8 +832,12 @@ Its registration must support all five caller scopes and key renewal.
 The browser checks the same serving requirements as the exchange.
 Read sorted `sandbox_creation_services` from the owner's CMA quota for every
 parent, including existing Sandboxes. Match exact IDs, personal and organization
-slugs, then unique catalog aliases. Unknown, disabled, inaccessible or missing
-requirements block approval. Sign the app, owner session, deployment, parent,
+slugs, then unique catalog aliases. If a required connection is missing when
+the owner opens the form or a waiting job with a browser session cookie,
+NyxID connects eligible personal platform services and checks the list once
+more. Any requirement that still lacks an active, accessible connection
+blocks approval. Bearer requests, confirmation and background work use
+existing connections only. Sign the app, owner session, deployment, parent,
 mapping, sorted connection IDs and grant version. Read them again on press.
 A change requires another review. The union preserves earlier explicit grants
 and their expiry. This is separate from the timed workspace permission.
