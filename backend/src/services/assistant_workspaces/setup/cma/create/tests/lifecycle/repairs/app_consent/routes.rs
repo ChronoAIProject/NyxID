@@ -45,8 +45,10 @@ async fn allowing_a_waiting_workspace_job_sends_the_access_request() {
     let (t, cookie) = browser_case().await;
     t.refuse_credentials(409, true, 1).await;
     let id = Box::pin(t.submit_existing()).await;
-    t.enable_consent().await;
-    let view = get(&t.state, t.p, &id, false).await.unwrap();
+    t.register_caller().await;
+    t.require(json!(["cma"]));
+    let view = open_review(&t.state, t.p, &id).await.unwrap();
+    assert_eq!(view["consent"]["services"][0]["slug"], "cma");
     assert_eq!(view["action"], "allow");
     let resumed = post_cma_consent(
         &t.state,
@@ -71,7 +73,8 @@ async fn allowing_from_the_waiting_sandbox_panel_sends_the_access_request() {
     t.tick(&id).await;
     let row = t.creation_row(&id).await;
     assert!(row.waiting_for_cma_credentials);
-    t.enable_consent().await;
+    t.register_caller().await;
+    t.require(json!(["cma"]));
     let route = format!("sandboxes/{}/consent", row.sandbox_ref_id);
     let mut body = json!({"generation":row.sandbox_generation});
     let review = post_cma_consent(
@@ -83,6 +86,7 @@ async fn allowing_from_the_waiting_sandbox_panel_sends_the_access_request() {
         None,
     )
     .await;
+    assert_eq!(review["services"][0]["slug"], "cma");
     body["review"] = review["review"].clone();
     post_cma_consent(
         &t.state,

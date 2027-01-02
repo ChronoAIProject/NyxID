@@ -577,6 +577,8 @@ link in full. It [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
 for the signed-in person. NyxID checks an exact connection ID first,
 then a personal slug, a shared organization slug and finally a catalog
 slug with one matching connection. A disabled direct match blocks fallback.
+If a name is missing during review, NyxID connects eligible personal platform
+services for the signed-in person and checks the list once more.
 For an unknown or inaccessible service, the page links to Services and says
 “This link names a service that is not available to you.”
 
