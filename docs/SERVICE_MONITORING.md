@@ -451,8 +451,8 @@ keeps for reuse. Read both beside the resident set size: growth in `retained`
 is not a leak. Other platforms export no such series.
 
 **NyxAgent phase timing.** The private listener exports the classic histogram
-`nyxid_assistant_phase_seconds{phase}` with the 86 fixed phases below. Each
-process starts at zero and exports 1,720 samples, including cumulative buckets
+`nyxid_assistant_phase_seconds{phase}` with the 88 fixed phases below. Each
+process starts at zero and exports 1,760 samples, including cumulative buckets
 with inclusive bounds of 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5,
 1, 2, 3, 4, 5, 10, 30, 60 and `+Inf` seconds, plus `_sum` and `_count`.
 Labels carry no model, user, turn or content. Check scrape coverage per replica.
@@ -470,6 +470,7 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `engine_execution` | Inner engine execution, including preparation, dispatch attempts, stream handling and continuation work. |
 | `engine_context`, `engine_notes`, `engine_guidance`, `engine_input` | Consecutive preparation steps: model and context, team and channel notes, instruction construction, then session, attachments and initial request preparation. |
 | `engine_stream` | Accepted engine headers through stream consumption, before any reconnect or final bookkeeping. Includes remote work. |
+| `mcp_initialize` | Authenticated NyxAgent thread handshake, including the key and binding checks. May also occur on a credential recheck outside a turn. |
 | `mcp_list`, `mcp_call` | One authenticated assistant MCP POST for tool discovery or invocation, including body, auth and session through response construction. Counts discovery even without tool execution. |
 | `mcp_auth`, `mcp_session` | Authentication and session resolution for both MCP methods. |
 | `mcp_catalog`, `mcp_grants` | Operation catalog load and its nested owner grants and providers. |
@@ -499,6 +500,7 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `billing_entitlements`, `billing_rates`, `billing_period`, `billing_tax` | Lago entitlement call, layer estimation, enrolled usage period check and tax freshness check. Cache hits count when the check runs. |
 | `billing_wallet_wait`, `billing_funding_prepare`, `billing_retry` | Local wallet queue acquisition, benefit and session preparation before each transaction, and outer retry budget or driver backoff. Driver backoff also belongs to `funding_transaction`. |
 | `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
+| `model_complete` | Completion of the model observation inside the SSE relay, before billing settlement. |
 | `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
 
 For successful direct model calls, follow `model_route`, `model_request_prepare`,
@@ -582,27 +584,27 @@ only to the existing metrics. Scrapes read process counters from memory.
 The background family adds at most 704 series, with no collection or outcome
 label.
 
-For the original command families there are at most 440 command combinations (17 samples each) and 2,164 fixed
+For the original command families there are at most 440 command combinations (17 samples each) and 2,254 fixed
 samples. Time buckets in milliseconds are 1, 2, 5, 10, 15, 25, 50, 100, 200,
 500, 1000, 2500 and 5000, exported in seconds. Command count buckets are 0,
 1, 2, 4, 8, 16, 32, 64, 128, 256 and 512. All include `+Inf`.
 
-The 71 MongoDB phase labels match the wall clocks except for
+The 74 MongoDB phase labels match the wall clocks except for
 `turn_total`, `first_event`, `engine_accepted`, `first_text`, `accepted_to_text`,
 `text_to_terminal`, `engine_text`, `engine_output_write`, `model_admission_other`,
 `model_http_headers`, `model_send_other`, `model_output`, `model_text`,
-`model_output_write` and `model_text_relay`. A measured interval without
+and `model_text_relay`. A measured interval without
 commands contributes zero. No sample is emitted for a skipped interval.
 Admission, successful headers and their model breakdown use the qualifying
 milestones above. Other scoped work records elapsed time on exit, including
-early errors and cancellation. MCP assistant attribution starts only after
-ordinary chat authentication succeeds. Public and unrelated requests do
+early errors and cancellation. MCP attribution requires verified thread initialization or successful
+ordinary chat authentication. Public and unrelated requests do
 not enter the discovery scope. Special report-only lists skip catalog stages.
 Repeated model resolution and guard operations accumulate per qualifying
 exchange. MCP catalog passes and spec lookups are individual samples.
 
 For an isolated completed ordinary chat, compare command sums for
-`turn_auth`, `turn_admission`, `turn_worker`, `mcp_list`, `mcp_call`,
+`turn_auth`, `turn_admission`, `turn_worker`, `mcp_initialize`, `mcp_list`, `mcp_call`,
 `model_auth`, `model_to_headers`, `model_accept` and `model_relay` across
 replicas. Check sample counts against the trace first. Do not include
 their children again. This covers the instrumented tasks, not a global

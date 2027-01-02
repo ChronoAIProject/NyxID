@@ -121,6 +121,8 @@ macro_rules! phases {
     };
 }
 phases!(
+    mcp_initialize,
+    model_complete,
     turn_queue,
     engine_attempt,
     engine_outcome,
@@ -168,6 +170,7 @@ phases!(
     execution_permission,
     model_accept,
     model_relay,
+    model_output_write,
     model_settle,
     turn_worker,
     engine_headers,

@@ -1212,6 +1212,19 @@ async fn chat_discovery_metrics_exclude_invalid_keys_and_non_chat_requests() {
     let ordinary = ordinary_key(&f, &connection.id).await;
     let router = super::super::curation_tests::router(&f.state);
     for key in ["invalid", ordinary.as_str(), chat.as_str()] {
+        let init = axum::http::Request::post("/mcp")
+            .header("x-api-key", key)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"clientInfo":{"name":"nyxagent","version":"0.1.0"},"protocolVersion":"2025-11-25","capabilities":{}}}"#,
+            ))
+            .unwrap();
+        let response = router.clone().oneshot(init).await.unwrap();
+        if key == "invalid" {
+            assert!(response.status().is_client_error());
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+        }
         let request = axum::http::Request::post("/mcp")
             .header("x-api-key", key)
             .header("content-type", "application/json")
@@ -1233,6 +1246,7 @@ async fn chat_discovery_metrics_exclude_invalid_keys_and_non_chat_requests() {
         let scrape = metrics::render(&f.state.jobs, false);
         let count = if key == chat.as_str() { 1 } else { 0 };
         for phase in [
+            "mcp_initialize",
             "mcp_list",
             "mcp_auth",
             "mcp_session",
@@ -1251,7 +1265,7 @@ async fn chat_discovery_metrics_exclude_invalid_keys_and_non_chat_requests() {
         }
         assert!(!scrape.contains(chat.as_str()));
         if count == 1 {
-            for phase in ["mcp_auth", "mcp_catalog", "mcp_list"] {
+            for phase in ["mcp_initialize", "mcp_auth", "mcp_catalog", "mcp_list"] {
                 let label =
                     format!(r#"nyxid_assistant_phase_mongodb_commands_sum{{phase="{phase}"}} "#);
                 assert!(

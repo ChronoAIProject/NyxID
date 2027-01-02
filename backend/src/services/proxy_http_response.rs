@@ -137,6 +137,10 @@ async fn relay_response_inner(
                 let _relay = jobs
                     .as_ref()
                     .map(|jobs| super::job_health::assistant::interval!(jobs, model_relay));
+                let completion_timer = || {
+                    jobs.as_ref()
+                        .map(|jobs| super::job_health::assistant::interval!(jobs, model_complete))
+                };
                 let metered_relay = jobs.as_ref().filter(|_| stream_metered.is_enabled());
                 let settlement_timer = || {
                     metered_relay
@@ -167,6 +171,7 @@ async fn relay_response_inner(
                         Err(_) => {
                             if let Some(model_request) = &model_request {
                                 let _ = model_request.fault("consumer_cancelled", false).await;
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("client_disconnect");
@@ -227,11 +232,13 @@ async fn relay_response_inner(
                                     if let (Some(metrics), Some(at)) = (&model_metrics, received) {
                                         metrics.model_output.observe(at.duration_since(headers_at));
                                     }
-                                    let write = std::time::Instant::now();
+                                    let _write = jobs.as_ref().map(|jobs| {
+                                        super::job_health::assistant::interval!(
+                                            jobs,
+                                            model_output_write
+                                        )
+                                    });
                                     let _ = request.first_output().await;
-                                    if let Some(metrics) = &model_metrics {
-                                        metrics.model_output_write.observe(write.elapsed());
-                                    }
                                 }
                                 if observer.framing_invalid() && !framing_fault_recorded {
                                     let _ = request.fault("unknown", false).await;
@@ -245,6 +252,7 @@ async fn relay_response_inner(
                             if tx.send(Ok(bytes)).await.is_err() {
                                 if let Some(model_request) = &model_request {
                                     let _ = model_request.fault("consumer_cancelled", false).await;
+                                    let _complete = completion_timer();
                                     let _ = model_request.complete().await;
                                 }
                                 exchange_diagnostics.finish("client_disconnect");
@@ -284,6 +292,7 @@ async fn relay_response_inner(
                             {
                                 let (kind, attributable) = observer.transport_fault();
                                 let _ = model_request.fault(kind, attributable).await;
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("body_error");
@@ -333,6 +342,7 @@ async fn relay_response_inner(
                                 let _ = model_request.fault(kind, kind != "unknown").await;
                             }
                             if let Some(model_request) = &model_request {
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("completed");
@@ -367,6 +377,7 @@ async fn relay_response_inner(
                             {
                                 let (kind, attributable) = observer.transport_fault();
                                 let _ = model_request.fault(kind, attributable).await;
+                                let _complete = completion_timer();
                                 let _ = model_request.complete().await;
                             }
                             exchange_diagnostics.finish("upstream_error");

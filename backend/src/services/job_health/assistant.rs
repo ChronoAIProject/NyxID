@@ -34,6 +34,8 @@ impl Timer {
 }
 
 phases!(
+    mcp_initialize,
+    model_complete,
     turn_queue,
     engine_attempt,
     engine_outcome,

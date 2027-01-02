@@ -2437,6 +2437,10 @@ async fn mcp_post_inner(
     {
         Ok(McpAuthentication::Ordinary(a)) => *a,
         Ok(McpAuthentication::ThreadInitialize) => {
+            // This authenticated thread probe returns before ordinary chat
+            // classification. It can also run independently on key renewal.
+            let mut handshake = interval!(state.jobs, mcp_initialize);
+            handshake.include_scope_start(start);
             return initialize_response(&state, &request, None);
         }
         Ok(McpAuthentication::Public(a)) => {
