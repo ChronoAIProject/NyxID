@@ -313,6 +313,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_resources" => {
             roundtrip::<crate::models::assistant_resource::AssistantResource>(row)
         }
+        "assistant_service_execution" if row.contains_key("source") => {
+            roundtrip::<crate::models::assistant_notification::AssistantNotification>(row)
+        }
         "assistant_service_execution" => roundtrip::<ServiceExecution>(row),
         "assistant_settings" => {
             roundtrip::<crate::models::assistant_settings::AssistantSettings>(row)
@@ -400,6 +403,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "browser_sso_grants" => roundtrip::<crate::services::browser_sso_provider::Grant>(row),
         "consents" => roundtrip::<crate::models::consent::Consent>(row),
         "credit_grants" => roundtrip::<crate::models::credit_grant::CreditGrant>(row),
+        "credit_offer_claims" => roundtrip::<crate::models::credit_offer::CreditOfferClaim>(row),
         "credit_schedule_recipients" => {
             roundtrip::<crate::models::credit_schedule_recipient::CreditScheduleRecipient>(row)
         }
@@ -435,6 +439,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "machine_free_slots" => roundtrip::<crate::models::machine_free_slot::MachineFreeSlot>(row),
         "machine_jobs" => roundtrip::<crate::models::machine_job::MachineJob>(row),
         "machine_orphan_inventory" => roundtrip::<MachineOrphan>(row),
+        "mcp_program_runs" => roundtrip::<crate::models::mcp_program_run::McpProgramRun>(row),
         "mcp_session_notifications" => {
             roundtrip::<crate::models::mcp_notification::McpSessionNotification>(row)
         }
@@ -650,6 +655,29 @@ fn cma_creation_export_excludes_covered_recovery_identity() {
 }
 
 #[test]
+fn mcp_program_exports_only_run_times_state_and_counts() {
+    let mut row = model_fixture("mcp_program_runs");
+    row.insert("operation_digest", "private-claim");
+    row.insert("journal", vec![doc! {"payload":"private-request"}]);
+    let exported = safe_item(&row, fields_for("mcp_program_runs").unwrap());
+    let fields = exported.as_object().unwrap();
+    assert_eq!(fields.len(), 8);
+    for key in [
+        "created_at",
+        "updated_at",
+        "finished_at",
+        "state",
+        "calls",
+        "changes",
+        "steps",
+        "fuel",
+    ] {
+        assert!(fields.contains_key(key));
+    }
+    assert!(export_spec("mcp_program_callers").is_none());
+}
+
+#[test]
 fn every_export_path_exists_in_serialized_storage_models() {
     let mut problems = Vec::new();
     let mut specs = personal_data_registry::entries()
@@ -700,6 +728,55 @@ fn every_export_path_exists_in_serialized_storage_models() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test]
+async fn credit_offer_export_only_includes_own_claims_newest_first() {
+    use crate::models::credit_offer::{CLAIMS_COLLECTION_NAME, COLLECTION_NAME};
+    let db = crate::test_utils::connect_transaction_test_database("export_credit_offer").await;
+    let owner = uuid::Uuid::new_v4().to_string();
+    db.collection("users")
+        .insert_one(crate::test_utils::test_user(
+            &owner,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let own = |id: &str, time: i64| {
+        let mut claim = model_fixture(CLAIMS_COLLECTION_NAME);
+        claim.insert("_id", id);
+        claim.insert("offer_id", format!("offer-{id}"));
+        claim.insert("user_id", &owner);
+        claim.insert("claimed_at", bson::DateTime::from_millis(time));
+        claim
+    };
+    let mut other = model_fixture(CLAIMS_COLLECTION_NAME);
+    other.insert("_id", "other");
+    db.collection(CLAIMS_COLLECTION_NAME)
+        .insert_many([own("z", 1), own("a", 2), own("b", 2), other])
+        .await
+        .unwrap();
+    let export = build(&db, &owner).await.unwrap();
+    let claims = &export.sections["billing"][CLAIMS_COLLECTION_NAME];
+    assert_eq!(claims.total_count, 3);
+    assert!(claims.items.iter().all(|claim| claim["user_id"] == owner));
+    assert_eq!(
+        claims
+            .items
+            .iter()
+            .map(|c| c["offer_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["offer-b", "offer-a", "offer-z"]
+    );
+    assert!(!export.sections["billing"].contains_key(COLLECTION_NAME));
+    for name in [COLLECTION_NAME, CLAIMS_COLLECTION_NAME] {
+        assert_eq!(
+            personal_data_registry::find(name).unwrap().erasure,
+            personal_data_registry::Erasure::Retained(
+                personal_data_registry::RetainedCategory::FinancialBilling
+            )
+        );
+    }
 }
 
 #[tokio::test]

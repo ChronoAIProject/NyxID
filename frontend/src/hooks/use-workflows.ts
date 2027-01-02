@@ -1,0 +1,361 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { z } from "zod";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { assistantJson } from "@/lib/assistant/assistant-http";
+import { ApiError } from "@/lib/api-error";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { departmentTree } from "@/lib/assistant/department-tree";
+import { candidateName, workspaceLabels } from "@/lib/assistant/workspace-labels";
+import { workItem, agent, member, department, itemId, type Item } from "@/schemas/assistant_workspaces";
+import type { Wait } from "@/schemas/workspace-map";
+import { releaseFor, builtIn, canHaveQuestion, contract, contractId, entry, graph, run, verification, version,
+  type Binding, type Inputs, type Run, type Graph, type Version, type Workflow, type Candidate,
+  type Entry, type Verification } from "@/schemas/workspace-contracts";
+import { accountKey, guard, useWorkspaceKey, useWorkspaceRead, useWorkspacePages, useWorkspaceWaits,
+  retryWorkspaceRead, type Board } from "./use-assistant-workspaces";
+
+export type Recent = Pick<Run, "work_item_id" | "contract_id" | "version" | "state"> & { title: string };
+export type WorkflowData = {
+  contracts: Workflow[];
+  versions: Version[];
+  library: { key: string; name: string; version: Version }[];
+  people: Candidate[];
+  recent: Recent[];
+  current?: { info: Run; graph: Graph; history: Entry[]; title: string; version?: Version; waits?: Wait[] };
+};
+export type WorkflowAction =
+  | { kind: "approve"; id: string; number: number; binding: Binding }
+  | { kind: "revoke"; id: string; number: number }
+  | { kind: "add"; built_in: string }
+  | { kind: "start"; id: string; number: number; needs: Inputs; title?: string };
+
+type Result = { isEnabled: boolean; isSuccess: boolean; isError: boolean; error: unknown;
+  interrupted?: boolean; isFetchNextPageError?: boolean; data?: unknown; refetch: () => Promise<unknown> };
+
+type Missing = "workflow" | "version" | "run" | "unavailable";
+export type WorkflowError = Missing | "denied" | "incomplete" | "error";
+
+export function workflowError(error: unknown, missing: Missing = "unavailable"): WorkflowError {
+  if (error instanceof ApiError) {
+    if (error.status === 403) return "denied";
+    if (error.status === 404) return missing;
+  }
+  return "error";
+}
+
+export function workflowMessage(error: WorkflowError) {
+  switch (error) {
+    case "denied": return t("You don’t have access to this workspace or action.");
+    case "workflow": return t("Workflow not found.");
+    case "version": return t("Version not found.");
+    case "run": return t("Run not found.");
+    case "unavailable": return t("Workflows are not available here.");
+    case "incomplete": return t("The list of choices is incomplete.");
+    case "error": return t("Couldn’t load workflows.");
+  }
+}
+
+export function retryable(error: WorkflowError) {
+  return error === "error" || error === "unavailable" || error === "incomplete";
+}
+
+// Only a failed cursor can leave earlier pages visible. A refusal or a
+// failed refresh of the data itself must still hide cached rows.
+function retained(query: Result) {
+  const error = query.error;
+  return !!query.isFetchNextPageError && !!query.data &&
+    (!(error instanceof ApiError) || error.status === 0 || error.status === 429 || error.status >= 500);
+}
+
+function loaded<T>(query: Result & { rows: T[] }) {
+  return query.isEnabled && (query.isSuccess || retained(query)) ? query.rows : [];
+}
+
+function primaryError(issues: WorkflowError[]): WorkflowError {
+  return issues.includes("denied") ? "denied" : issues.find(e => e !== "error") ?? "error";
+}
+
+function section(missing: Missing, ...queries: Result[]) {
+  const active = queries.filter(q => q.isEnabled);
+  const errors = active.filter(q => q.isError || q.interrupted);
+  if (!errors.length && active.every(q => q.isSuccess)) return;
+  const issues = errors.map(q => workflowError(q.error, missing));
+  return { loading: !errors.length, error: primaryError(issues), retry: () => errors.forEach(retryWorkspaceRead) };
+}
+export type Section = ReturnType<typeof section>;
+
+export type ListAction =
+  | { kind: "load" | "search"; load: () => void }
+  | { kind: "loading" | "searching"; load?: never };
+
+export type WorkflowService = {
+  board?: Board;
+  member?: string | null;
+  questions?: Section;
+  roster?: Section;
+  history?: Section;
+  recent?: Section;
+  runVersion?: Section;
+  title?: Section;
+  directory?: Section;
+  versions?: Section;
+  library?: Section;
+  directoryMore?: ListAction;
+  recentMore?: ListAction;
+  pages?: { load: () => void; loading: boolean }[];
+  data?: WorkflowData;
+  error?: WorkflowError;
+  retry: () => void;
+  change: (action: WorkflowAction) => Promise<string | undefined>;
+  verify: (id: string) => Promise<Verification>;
+};
+
+export type Page = { id?: string; builtin?: string; run?: string; version?: number; assign?: string;
+  step?: string; example?: "all_good" | "changes_once" };
+
+export type ListQuery<T> = Pick<ReturnType<typeof useWorkspacePages<T>>,
+  "data" | "isFetching" | "hasNextPage" | "fetchNextPage" | "isError">;
+
+// A cursor can lead to an empty page or a page of ordinary tasks. Look ahead
+// for a matching row, but never scan a whole workspace in the background.
+export function useWorkflowList<T>(query: ListQuery<T>, enabled: boolean, matches?: (row: T) => boolean) {
+  const [searchFrom, setSearchFrom] = useState(0);
+  const pages = (query.data?.pages ?? []).map(p => matches ? p.items.filter(matches) : p.items);
+  const match = pages.findIndex((rows, index) => index >= searchFrom && rows.length > 0);
+  const visible = Math.max(1, searchFrom, match + 1);
+  const next = pages.findIndex((rows, index) => index >= visible && rows.length > 0);
+  const { fetchNextPage, isFetching } = query;
+  const active = enabled && !query.isError;
+  const lookAhead = active && next < 0 && query.hasNextPage;
+  const paused = lookAhead && pages.length >= visible + 5;
+  useEffect(() => {
+    if (lookAhead && !paused && !isFetching) void fetchNextPage({ cancelRefetch: false });
+  }, [lookAhead, paused, isFetching, pages.length, fetchNextPage]);
+  let more: ListAction | undefined;
+  if (active && next >= 0) more = { kind: "load", load: () => setSearchFrom(next) };
+  else if (paused) more = { kind: "search", load: () => setSearchFrom(pages.length) };
+  else if (lookAhead && match < 0) more = { kind: searchFrom ? "searching" : "loading" };
+  return { rows: pages.slice(0, visible).flat(), more };
+}
+
+function useRoster(...lists: (ListQuery<unknown> & Result)[]): Section {
+  const active = lists.filter(q => q.isEnabled);
+  const failed = active.filter(q => q.isError || q.interrupted || (q.hasNextPage && (q.data?.pages.length ?? 0) >= 10));
+  const denied = failed.some(q => workflowError(q.error) === "denied");
+  const fetching = active.some(q => q.isFetching);
+  const next = denied || fetching ? undefined : active.find(q => q.hasNextPage && !failed.includes(q));
+  const fetchNextPage = next?.fetchNextPage;
+  useEffect(() => {
+    if (fetchNextPage) void fetchNextPage({ cancelRefetch: false });
+  }, [fetchNextPage, next?.data?.pages.length]);
+  if (denied) return section("unavailable", ...active);
+  if (!failed.length && !fetching && !next && active.every(q => q.isSuccess)) return;
+  return { loading: !failed.length || fetching, error: "incomplete", retry: () => failed.forEach(retryWorkspaceRead) };
+}
+
+function duplicates(values: string[]) {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) repeated.add(value);
+    seen.add(value);
+  }
+  return repeated;
+}
+
+function latestRows<T extends { id: string; revision?: number }>(rows: T[]) {
+  const latest = new Map<string, T>();
+  for (const row of rows) {
+    const previous = latest.get(row.id);
+    if (!previous || (row.revision ?? 0) >= (previous.revision ?? 0)) latest.set(row.id, row);
+  }
+  return [...latest.values()];
+}
+
+function distinguish(choices: Candidate[]) {
+  const names = choices.map(p => p.name);
+  const limit = Math.max(...choices.map(p => p.id.length));
+  for (let length = 4; length <= limit; length++) {
+    const visible = choices.map(p => candidateName(p).replace(/\p{Bidi_Control}/gu, "").replace(/\s+/g, " ").trim());
+    const alike = duplicates(visible);
+    if (!alike.size) break;
+    choices.forEach((p, i) => {
+      if (alike.has(visible[i]!)) p.name = names[i] + " · " + p.id.slice(-length);
+    });
+  }
+}
+
+function candidates(members: z.infer<typeof member>[], agents: z.infer<typeof agent>[],
+  departments: z.infer<typeof department>[], workspace: string, organization?: string): Candidate[] {
+  const labels = workspaceLabels(agents, members, undefined, organization);
+  const { roots, memberships } = departmentTree(departments.filter(d => d.state === "active").map(d => ({
+    id: d.id, name: d.name, lead: d.leader?.type === "agent" ? d.leader.id : undefined,
+    agents: d.members.filter(p => p.type === "agent").map(p => p.id),
+  })), new Set(agents.map(a => a.id)));
+  const depth = new Map<string, number>();
+  let distance = 0;
+  for (let level = roots; level.length; level = level.flatMap(b => b.children)) {
+    for (const branch of level) depth.set(branch.department.id, distance);
+    distance++;
+  }
+  const names = duplicates([...labels.people.values()]);
+  const people = members.map(m => ({
+    type: "member" as const, id: m.id, name: labels.people.get(m.id) || t("Name unavailable"),
+    role: m.effective_role === "owner" ? t("Owner") : m.effective_role === "admin" ? t("Administrator")
+      : m.effective_role === "member" ? t("Member") : undefined,
+    eligible: !!m.active && ["member", "admin", "owner"].includes(m.effective_role ?? ""),
+  }));
+  for (const p of people) {
+    if (p.role && names.has(p.name)) p.name += " · " + p.role;
+  }
+  const workers = agents.map(a => {
+    const shared = a.owner.type === "workspace";
+    const owner = shared ? labels.lines.get(a.id) : labels.people.get(a.owner.id ?? "");
+    const groups = memberships.get(a.id) ?? [];
+    return { type: "agent" as const, id: a.id, name: a.name, owner: owner || t("Name unavailable"),
+      ownerId: shared ? workspace : a.owner.id, eligible: !!owner && !a.removed && !a.switched_off && a.enabled && a.state === "active",
+      description: a.description, departments: groups.sort((a, b) => depth.get(b.id)! - depth.get(a.id)!),
+      supports: a.supports, capabilities: a.capabilities };
+  });
+  const choices = [
+    ...people, ...workers,
+    ...departments.map(d => ({ type: "department" as const, id: d.id, name: d.name,
+      leader: d.leader, members: d.members,
+      eligible: d.state === "active" && d.routing !== "unknown" })),
+  ];
+  distinguish(choices);
+  const shown = new Map(choices.map(p => [p.id, p.name]));
+  for (const p of workers) p.departments = p.departments.map(d => ({ ...d, name: shown.get(d.id) ?? d.name }));
+  return choices;
+}
+
+function useGraphVersion(board: Board, g?: Graph) {
+  const { id, version: number } = g?.contract ?? {};
+  const query = useWorkspaceRead({ ...board, view: "contract_version",
+    filters: { contract: id, number: number?.toString() } }, version, { enabled: !!id && !!number && !!g?.nodes.some(node => node.kind === "decide") });
+  const v = query.isSuccess ? query.data : undefined;
+  const matches = v && v.contract_id === id && v.number === number && v.hash === g?.contract.hash;
+  return { version: matches ? v : undefined, state: v && !matches
+    ? { loading: false, error: "error" as const, retry: () => void query.refetch() } : section("version", query) };
+}
+
+// A contract retains its original built_in key even after a custom
+// version is published. Match the version itself before translating choices.
+export function fromLibrary(library: WorkflowData["library"], hash: string) {
+  return library.some(b => b.version.hash === hash);
+}
+
+export function useDecisionRelease(board: Board, item: Item | undefined, enabled: boolean) {
+  const runId = enabled && item?.step?.kind === "decide" ? item.step.run_item_id : undefined;
+  const map = useWorkspaceRead({ ...board, view: "contract_graph", item: runId }, graph, { enabled: !!runId });
+  const g = runId && map.isSuccess && map.data.run?.work_item_id === runId ? map.data : undefined;
+  const { version: v } = useGraphVersion(board, g);
+  const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn, { enabled: !!runId });
+  return (ask: string, choices?: string[]) => {
+    if (!item || !g || !v || !choices) return;
+    const nodes = g.nodes.filter(n => n.ask_id === ask && n.work_item_id === item.id && n.state === "waiting");
+    const node = nodes.length === 1 ? nodes[0] : undefined;
+    if (!node || node.kind !== "decide" || !item.step || item.step.number !== node.number ||
+        (item.step.version ?? v.number) !== v.number || (node.version ?? v.number) !== v.number ||
+        (item.step.step != null && node.step != null && item.step.step !== node.step) ||
+        ((item.step.step == null || node.step == null) && item.step.name !== node.name) ||
+        (item.step.role && node.role !== item.step.role) || choices.length !== node.options?.length ||
+        choices.some((choice, i) => choice !== node.options?.[i])) return;
+    return { release: releaseFor(g, { ...node, step: node.step ?? item.step.step }, v), template: fromLibrary(loaded(library), v.hash) };
+  };
+}
+
+export function useWorkflows(board: Board, page: Page, work: Item[], organization?: string): WorkflowService {
+  const client = useQueryClient();
+  const withKey = useWorkspaceKey();
+  const { id, run: runId } = page;
+  const detail = !!id && !runId;
+  const list = !id && !runId && !page.builtin;
+  const contracts = useWorkspacePages({ ...board, view: "contracts" }, contract, { enabled: list });
+  const directory = useWorkflowList(contracts, list);
+  const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn);
+  const selected = useWorkspaceRead({ ...board, view: "contract", filters: { contract: id } }, contract, { enabled: detail });
+  const versions = useWorkspacePages({ ...board, view: "contract_versions", filters: { contract: id } }, version, { enabled: detail });
+  const number = page.version ?? selected.data?.approved_version ?? selected.data?.newest_version;
+  const missing = detail && !!number && !!versions.data && !versions.rows.some(v => v.number === number);
+  const older = useWorkspaceRead({ ...board, view: "contract_version", filters: { contract: id, number: number?.toString() } },
+    version, { enabled: missing });
+  const members = useWorkspacePages({ ...board, view: "members" }, member, { enabled: !!id || !!runId });
+  const agents = useWorkspacePages({ ...board, view: "agents" }, agent, { enabled: !!id || !!runId });
+  const departments = useWorkspacePages({ ...board, view: "departments" }, department, { enabled: !!id || !!runId });
+  const roster = useRoster(agents, members, departments);
+  const title = useWorkspaceRead({ ...board, view: "item", item: runId }, workItem, { enabled: !!runId });
+  const info = useWorkspaceRead({ ...board, view: "contract_run", item: runId }, run, { enabled: !!runId });
+  const map = useWorkspaceRead({ ...board, view: "contract_graph", item: runId }, graph, { enabled: !!runId });
+  const waits = useWorkspaceWaits(board, !!runId && info.data?.state === "running" && !!map.data?.nodes.some(canHaveQuestion));
+  const runVersion = useGraphVersion(board, runId && map.isSuccess ? map.data : undefined);
+  // Verification is explicit. It still uses the ordinary scoped, cancellable read.
+  const check = useWorkspaceRead({ ...board, view: "contract_verification", item: runId }, verification, { enabled: false });
+  const history = useWorkspacePages({ ...board, view: "contract_history", item: runId }, entry, { enabled: !!runId });
+
+  const queries = [selected, versions, older, info, map, ...(page.builtin ? [library] : [])]
+    .filter(q => q.isEnabled);
+  const pages = [versions, history, waits]
+    .filter(q => q.isEnabled && q.hasNextPage && !q.isError)
+    .map(q => ({ load: () => void q.fetchNextPage(), loading: q.isFetchingNextPage }));
+  const failures = queries.filter(q => q.isError && !retained(q));
+  const interrupted = queries.some(q => "interrupted" in q && q.interrupted);
+  const issues = failures.map(q => workflowError(q.error, q === older ? "version" :
+    q === selected || q === versions ? "workflow" : q === library ? "unavailable" : "run"));
+  const recent = work.flatMap(item => item.contract ? [{ ...item.contract, work_item_id: item.id, title: item.title }] : []);
+  const contractRows = detail && selected.data ? [selected.data] : loaded({ ...contracts, rows: directory.rows });
+  const rows = !detail ? [] : missing && older.data ? [older.data, ...versions.rows] : versions.rows;
+  const mismatch = contractRows.some(c => c.workspace_id !== board.workspace || (detail && c.id !== id)) ||
+    rows.some(v => v.contract_id !== id) || (missing && older.data && older.data.number !== number) ||
+    (runId && info.data && info.data.work_item_id !== runId) ||
+    (runId && title.isSuccess && title.data.id !== runId);
+  const authorityGuard = guard(board, true);
+  return {
+    pages, directoryMore: directory.more, board, questions: section("unavailable", waits),
+    directory: section("unavailable", contracts), library: section("unavailable", library),
+    versions: section("workflow", versions), roster,
+    history: section("run", history), title: section("run", title), runVersion: runVersion.state,
+    retry: () => { for (const q of failures.length ? failures : queries) retryWorkspaceRead(q); },
+    error: issues.length || mismatch || interrupted ? primaryError(issues) : undefined,
+    data: queries.some(q => !q.isSuccess && !retained(q)) ? undefined : {
+      contracts: contractRows, versions: rows, library: loaded(library), recent,
+      people: candidates(latestRows(loaded(members)), latestRows(loaded(agents)), latestRows(loaded(departments)), board.workspace, organization),
+      current: info.data && map.data && {
+        info: info.data, graph: map.data, history: loaded(history), version: runVersion.version,
+        waits: loaded(waits),
+        title: title.isSuccess && title.data.title.trim() ? title.data.title : t("Run details"),
+      },
+    },
+    async verify(item) {
+      authorityGuard();
+      if (item !== runId || !itemId.safeParse(item).success) throw new Error();
+      const [latest, layout] = await Promise.all([info.refetch({ throwOnError: true }), map.refetch({ throwOnError: true })]);
+      if (!latest.data || latest.data.work_item_id !== item || layout.data?.run?.work_item_id !== item ||
+          latest.data.head.number !== layout.data.run.head || latest.data.hash !== layout.data.contract.hash) throw new Error();
+      authorityGuard();
+      const result = await check.refetch({ throwOnError: true });
+      authorityGuard();
+      if (!result.data) throw new Error();
+      return result.data;
+    },
+    async change(command) {
+      authorityGuard();
+      const digest = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([board.user, board.workspace, command]))));
+      const result = await withKey(digest, async key => {
+        const raw = await assistantJson("/assistant/nyxagent/workspaces", {
+          method: "POST", body: { workspace: board.workspace, key, action: { kind: "workflow", command } },
+          authorityGuard, reportErrors: false,
+        });
+        authorityGuard();
+        if (command.kind === "add") return z.object({ id: contractId }).parse(raw).id;
+        if (command.kind === "start") return z.object({ id: itemId }).parse(raw).id;
+        z.object({ ok: z.literal(true) }).parse(raw);
+      }, command.kind === "add" || command.kind === "start" ? digest : undefined);
+      await client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace] });
+      authorityGuard();
+      return result;
+    },
+  };
+}

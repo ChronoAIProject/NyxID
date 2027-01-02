@@ -37,6 +37,8 @@ use tokio::sync::{Notify, broadcast};
 
 pub(super) use store::{ORG_ANSWER, ensure_indexes, project, share};
 
+const MAX_ROUTING_RETRIES: usize = 2;
+
 fn invalid() -> AppError {
     AppError::AssistantTurnRequired
 }
@@ -173,6 +175,7 @@ impl Access {
             .collection::<Share>(guild_share::COLLECTION_NAME)
             .find_one(filter)
             .await?
+            .filter(Share::continues_registration)
         else {
             if !row.owner_kind.is_person()
                 && super::organization::pending(db, store::share(row)).await?
@@ -368,8 +371,13 @@ async fn drive(
     let Some(at) = ask.escalates_at else {
         return Err(invalid());
     };
-    let deadline =
+    let mut deadline =
         DateTime::from_millis(at.0.as_millisecond() - limits::SAFETY_SECONDS as i64 * 1000);
+    if !row.refused_routes.is_empty()
+        && let Some(original) = row.deadline
+    {
+        deadline = original.min(deadline);
+    }
     let mut current = row.clone();
     let profile = access.profile(db, row, false).await?;
     let retry = row.credit_wait && row.credit_reason.as_deref() == Some("provider_retry");
@@ -388,16 +396,26 @@ async fn drive(
             }
             Err(Reason::NoCredit)
         }
-        Some(_) if attempts(row) >= limits::ANSWER_ATTEMPTS => Err(Reason::Other),
+        Some(_) if attempts(row) >= limits::ANSWER_ATTEMPTS && row.refused_routes.is_empty() => {
+            Err(Reason::Other)
+        }
         Some((profile, workspace)) => {
             context::load(db, row, &access, &ask, &profile, &workspace, deadline).await
         }
     };
     let decision = match plan {
-        Ok(context::Plan::Direct(agent)) => Ok(Answer::Routing {
-            assignee: Assignee::Agent(agent),
-            note: String::new(),
-        }),
+        Ok(context::Plan::Direct(agent)) => {
+            // Direct choices skip admission, which normally saves the deadline.
+            current.deadline = Some(deadline);
+            Ok(Answer::Routing {
+                assignee: Assignee::Agent(agent),
+                note: String::new(),
+            })
+        }
+        // A fresh roster can still yield a direct answer without another paid turn.
+        Ok(context::Plan::Turn(_)) if attempts(row) >= limits::ANSWER_ATTEMPTS => {
+            Err(Reason::CannotJudge)
+        }
         Ok(context::Plan::Turn(input)) => {
             if access.open(row).await?.is_none() {
                 store::end(db, row).await?;
@@ -527,6 +545,19 @@ async fn publish(
         if !allowed && moved {
             break;
         }
+        // An older worker would ignore the exclusions and reuse the original key.
+        let reroute = match (&ask.body, &reply.decision) {
+            (AskBody::Routing { .. }, Ok(Answer::Routing { assignee, .. }))
+                if allowed
+                    && !moved
+                    && row.refused_routes.len() < MAX_ROUTING_RETRIES
+                    && registration::capability_ready(db, super::ROUTING_RETRY_READINESS)
+                        .await? =>
+            {
+                Some(assignee.clone())
+            }
+            _ => None,
+        };
         if access.stopped().await? {
             return store::wait_for_resume(db, row).await;
         }
@@ -536,7 +567,12 @@ async fn publish(
             match remote::send(access, row, reply).await? {
                 remote::Outcome::Done => break,
                 remote::Outcome::Stopped => return store::wait_for_resume(db, row).await,
-                remote::Outcome::Refused => Reason::CannotJudge,
+                remote::Outcome::Refused => {
+                    if let Some(target) = reroute {
+                        return store::reroute(db, row, target).await;
+                    }
+                    Reason::CannotJudge
+                }
                 remote::Outcome::Retry(delay) => {
                     tracing::warn!(stage = "publish", "Workspace answer deferred");
                     let at = DateTime::from_chrono(

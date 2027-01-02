@@ -1,4 +1,4 @@
-//! Bounded, metadata-only outcome classification for chat service tool calls.
+//! In-memory service answers and bounded outcome metadata for chat.
 //!
 //! Every `ServiceToolOutcome` is constructed through this module so stages come
 //! from a closed enum, `downstream_status` is restricted to wire responses,
@@ -10,6 +10,96 @@ use serde_json::Value;
 use crate::errors::{AppError, PoolAttemptTransportKind};
 use crate::models::assistant_conversation::ServiceToolOutcome;
 use crate::services::assistant_nyxagent::MAX_ACTIVITY_LABEL_CHARS;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ContinuationOwner {
+    Caller,
+    ExecutionProposal,
+    AssistantProposal,
+    Workspace,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct PendingDecision {
+    pub reason: &'static str,
+    pub id: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub owner: ContinuationOwner,
+}
+
+impl std::fmt::Debug for PendingDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingDecision([REDACTED])")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    Revoked,
+    TimeLimit,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum Disposition {
+    Answer,
+    ToolError,
+    Waiting(PendingDecision),
+    NotSent,
+    #[default]
+    Failed,
+}
+
+#[derive(Default)]
+pub(crate) struct ServiceToolResult {
+    pub disposition: Disposition,
+    pub stop_reason: Option<StopReason>,
+    pub effects: Option<super::assistant_acknowledgement_service::ActionFacts>,
+    pub content: Vec<Value>,
+    pub is_error: bool,
+    pub message: Option<String>,
+}
+
+impl std::fmt::Debug for ServiceToolResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceToolResult")
+            .field("disposition", &self.disposition)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProgramCall {
+    pub timer: Option<nyxid_programs::ActiveTime>,
+    pub result: ServiceToolResult,
+    pub pending: Option<PendingDecision>,
+}
+
+tokio::task_local! {
+    pub(crate) static PROGRAM_CALL: std::cell::RefCell<ProgramCall>;
+}
+
+pub(crate) fn program_active() -> bool {
+    PROGRAM_CALL.try_with(|_| ()).is_ok()
+}
+
+pub(super) fn pending_decision(
+    reason: &'static str,
+    id: &str,
+    expires_at: chrono::DateTime<chrono::Utc>,
+) {
+    let _ = PROGRAM_CALL.try_with(|slot| {
+        slot.borrow_mut().pending = Some(PendingDecision {
+            reason,
+            id: id.to_owned(),
+            expires_at,
+            owner: ContinuationOwner::Caller,
+        })
+    });
+}
 
 /// Maximum downstream error body inspected for a safe machine error code.
 pub const MAX_DOWNSTREAM_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -47,10 +137,60 @@ impl ServiceToolStage {
 }
 
 /// Complete service and proxy responses use the same refusal rule.
-pub(super) fn workspace_response_settled(ok: bool, status: u16) -> bool {
+pub(crate) fn workspace_response_settled(ok: bool, status: u16) -> bool {
     match status {
         200..=299 => ok,
         400..=407 | 409..=499 => true,
+        _ => false,
+    }
+}
+
+/// A completed proposal can also hold an HTTP error. Older writers only
+/// recorded a successful activity for a complete 2xx response. Never parse
+/// the human sentence or infer success from the proposal state alone.
+pub(crate) fn program_response_settled(
+    status: Option<u16>,
+    activity: Option<&str>,
+    unconfirmed: bool,
+) -> bool {
+    if unconfirmed {
+        return false;
+    }
+    match status {
+        Some(200..=299) => activity.is_none_or(|value| value == "completed"),
+        Some(status) => workspace_response_settled(true, status),
+        None => activity == Some("completed"),
+    }
+}
+
+/// A supervisor's final row state needs positive confirmation. A pending
+/// asynchronous job can answer an ordinary program only after a complete
+/// response. Old pending receipts carry no such evidence.
+pub(crate) fn program_proposal_settled(
+    state: &str,
+    status: Option<u16>,
+    activity: Option<&str>,
+    failure: Option<&str>,
+    supervisor: bool,
+    accepted: bool,
+) -> bool {
+    let unconfirmed = matches!(
+        failure,
+        Some(
+            "provider_application_rejected"
+                | "provider_http_rejected"
+                | "provider_application_unconfirmed"
+        )
+    ) || supervisor && activity != Some("completed");
+    match state {
+        "completed" => program_response_settled(status, activity, unconfirmed),
+        "unknown" => {
+            !supervisor
+                && accepted
+                && status == Some(202)
+                && activity == Some("pending")
+                && failure == Some("provider_completion_pending")
+        }
         _ => false,
     }
 }
@@ -297,7 +437,7 @@ pub fn policy_error_code_from_json(value: &Value) -> Option<&'static str> {
 pub fn classify_policy_refusal_response(text: &str) -> (ServiceToolStage, &'static str) {
     match text {
         "The originating invocation turn was stopped or replaced" => {
-            return (ServiceToolStage::TurnStopped, "turn_stopped");
+            return classify_call_error(&AppError::AssistantTurnRequired);
         }
         "Operation denied by approval policy" => {
             return (ServiceToolStage::PolicyRefusal, "approval_denied");
@@ -357,6 +497,50 @@ pub fn unknown_error_code(error: &AppError) -> &'static str {
         | AppError::BillingRecoveryFailed { source, .. }
         | AppError::RefreshRefused { source, .. } => unknown_error_code(source),
         _ => "provider_outcome_unknown",
+    }
+}
+
+/// The program starts in NotSent. The forwarding boundary clears that
+/// evidence before constructing a sender, even if it later returns an error.
+pub(crate) fn program_unsent() -> bool {
+    PROGRAM_CALL
+        .try_with(|call| {
+            let call = call.borrow();
+            call.pending.is_none() && matches!(call.result.disposition, Disposition::NotSent)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn classify_call_error(error: &AppError) -> (ServiceToolStage, &'static str) {
+    if program_unsent() {
+        classify_program_pre_dispatch(error)
+    } else {
+        classify_app_error(error)
+    }
+}
+
+/// Only for a proven unsent program refusal. A stop or an unknown outcome
+/// would leave the workspace change open despite proof of non-dispatch.
+pub(crate) fn classify_program_pre_dispatch(error: &AppError) -> (ServiceToolStage, &'static str) {
+    use ServiceToolStage::*;
+    match error {
+        AppError::InvocationDiagnostic { source, .. }
+        | AppError::BillingRecoveryWaiting { source }
+        | AppError::BillingRecoveryFailed { source, .. }
+        | AppError::RefreshRefused { source, .. } => classify_program_pre_dispatch(source),
+        AppError::Conflict(_) => (InvalidRequest, "conflict"),
+        AppError::ChannelPlatformError(_) => (ConnectionUnavailable, "channel_platform_error"),
+        _ => match classify_app_error(error) {
+            known @ (
+                PolicyRefusal | InvalidRequest | ConnectionUnavailable | TransportUnreachable,
+                _,
+            ) => known,
+            (TurnStopped, code) => (PolicyRefusal, code),
+            (TransportUnknown, "provider_outcome_unknown") | (Downstream | ResponseBody, _) => {
+                (TransportUnreachable, "execution_failed")
+            }
+            (TransportUnknown, code) => (TransportUnreachable, code),
+        },
     }
 }
 

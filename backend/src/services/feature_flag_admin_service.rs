@@ -432,6 +432,7 @@ async fn mutate_in_session(
                     | flags::ASSISTANT_GUILD_FLAG_KEY
                     | flags::WORKSPACE_SETUP_FLAG_KEY
                     | flags::WORKSPACE_REQUESTS_FLAG_KEY
+                    | flags::MCP_PROGRAMS_FLAG_KEY
                     | flags::WORKSPACE_TEMPLATES_FLAG_KEY
                     | flags::WORKSPACE_ORG_AGENTS_FLAG_KEY
                     | super::org_service_approvers::FLAG

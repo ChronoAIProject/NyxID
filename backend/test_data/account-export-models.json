@@ -1149,6 +1149,31 @@
     {
       "user_id": "fixture-value",
       "conversation_id": "fixture-value"
+    },
+    {
+      "_id": "notice",
+      "user_id": "fixture-value",
+      "kind": "needs_decision",
+      "source": {
+        "type": "workspace_ask",
+        "id": "workspace",
+        "workspace_ask": {
+          "runtime": "runtime",
+          "member": "member",
+          "ask": "question",
+          "item": "item",
+          "revision": 2
+        }
+      },
+      "source_key": "workspace_ask:workspace",
+      "coalesced": false,
+      "unread": false,
+      "count": 1,
+      "created_at": {"$date": {"$numberLong": "1700000000000"}},
+      "updated_at": {"$date": {"$numberLong": "1700000001000"}},
+      "read_at": {"$date": {"$numberLong": "1700000001000"}},
+      "resolved_at": {"$date": {"$numberLong": "1700000002000"}},
+      "expires_at": {"$date": {"$numberLong": "1702592001000"}}
     }
   ],
   "assistant_settings": [
@@ -2143,6 +2168,18 @@
       }
     }
   ],
+  "credit_offer_claims": [
+    {
+      "_id": "fixture-claim",
+      "offer_id": "fixture-offer",
+      "user_id": "fixture-value",
+      "claimed_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "credit_schedule_recipients": [
     {
       "_id": "fixture-recipient",
@@ -2758,6 +2795,29 @@
           "$numberLong": "1700000000000"
         }
       }
+    }
+  ],
+  "mcp_program_runs": [
+    {
+      "_id": "fixture-value",
+      "owner_id": "fixture-owner",
+      "caller": "private-caller",
+      "fingerprint": "private-request",
+      "sequence": 1,
+      "state": "done",
+      "generation": 1,
+      "created_at": {"$date": {"$numberLong": "2100000000000"}},
+      "updated_at": {"$date": {"$numberLong": "2100000001000"}},
+      "finished_at": {"$date": {"$numberLong": "2100000001000"}},
+      "expires_at": {"$date": {"$numberLong": "2100086400000"}},
+      "calls": 1,
+      "changes": 0,
+      "steps": 5,
+      "engine": "private-engine",
+      "history": [],
+      "replays": [],
+      "fuel": 13,
+      "journal": []
     }
   ],
   "mcp_session_notifications": [

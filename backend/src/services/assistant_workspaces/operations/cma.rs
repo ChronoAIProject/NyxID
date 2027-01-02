@@ -76,12 +76,12 @@ impl Mappings {
     }
 }
 
-struct Context<'a> {
+pub(in crate::services::assistant_workspaces) struct Context<'a> {
     state: &'a AppState,
     person: Person,
     workspace: &'a WorkspaceId,
     member: Membership,
-    links: Links<'a>,
+    pub(in crate::services::assistant_workspaces) links: Links<'a>,
 }
 
 async fn enabled(state: &AppState, person: Person) -> Result<()> {
@@ -108,6 +108,9 @@ async fn membership(
             .send(state, person)
             .await?,
     )?;
+    if me.partial && publishing {
+        return Err(Error::Reason(StatusCode::CONFLICT, "partial"));
+    }
     if me.subject != person.user.to_string() || !me.person_present {
         return Err(Error::Refused);
     }
@@ -152,6 +155,104 @@ impl<'a> Context<'a> {
             member,
             links,
         })
+    }
+
+    pub(in crate::services::assistant_workspaces) async fn destination(
+        state: &'a AppState,
+        session: &super::super::setup::cma::create::Session,
+        workspace: &'a WorkspaceId,
+    ) -> Result<(Self, Value, bool)> {
+        let (person, owner) = session.person();
+        enabled(state, person).await?;
+        let member = membership(state, person, workspace, true).await?;
+        let links = Links::setup(state, session).await?;
+        let ctx = Self {
+            state,
+            person,
+            workspace,
+            member,
+            links,
+        };
+        let connects = ctx.connection(true).await?;
+        let ws: Workspace = parse(
+            &call(state, "getWorkspace", Some(workspace), None)?
+                .send(state, person)
+                .await?,
+        )?;
+        if ws.id != *workspace || ws.stopped.is_some() || ws.state != Lifecycle::Active {
+            return Err(Error::Changed);
+        }
+        let facts = json!({"subject":owner,"workspace":workspace,"name":ws.name,"owner":ws.owner,
+            "role":ctx.member.role,"member":ctx.member.member_id,"deployment":ctx.links.deployment,
+            "runtime":state.workspaces.as_ref().and_then(|w| w.cma_runtime.as_ref())});
+        Ok((ctx, facts, connects))
+    }
+
+    pub(in crate::services::assistant_workspaces) async fn connect_setup(
+        &self,
+        ticket: &super::super::setup::apply::Ticket,
+    ) -> Result<()> {
+        let runtime = self
+            .state
+            .workspaces
+            .as_ref()
+            .and_then(|w| w.cma_runtime.as_ref())
+            .ok_or(Error::Changed)?;
+        connection::connect_inner(
+            self.state,
+            self.person,
+            self.workspace,
+            connection::Target::Cma(runtime),
+            Some(ticket),
+            true,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(in crate::services::assistant_workspaces) async fn current(
+        &self,
+        id: &str,
+    ) -> Result<(Option<Share>, Option<Grant>, String)> {
+        let share = self.shares().await?.take(id)?;
+        let grant = match &share {
+            Some(s) => self.links.latest(s).await?,
+            None => None,
+        };
+        let digest = self.review(id, share.as_ref(), grant.as_ref());
+        Ok((share, grant, digest))
+    }
+
+    pub(in crate::services::assistant_workspaces) async fn registration(
+        &self,
+        share: &str,
+    ) -> Result<String> {
+        let rows = provision::person_pages_for(
+            self.state,
+            self.person,
+            "listAgents",
+            Some(self.workspace),
+            Some(StartFor::New),
+        )
+        .await?;
+        let row = provision::cma_registration(&rows, &self.member.member_id, share)?;
+        let runtime = self
+            .state
+            .workspaces
+            .as_ref()
+            .and_then(|w| w.cma_runtime.as_ref())
+            .ok_or(Error::Changed)?;
+        if row["runtime_id"] != runtime.as_str()
+            || !crate::services::guild::assignment::allows_start(
+                &serde_json::from_value(row["may_start"].clone())
+                    .map_err(|_| Error::Unavailable)?,
+            )
+        {
+            return Err(Error::Changed);
+        }
+        Ok(serde_json::from_value::<AgentId>(row["id"].clone())
+            .map_err(|_| Error::Changed)?
+            .to_string())
     }
 
     // A true result means confirmation would connect CMA. Preview never writes.
@@ -535,18 +636,27 @@ pub(crate) async fn preview(
 }
 
 pub(crate) async fn change(state: &AppState, auth: &AuthUser, decision: Decision) -> Result<Value> {
-    change_from(state, auth, decision, None).await
+    change_from(state, Caller::Browser(auth), decision, None).await
 }
 
-pub(crate) async fn change_from(
+pub(in crate::services::assistant_workspaces) type Permit<'a> =
+    super::super::setup::cma::create::Permit<'a>;
+pub(in crate::services::assistant_workspaces) enum Caller<'a> {
+    Browser(&'a AuthUser),
+    Setup(Box<Context<'a>>, &'a Permit<'a>),
+}
+pub(in crate::services::assistant_workspaces) async fn change_from(
     state: &AppState,
-    auth: &AuthUser,
+    caller: Caller<'_>,
     decision: Decision,
     source_id: Option<&str>,
 ) -> Result<Value> {
     use Decision::*;
     let (ws, agent, review, grant) = match &decision {
         Connect { workspace } => {
+            let Caller::Browser(auth) = caller else {
+                return Err(Error::Refused);
+            };
             let ctx = Context::open(state, auth, workspace, Intent::Give).await?;
             ctx.connection(false).await?;
             return Ok(json!({"ok":true}));
@@ -591,23 +701,22 @@ pub(crate) async fn change_from(
             return Err(Error::Invalid);
         }
     }
-    let ctx = Context::open(
-        state,
-        auth,
-        ws,
-        if grant.is_none() {
-            Intent::End
-        } else {
-            Intent::Give
-        },
-    )
-    .await?;
-    let share = ctx.shares().await?.take(agent)?;
-    let last = match share.as_ref() {
-        Some(s) => ctx.links.latest(s).await?,
-        None => None,
+    let (ctx, permit) = match caller {
+        Caller::Browser(auth) => {
+            let intent = if grant.is_none() {
+                Intent::End
+            } else {
+                Intent::Give
+            };
+            (Context::open(state, auth, ws, intent).await?, None)
+        }
+        Caller::Setup(ctx, a) if matches!(decision, Link { .. }) && ctx.workspace == ws => {
+            (*ctx, Some(a))
+        }
+        _ => return Err(Error::Refused),
     };
-    if &ctx.review(agent, share.as_ref(), last.as_ref()) != review {
+    let (share, last, current) = ctx.current(agent).await?;
+    if &current != review {
         return Err(Error::Changed);
     }
     let links = &ctx.links;
@@ -649,7 +758,15 @@ pub(crate) async fn change_from(
     if preset(&exact) != Some(choice) || deleted(&exact) {
         return Err(Error::Changed);
     }
-    ctx.connection(false).await?;
+    if let Some(a) = permit {
+        if share.as_ref().is_some_and(|s| s.state != State::Active) {
+            return Err(Error::Changed);
+        }
+        a.ticket.check_dispatch(state).await?;
+    } else {
+        ctx.connection(false).await?;
+    }
+    let creating = share.is_none();
     let (opened, share) = match share {
         None => match links.create(ws.as_str(), agent).await {
             Ok((true, s)) => (true, s),
@@ -678,7 +795,23 @@ pub(crate) async fn change_from(
         Some(s) if s.state == State::Cancelled => remap(links, &s, true).await?,
         Some(s) => (false, s),
     };
-    let grant = give(&ctx, &share, opened, last.as_ref(), review, expires).await?;
+    let expires = if let Some(a) = permit {
+        if creating && (!opened || share.mapping_version != 1) {
+            return Err(Error::Changed);
+        }
+        a.spend(&share, review).await?
+    } else {
+        expires
+    };
+    let grant = give(
+        &ctx,
+        &share,
+        opened && permit.is_none(),
+        last.as_ref(),
+        review,
+        expires,
+    )
+    .await?;
     remember(
         &state.db,
         &ctx.person.user.to_string(),
@@ -692,7 +825,7 @@ pub(crate) async fn change_from(
 
 // A delayed response must never replace a newer receipt. These IDs are
 // not used by the grant, revoke or unlink preconditions.
-async fn remember(
+pub(in crate::services::assistant_workspaces) async fn remember(
     db: &mongodb::Database,
     owner: &str,
     share: &str,

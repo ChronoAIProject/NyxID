@@ -487,6 +487,24 @@ A crash after claiming, a platform timeout after acceptance, partial delivery of
 
 **Refusals:** disabled opt-in returns `channel_agent_initiate_not_allowed` (403), non-addressable routes return `channel_conversation_not_addressable` (400), unsupported transports return `channel_platform_send_unsupported` (501), and known permanent target refusals return `channel_conversation_not_reachable` (400). Examples include blocked/kicked Telegram bots, missing Discord access, archived Slack chats, missing Lark membership, WhatsApp undeliverable recipients/outside-window text, and X recipient DM refusals. WhatsApp outside its 24-hour window requires an approved template message. Classification belongs to adapters and also improves ordinary replies: being kicked from a chat is equally non-retryable for both paths. Unmatched Telegram, Discord, Slack, and Lark/Feishu refusals remain 502 with the platform description limited to 200 characters so callers can correct malformed payloads; matched refusals expose only the adapter-owned marker. WhatsApp retains locally authored reasons and X retains its existing 403 handling; existing Slack rate-limit handling is unchanged.
 
+For [private workspace reminders](chat/14-guild.md#answering-workspace-asks)
+the planner records a confirmed rate refusal and its delay on the exact
+text part. Slack, Discord, Lark, Feishu, WhatsApp and X DM preserve HTTP
+429 and numeric `Retry-After`. Discord also reports fractional seconds in
+the response body. X also reports a reset time. Slack can reject with
+`ok: false` and `ratelimited` or `rate_limited` on HTTP 200. Lark and
+Feishu report frequency codes 230020 and 99991400. WhatsApp reports
+130429 or 80007 on a client error. Other confirmed WhatsApp client
+refusals before any accepted component release the group as well.
+Telegram and Telegram New use `ok: false` and the Bot API retry delay.
+A part stays pending through credential preparation, including the Lark
+or Feishu token exchange. Only a confirmed non-send of the first part
+permits a fresh group. After dispatch, confirmation requires a recognized
+refusal on a 2xx or 4xx response. A transport failure, 5xx (regardless
+of the body) or uncertain acceptance ends the attempt. A sent prefix
+also ends the group even if a later part is refused. Ordinary relay
+responses are unchanged.
+
 Audit event `channel_message_initiated` contains only `conversation_id`, `platform`, `channel_bot_id`, and `agent_api_key_id`. `channel.reply_sent` telemetry uses `reply_mode: "initiated"` with the existing 10% conversation-hash sampling. Neither audit, claims, logs, nor message rows retain text, cards, or metadata bodies (ADR-013).
 
 Human setup and test-send:

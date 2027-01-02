@@ -45,6 +45,7 @@ function canScopeServiceToApiKey(
 
 type ServiceScopeProps = {
   readonly keyId: string;
+  readonly exactOnly?: boolean;
   readonly initialCatalogServiceId?: string;
   readonly allowAllServices: boolean;
   readonly allowAutoConnectedServices?: boolean;
@@ -74,6 +75,7 @@ export function ServiceScopeCard(props: ServiceScopeProps) {
 }
 function ServiceScopeEditor({
   keyId,
+  exactOnly = false,
   initialCatalogServiceId,
   allKeys,
   allowAllServices,
@@ -82,22 +84,8 @@ function ServiceScopeEditor({
   allowedServices,
   apiKeySource,
   canWrite = true,
-}: {
-  readonly keyId: string;
-  readonly initialCatalogServiceId?: string;
+}: ServiceScopeProps & {
   readonly allKeys: readonly import("@/types/keys").KeyInfo[];
-  readonly allowAllServices: boolean;
-  readonly allowAutoConnectedServices?: boolean;
-  readonly allowedServiceIds: readonly string[];
-  readonly allowedServices: readonly {
-    readonly id: string;
-    readonly slug: string;
-    readonly label: string;
-    readonly catalog_service_name: string | null;
-    readonly auto_connected?: boolean;
-  }[];
-  readonly apiKeySource?: CredentialSource;
-  readonly canWrite?: boolean;
 }) {
   useUiTranslation();
   const [allowPlatform, setAllowPlatform] = useState(
@@ -180,21 +168,23 @@ function ServiceScopeEditor({
       <CardContent className="space-y-3">
         {editing ? (
           <div className="space-y-3">
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="allow-all-services"
-                checked={allowAll}
-                onCheckedChange={(checked) => setAllowAll(checked === true)}
-              />
-              <Label htmlFor="allow-all-services">{translateUi("Allow all services")}</Label>
-            </div>
+            {!exactOnly && (
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="allow-all-services"
+                  checked={allowAll}
+                  onCheckedChange={(checked) => setAllowAll(checked === true)}
+                />
+                <Label htmlFor="allow-all-services">{translateUi("Allow all services")}</Label>
+              </div>
+            )}
 
             {!allowAll && (
               <div className="space-y-2 rounded-lg border border-border p-3">
                 <p className="text-13 text-muted-foreground">{translateUi("Select allowed services:")}</p>
                 {personalKeys.length > 0 ? (
                   personalKeys
-                    .filter((k) => !k.auto_connected)
+                    .filter((k) => exactOnly || !k.auto_connected)
                     .map((k) => (
                       <div key={k.id} className="flex items-center gap-2">
                         <Checkbox
@@ -218,7 +208,7 @@ function ServiceScopeEditor({
               </div>
             )}
 
-            {!allowAll && (
+            {!allowAll && !exactOnly && (
               <PlatformServiceScope
                 services={personalKeys.map((service) => ({
                   ...service,

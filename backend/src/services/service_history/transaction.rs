@@ -96,7 +96,7 @@ impl Retry {
 
 /// Commit, or report with `false` that the whole transaction must run again.
 /// An unknown outcome repeats only the commit, never the mutation.
-async fn commit(session: &mut ClientSession, retry: &mut Retry) -> Result<bool> {
+pub(crate) async fn commit(session: &mut ClientSession, retry: &mut Retry) -> Result<bool> {
     let mut unknown = false;
     loop {
         let Err(error) = session.commit_transaction().await else {

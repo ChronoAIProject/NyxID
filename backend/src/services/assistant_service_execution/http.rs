@@ -208,9 +208,9 @@ pub(super) async fn resolve_projected(
             }
             watch_binding(db, w).await
         } else if compare_model {
-            super::authority::model_resolution_digest(db, id, chat).await
+            super::authority::model_resolution_digest(db, id, chat, actual.platform_binding).await
         } else {
-            connection_binding(db, id, &chat.api_key_id).await
+            super::authority::action_binding(db, chat, id).await
         }
     };
     let before = binding().await?;
@@ -285,7 +285,10 @@ pub(super) async fn resolve_projected(
     let binding_matches = if let Some(admission) = final_admission {
         // The final admission already rebuilds every binding field after
         // materialization. Compare both snapshots there, across no dispatch.
-        if !compare_model || admission.chat.api_key_id != chat.api_key_id {
+        if continuation.is_some()
+            || admission.chat.api_key_id != chat.api_key_id
+            || model != (admission.operation_identity["kind"] == "raw_inference")
+        {
             return Err(AppError::AssistantModelAuthorityChanged);
         }
         Box::pin(admission.revalidate_inner(db, id, Some(actual), Some(&before))).await?;
@@ -705,8 +708,7 @@ async fn check_http_projected_inner(
     let raw_inference = chat.turn_live && stateless && !chat.guest && !method_override;
     // An organization administrator already confirmed this exact route.
     // Never create a private connection-selection card for the organization.
-    let mut model_consent = workspace_model && raw_inference;
-    let mut consent_binding = None;
+    let mut consent = ModelConsent::preapproved(workspace_model && raw_inference);
     if raw_inference {
         operation["kind"] = json!("raw_inference");
 
@@ -714,47 +716,35 @@ async fn check_http_projected_inner(
             .as_object_mut()
             .expect("operation object")
             .remove("body");
-        let mut selected_filter = scope(chat)?;
-        selected_filter.insert("kind", "selection");
-        let selected = state
+        // A resumed choice can carry the original input. Read both sources
+        // in the same live scope, preserving that choice's precedence. Later
+        // selection and consent checks still read their own current rows.
+        let mut filter = scope(chat)?;
+        filter.insert("kind", doc! {"$in":["selection","input_admission"]});
+        let evidence: Vec<Document> = state
             .db
             .collection::<Document>(COLLECTION)
-            .find_one(selected_filter)
+            .find(filter)
+            .projection(doc! {"kind":1,"operation.kind":1,
+            "operation.input_admission":1,"input_admission":1})
+            .limit(3)
+            .await?
+            .try_collect()
             .await?;
-        let inherited = selected
-            .as_ref()
-            .and_then(|row| row.get_document("operation").ok())
-            .filter(|op| op.get_str("kind") == Ok("raw_inference"))
-            .and_then(|op| op.get_str("input_admission").ok())
-            .map(str::to_owned);
-        let input_admission = if let Some(inherited) = inherited {
-            inherited
+        let input_admission = if let Some(input) = model_input(&evidence)? {
+            input.to_owned()
         } else {
-            let mut filter = scope(chat)?;
-            filter.insert("kind", "input_admission");
-            if let Some(input) = state
-                .db
-                .collection::<Document>(COLLECTION)
-                .find_one(filter)
-                .await?
-            {
-                input
-                    .get_str("input_admission")
-                    .map_err(|_| AppError::Forbidden("Invalid input admission".into()))?
-                    .to_owned()
-            } else {
-                // Rolling compatibility for turns admitted before this version.
-                // Only the first server-stored initiating message is eligible.
-                let input = state.db.collection::<Document>("assistant_messages").find_one(doc! {
+            // Rolling compatibility for turns admitted before this version.
+            // Only the first server-stored initiating message is eligible.
+            let input = state.db.collection::<Document>("assistant_messages").find_one(doc! {
                     "user_id": &chat.user_id, "conversation_id": &chat.conversation_id, "turn_id": &chat.turn_id,
                     "role": {"$in": ["user", "event", "orchestrator", "group", "trigger"]},
                 }).sort(doc! {"seq": 1}).await?
                     .ok_or_else(|| AppError::Forbidden("Model use needs a server-admitted turn input".into()))?;
-                digest(
-                    json!({"id": input.get_str("_id").ok(), "turn_id": &chat.turn_id,
+            digest(
+                json!({"id": input.get_str("_id").ok(), "turn_id": &chat.turn_id,
                     "origin": input.get("origin"), "text": input.get_str("text").ok()}),
-                )
-            }
+            )
         };
         operation["input_admission"] = json!(input_admission);
         let mut grant_filter = scope(chat)?;
@@ -765,18 +755,14 @@ async fn check_http_projected_inner(
             .find_one(grant_filter)
             .await?
         {
-            let binding = grant.get_str("binding").unwrap_or_default();
-            let matches = if !is_shared_chat(chat) {
-                super::authority::model_bindings_match(&state.db, id, chat, &[binding]).await?
-            } else {
-                binding == connection_binding(&state.db, id, &chat.api_key_id).await?
-            };
-            if matches {
-                model_consent = true;
-                consent_binding = grant.get_str("binding").ok().map(str::to_owned);
-            } else {
-                return Err(AppError::AssistantModelAuthorityChanged);
-            }
+            // Do not treat a lookup hit as permission. The common admission
+            // builds one current binding and checks the stored grant against it.
+            consent = ModelConsent::Stored(
+                grant
+                    .get_str("binding")
+                    .map_err(|_| AppError::AssistantModelAuthorityChanged)?
+                    .to_owned(),
+            );
         }
     }
     let summary = if matches!(
@@ -808,6 +794,7 @@ async fn check_http_projected_inner(
             crate::services::assistant_card_text::label(&target.service.name)
         )
     };
+    let needs_grant = raw_inference && matches!(consent, ModelConsent::Absent);
     let mut decision = Box::pin(check_inner(
         &state.db,
         &state.node_ws_manager,
@@ -823,7 +810,7 @@ async fn check_http_projected_inner(
         &summary,
         pool.is_some(),
         Some(target),
-        model_consent,
+        consent,
         Some((
             body,
             headers
@@ -840,15 +827,11 @@ async fn check_http_projected_inner(
     {
         admission.bound_skill_read = true;
     }
-    if let Some(binding) = consent_binding.as_deref() {
-        validate_model_consent_snapshot(&state.db, decision.admission.as_ref(), binding).await?;
-    }
     // An authenticated callback does not prove which model generation produced
     // it. Keep its durable card/refusal, but do not set or clear a generation's
     // fallback marker from the currently live window/authority snapshot.
     if let Some(admission) = decision.admission.as_ref().filter(|_| {
-        raw_inference
-            && !model_consent
+        needs_grant
             && chat
                 .execution_permission
                 .as_ref()
@@ -890,30 +873,6 @@ pub(super) async fn persist_model_consent(
         "expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::minutes(35))},
     );
     crate::services::erasure_admission::insert_owned(db, COLLECTION, &chat.user_id, &grant).await?;
-    Ok(())
-}
-
-pub(super) async fn validate_model_consent_snapshot(
-    db: &Database,
-    admission: Option<&Admission>,
-    binding: &str,
-) -> AppResult<()> {
-    if let Some(admission) = admission
-        && admission.binding != binding
-    {
-        if !is_shared_chat(&admission.chat)
-            && super::authority::model_bindings_match(
-                db,
-                &admission.connection,
-                &admission.chat,
-                &[&admission.binding, binding],
-            )
-            .await?
-        {
-            return Ok(());
-        }
-        return Err(AppError::AssistantModelAuthorityChanged);
-    }
     Ok(())
 }
 
@@ -964,5 +923,57 @@ impl Admission {
         self.execution_credential = true;
         self.revalidate(db, &self.connection, Some(target)).await?;
         Ok(())
+    }
+}
+
+/// A resumed selection can supply the original input, but cannot legitimize
+/// duplicate evidence. The query asks for one row beyond the valid pair.
+fn model_input(evidence: &[Document]) -> AppResult<Option<&str>> {
+    if evidence.len() > 2 {
+        return Err(AppError::AssistantModelAuthorityChanged);
+    }
+    let mut selection = None;
+    let mut input = None;
+    for row in evidence {
+        match row.get_str("kind") {
+            Ok("selection") if selection.is_none() => selection = Some(row),
+            Ok("input_admission") if input.is_none() => input = Some(row),
+            _ => return Err(AppError::AssistantModelAuthorityChanged),
+        }
+    }
+    if let Some(inherited) = selection
+        .and_then(|row| row.get_document("operation").ok())
+        .filter(|op| op.get_str("kind") == Ok("raw_inference"))
+        .and_then(|op| op.get_str("input_admission").ok())
+    {
+        return Ok(Some(inherited));
+    }
+    input
+        .map(|row| {
+            row.get_str("input_admission")
+                .map_err(|_| AppError::Forbidden("Invalid input admission".into()))
+        })
+        .transpose()
+}
+
+#[test]
+fn model_input_refuses_duplicate_evidence_even_with_inherited_input() {
+    let selection =
+        doc! {"kind":"selection","operation":{"kind":"raw_inference","input_admission":"original"}};
+    let input = doc! {"kind":"input_admission","input_admission":"resumed"};
+    assert_eq!(
+        model_input(&[input.clone(), selection.clone()]).unwrap(),
+        Some("original")
+    );
+    for rows in [
+        vec![selection.clone(), input.clone(), input.clone()],
+        vec![input.clone(), selection.clone(), selection.clone()],
+        vec![input.clone(), input],
+        vec![selection.clone(), selection],
+    ] {
+        assert!(matches!(
+            model_input(&rows),
+            Err(AppError::AssistantModelAuthorityChanged)
+        ));
     }
 }

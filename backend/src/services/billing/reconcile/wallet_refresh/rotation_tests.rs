@@ -242,6 +242,10 @@ async fn refresh_passes_101_raw_deferrals_with_switches_off() {
         .insert_one(&meter)
         .await
         .unwrap();
+    f.db.collection::<Document>(METER)
+        .update_one(doc! {"_id":&meter.id}, doc! {"$set":{"raw_attempt":"open"}})
+        .await
+        .unwrap();
     ready_test_replica(&f.db).await;
     stop_test_replica(&f.db).await;
     f.db.collection::<Document>(REPLICAS)

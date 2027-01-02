@@ -36,7 +36,8 @@ async fn billing_pass_rate_sync_disabled_omits_rate_card_claim() {
     reconciler.run_once().await.unwrap();
     {
         let commands = seen.lock().unwrap();
-        assert_eq!(commands.len(), 53, "explicitly disabled rate sync");
+        assert_grant_clock_read(&commands);
+        assert_eq!(commands.len(), 54, "explicitly disabled rate sync");
         assert!(!commands.iter().any(|(kind, command)| {
             kind == "findAndModify" && command.get_str(kind).ok() == Some(CARDS)
         }));

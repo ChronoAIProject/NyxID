@@ -96,7 +96,7 @@ fn authorize_agent(
     Ok(())
 }
 
-async fn find_agent(
+pub(super) async fn find_agent(
     facts: &delegated::WorkspaceFacts<'_>,
     id: &AgentId,
 ) -> Result<guild_client::contract::runtime::Agent> {
@@ -104,17 +104,21 @@ async fn find_agent(
         limit: Some(200),
         ..Default::default()
     };
+    let mut seen = std::collections::HashSet::new();
     for _ in 0..6 {
         let page = facts.agents(&query).await?;
         if let Some(agent) = page.items.into_iter().find(|agent| &agent.id == id) {
             return Ok(agent);
         }
         let Some(cursor) = page.next_cursor else {
-            break;
+            return Err(Error::Missing);
         };
+        if cursor.is_empty() || cursor.len() > 512 || !seen.insert(cursor.clone()) {
+            return Err(Error::Unavailable);
+        }
         query.cursor = Some(cursor);
     }
-    Err(Error::Missing)
+    Err(Error::Unavailable)
 }
 
 async fn prepare_agent(
@@ -633,11 +637,11 @@ async fn create(
     body.expected_values = w.expected_values;
     body.review = match w.review {
         ReviewPolicy::Unknown => ReviewPolicy::None,
-        ReviewPolicy::Leader => {
-            if !matches!(assignee, Assignee::Department(_)) {
+        leader @ ReviewPolicy::Leader { .. } => {
+            if !matches!(assignee, Assignee::Department { .. }) {
                 body.department_id = Some(w.department_id.ok_or(Error::Changed)?);
             }
-            ReviewPolicy::Leader
+            leader
         }
         other => other,
     };

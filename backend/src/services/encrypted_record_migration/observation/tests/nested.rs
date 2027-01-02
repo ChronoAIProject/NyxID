@@ -57,10 +57,30 @@ async fn approvals(f: &Family, k: &EncryptionKeys, current: bool) {
             };
             arm.insert(name, bin(bytes));
         }
-        let row = doc! {"_id":"row","user_id":"owner","execution_proposal":{"version":i as i32+1,slot:&arm}};
+        let mut row = doc! {"_id":"row","user_id":"owner","execution_proposal":{"version":i as i32+1,slot:&arm}};
+        paths.insert("execution_proposal.program_result".to_owned());
+        if current {
+            let raw = serde_json::to_vec(&serde_json::json!({"status":200,"headers":[],"body":"x".repeat(300_000),"partial":false})).unwrap();
+            let bytes = seal(
+                k,
+                f.collection(),
+                "row",
+                "owner",
+                &["execution_proposal", "program_result"],
+                &raw,
+            )
+            .await;
+            row.get_document_mut("execution_proposal")
+                .unwrap()
+                .insert("program_result", bin(bytes));
+        }
         let out = check(k, f, &row, &parents).await;
         assert!(out.findings.is_empty(), "{slot} {:?}", out.findings);
-        assert_eq!(materials(&out).count(), 2);
+        assert_eq!(materials(&out).count(), 2 + usize::from(current));
+        if current {
+            row.insert("user_id", "different");
+            assert!(!check(k, f, &row, &parents).await.findings.is_empty());
+        }
         mixed.insert(slot, arm);
     }
     assert_eq!(paths, f.fields().map(str::to_owned).collect());
@@ -78,7 +98,7 @@ async fn approvals(f: &Family, k: &EncryptionKeys, current: bool) {
     assert!(!out.findings.is_empty());
     row.remove("execution_proposal");
     let empty = check(k, f, &row, &parents).await;
-    assert_eq!(empty.instances.len(), 8);
+    assert_eq!(empty.instances.len(), 9);
     assert!(empty.findings.is_empty());
 }
 

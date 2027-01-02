@@ -38,10 +38,11 @@ breakdown, not the report's filter or overall granted amount.
 
 One bounded snapshot aggregation reads the immutable billing ledger. Legacy
 `grant_issued` and `grant_consumed` events use integer micros when present,
-otherwise whole-credit amounts. Exact v2 movements count only the credit source
-leg: `platform:promotions` for `grant_issued`, and
-`grant:{reference_id}` for `grant_consumed`. The corresponding debit leg must
-never be added again. Wallet usage, allowance units, expiry, revocation, top-ups,
+otherwise whole-credit amounts. Exact v2 issuance counts the credit to
+`platform:promotions`. Consumption counts the credit to `grant:{reference_id}`
+and subtracts returns debited to that account on their posting day. Net
+usage can be negative in the total or any breakdown.
+Wallet usage, allowance units, expiry, revocation, top-ups,
 pending/unledgered grants and future schedules are excluded. Scheduled issuance
 counts once through its existing journal deduplication identity. Financial
 ownership comes from ledger `owner_id`; no membership expansion participates.
@@ -194,6 +195,17 @@ stacked bars and a lavender request line. Donuts use slim tonal segments. Grid l
 are quiet and legends use small color dots. Hover markers and tooltips expose exact
 values; unknown costs still leave gaps. Every gradient is scoped to its chart
 instance so duplicated panels render independently.
+
+Sandbox CPU, memory and disk corrections can land on a later UTC day.
+A day with only a return has negative units and costs, including wallet and
+grant shares. Counts of requests, events and tokens remain nonnegative.
+The web client checks known count units in quantity maps, chart totals,
+points, series and slices. It accepts signed values for Sandbox units,
+costs and unfamiliar units so a new unit can appear before a client update.
+Each period, service and account includes those signed amounts in its net
+total. A pie with a negative category displays horizontal bars for that
+response. Combined charts stack positive and negative bars separately.
+A return counts as activity even when net usage is zero.
 
 Panels retain NyxID's shared card background, text, border, radius, shadow, and
 heading styles in both themes. Chart colors cannot recolor cards, headers, or

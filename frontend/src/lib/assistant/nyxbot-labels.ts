@@ -265,9 +265,9 @@ function moved(detail: string, t: typeof translateUi) {
 // Ignore the origin. Only a final, unindented server line can offer
 // the local link. External values have indented continuation lines.
 function workspaceQuestion(detail: string, t: typeof translateUi) {
-  const suffix = /\n(?:NyxBot can’t answer for you\. |To answer, start with (Q[a-f0-9]{10}) and a space\. Your exact words go to the workspace\. This code works for 7 days\.\n)Answer here: https?:\/\/[^\s/?#]+(\/\S+)$/.exec(detail);
+  const suffix = /\n(?:NyxBot can’t answer for you\. |To answer, start with (Q[a-f0-9]{10}) and a space\. (?:Your exact words go to the workspace|(Choose one of the listed answers))\. This code works for 7 days\.\n)Answer here: https?:\/\/[^\s/?#]+(\/\S+)$/.exec(detail);
   if (!suffix) return { detail: moved(detail, t) };
-  const [, code, answerHref] = suffix;
+  const [, code, closed, answerHref] = suffix;
   if (!answerHref?.includes("&ask=") || !workspaceQuestionPath.test(answerHref)) return { detail };
   // Only translate the server's frame. Quotes and indentation delimit the
   // original speaker, title, question, choices and optional parent title.
@@ -285,9 +285,9 @@ function workspaceQuestion(detail: string, t: typeof translateUi) {
     if (goal) question += " " + t("This is part of “{{title}}”.", { title: goal });
   }
   return {
-    detail: question + reason + "\n" + (code
-        ? t("To answer, start with {{code}} and a space. Your exact words go to the workspace. This code works for 7 days.", { code })
-        : t("NyxBot can’t answer for you.")),
+    detail: question + reason + "\n" + (!code ? t("NyxBot can’t answer for you.")
+      : closed ? t("To answer, start with {{code}} and a space. Choose one of the listed answers. This code works for 7 days.", { code })
+      : t("To answer, start with {{code}} and a space. Your exact words go to the workspace. This code works for 7 days.", { code })),
     answerHref,
   };
 }
@@ -381,6 +381,10 @@ export function describeEventNotice(text: string, t = translateUi): EventNotice 
   const notice = text.trim();
   const prepared = /^(.{1,100}) prepared this team\.$/u.exec(notice);
   if (prepared) return { kind: "notice", tone: "neutral", summary: t("{{app}} prepared this team.", { app: prepared[1] }) };
+  const choices = /^Try the same code again with one of these answers \((“[^“”]*”(?:, “[^“”]*”)*)\)\.$/.exec(notice);
+  if (choices) return {
+    kind: "notice", tone: "warning", summary: t("Try the same code again with one of these answers ({{choices}}).", { choices: choices[1] }),
+  };
   const expired = /^(This code expired, so open the question in Workspaces|This code is no longer available, so open Workspaces) at https?:\/\/[^\s/?#]+(\/\S+)$/.exec(notice);
   if (expired?.[2] && workspaceQuestionPath.test(expired[2])) {
     return {
@@ -391,12 +395,16 @@ export function describeEventNotice(text: string, t = translateUi): EventNotice 
     };
   }
   switch (notice) {
+    case "Follow agent setup in the workspace.":
+      return { kind: "notice", tone: "neutral", summary: t("Follow agent setup in the workspace.") };
     case "Your answer was sent to the workspace.":
       return { kind: "notice", tone: "success", summary: t("Your answer was sent to the workspace.") };
     case "This question was already answered or canceled.":
       return { kind: "notice", tone: "neutral", summary: t("This question was already answered or canceled.") };
     case "The question changed. Read the current question and confirm a new answer.":
       return { kind: "notice", tone: "warning", summary: t("The question changed. Check the current question in Workspaces.") };
+    case "Please answer this question on the workspace page.":
+      return { kind: "notice", tone: "warning", summary: t("Please answer this question on the workspace page.") };
     case "The workspace did not accept this answer. Check the current question in Workspaces.":
       return { kind: "notice", tone: "warning", summary: t("The workspace did not accept this answer.") };
     case "Sending could not be confirmed. Try the same answer again before the code expires.":

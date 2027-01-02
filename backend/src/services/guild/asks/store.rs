@@ -76,6 +76,7 @@ fn executing(row: &Job) -> &'static str {
 
 fn ended() -> Document {
     doc! {"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"lease_until":null,"due_at":null,"sealed":null,
+    "refused_routes":"$$REMOVE",
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}
 }
 
@@ -278,6 +279,28 @@ pub(super) async fn requeue(db: &Database, row: &Job, at: DateTime) -> AppResult
     Ok(None)
 }
 
+// Retire the refused envelope before another worker can take the lease.
+// Keep the original start, deadline and every turn for cumulative metering.
+pub(super) async fn reroute(
+    db: &Database,
+    row: &Job,
+    target: Assignee,
+) -> AppResult<Option<DateTime>> {
+    let id = match &target {
+        Assignee::Agent(id) => id.as_str(),
+        Assignee::Department { id, .. } => id.as_str(),
+        Assignee::Member(id) => id.as_str(),
+    };
+    let mut filter = continued(row);
+    filter.insert("phase", "sending");
+    let at = DateTime::now();
+    let result = jobs(db).update_one(filter, doc! {
+        "$push":{"refused_routes":super::super::routing::digest(id)},
+        "$set":{"phase":"pending","sealed":null,"pending_meter":false,"slot_wait":false,"lease_until":null,"due_at":at}
+    }).await?;
+    Ok((result.matched_count == 1).then_some(at))
+}
+
 pub(super) async fn renew(db: &Database, row: &Job) -> AppResult<Job> {
     let until = doc! {"$add":["$$NOW",limits::LOCAL_LEASE_MS]};
     jobs(db)
@@ -332,8 +355,11 @@ pub(super) async fn defer(db: &Database, row: &Job, at: DateTime) -> AppResult<(
 pub(in crate::services::guild) fn share(row: &Job) -> Document {
     let mut filter = doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
     "user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
-    "desired":true,"status":{"$in":["active","pending","retrying"]},"observed_generation":row.generation};
+    "desired":true,"status":{"$in":["active","pending","retrying"]}};
     super::super::organization::select(row.owner_kind, &mut filter);
+    if !row.owner_kind.is_person() {
+        filter.insert("observed_generation", row.generation);
+    }
     filter
 }
 
@@ -425,19 +451,22 @@ async fn admit_in_session(
     if DateTime::now() >= deadline {
         return Ok(Admission::Pass(Reason::Timeout));
     }
-    if db
+    let Some(binding) = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(share(row))
         .session(&mut *tx)
         .await?
-        .is_none()
-    {
+        .filter(Share::continues_registration)
+    else {
         if !row.owner_kind.is_person() {
             // Re-enter the whole gate. A confirmation hold can race the
             // directory check, and a withdrawal is terminal there.
             return Err(invalid());
         }
         return Ok(Admission::Pass(Reason::Stopped));
+    };
+    if binding.observed_generation != Some(row.generation) {
+        return Err(invalid());
     }
     if (row.phase != "pending" && row.phase != executing(row))
         || row.admitted_epoch == Some(row.epoch)
@@ -569,7 +598,7 @@ pub(super) async fn seal(
     let saved = jobs(db)
         .find_one_and_update(
             filter,
-            vec![doc! {"$set":{"phase":"sending","pending_meter":pending_meter,"credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
+            vec![doc! {"$set":{"phase":"sending","pending_meter":pending_meter,"credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed,"deadline":row.deadline}}],
         )
         .return_document(ReturnDocument::After)
         .await?

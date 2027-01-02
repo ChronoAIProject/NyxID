@@ -23,7 +23,8 @@ a source collection:
 }
 ```
 
-Rows are newest first. A subsection exports at most 10,000 rows. Its count query
+Rows are newest first. `billing.credit_offer_claims` sorts by `claimed_at`
+and then by claim ID, both descending. A subsection exports at most 10,000 rows. Its count query
 stops at 10,001 matching rows, across every kind of record. `total_count` remains
 a numeric count: when `total_count_exact` is true it is the full matching total;
 when false it is a lower bound (normally 10,001), and more rows may exist.
@@ -125,6 +126,12 @@ metadata is included. Organization invites belong to the org; their issuer's
 attribution does not grant access. The redeemer can export their own redemption
 metadata, without the issuer's identity or the invitation token.
 
+The `owner_id` indexes on `mcp_program_runs` and `mcp_program_callers` support
+personal ownership. Export includes only run times, state and counters for
+the retention period. `steps` counts total fuel and `fuel` counts the last
+replay. The export excludes caller slots, lookup digests, unresolved
+claims, leases, source, inputs, requests, decisions, answers and logs.
+
 ### Complete subsection map
 
 Every declared registry export view has one subsection; a source collection may have multiple explicitly scoped views. The following table is the version-1 field contract; fields containing dates use RFC3339 strings, Decimal128 values use decimal strings, and binary values are omitted. Per-collection allowlists include the visible authored fields for that source: conversation `title`; agent `name`, `description`, `display_name`, `persona`, `voice_instructions`, and the requesting person's own `memory.text`; private-note `notes.text`; feedback `comment`; trigger labels, schedules, and assistant instructions; endpoint labels and URLs; connection labels and metadata; node names; channel-bot labels; OAuth client names, redirect URIs and scopes; and service-account names and descriptions. Shared/team memory, system-injected instructions, and group messages whose `author_user_id` is another person are excluded.
@@ -183,6 +190,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account_activity` | `feature_flag_overrides` | `created_at`, `updated_at` |
 | `account_activity` | `invite_codes` | `usages.user_id`, `usages.used_at`, `created_at`, `updated_at` |
 | `account_activity` | `invocation_diagnostics` | `actor_user_id`, `state`, `created_at`, `completed_at`, `expires_at` |
+| `account_activity` | `mcp_program_runs` | `created_at`, `updated_at`, `finished_at`, `state`, `calls`, `changes`, `steps`, `fuel` |
 | `account_activity` | `mcp_session_notifications` | `created_at`, `expires_at` |
 | `account_activity` | `openclaw_channel_mappings` | `nyxid_user_id`, `channel`, `channel_user_id`, `created_at`, `updated_at` |
 | `account_activity` | `org_channel_link_challenges` | `user_id`, `org_id`, `state`, `created_at`, `expires_at` |
@@ -238,8 +246,8 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_notifications` | `user_id`, `kind`, `created_at`, `updated_at`, `expires_at` |
 | `assistant` | `assistant_onboarding` | `intro_version`, `outcome`, `topics`, `work_style`, `created_at`, `updated_at` |
 | `assistant` | `assistant_resources` | `user_id`, `conversation_id`, `created_at`, `expires_at` |
-| `assistant` | `assistant_service_execution` | `user_id`, `conversation_id` |
-| `assistant` | `assistant_settings` | `access_mode`, `skip_destructive_confirmation`, `timezone`, `voice.model`, `voice.language`, `voice.voice`, `voice.input_mode`, `notifications.push.automation_result`, `notifications.push.automation_problem`, `notifications.push.needs_decision`, `notifications.push.agent_update`, `notifications.push.chat_update`, `notifications.push.group_mention`, `updated_at` |
+| `assistant` | `assistant_service_execution` | `user_id`, `conversation_id`, `kind`, `source.type`, `source.id`, `source.workspace_ask.ask`, `source.workspace_ask.item`, `source.workspace_ask.revision`, `unread`, `created_at`, `updated_at`, `read_at`, `resolved_at`, `expires_at` |
+| `assistant` | `assistant_settings` | `access_mode`, `skip_destructive_confirmation`, `timezone`, `voice.model`, `voice.language`, `voice.voice`, `voice.input_mode`, `notifications.push.automation_result`, `notifications.push.automation_problem`, `notifications.push.needs_decision`, `notifications.push.agent_update`, `notifications.push.chat_update`, `notifications.push.group_mention`, `workspace_ask_chat`, `updated_at` |
 | `assistant` | `assistant_skill_draft_attempts` | `user_id`, `conversation_id`, `created_at` |
 | `assistant` | `assistant_tool_results` | `actor_id`, `conversation_id`, `expires_at` |
 | `assistant` | `assistant_voice_announcements` | `user_id`, `conversation_id`, `state`, `text`, `created_at`, `expires_at` |
@@ -267,6 +275,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `workspace_templates` | `user_id`, `template_id`, `generation`, `visibility`, `created_at` |
 | `billing` | `country_tax` | `owner_id`, `status`, `reason`, `country`, `evaluated_profile_version`, `managed_country`, `managed_tax_code`, `updated_at` |
 | `billing` | `credit_grants` | `recipient_user_id`, `target_kind`, `amount`, `remaining`, `reserved`, `scope`, `expires_at`, `reason`, `status`, `created_at`, `updated_at`, `consumed_at`, `expired_at`, `revoked_at` |
+| `billing` | `credit_offer_claims` | `offer_id`, `user_id`, `claimed_at` |
 | `billing` | `credit_schedule_recipients` | `schedule_id`, `recipient_user_id`, `anchor_at`, `next_due_at`, `is_eligible`, `created_at`, `updated_at` |
 | `billing` | `invoice_fx_snapshots` | `owner_id`, `lago_invoice_id`, `invoice_number`, `issuing_date`, `applied_sg_tax_codes`, `revision`, `current.fx_rate_id`, `current.sgd.currency`, `current.sgd.fx_rate_id`, `current.sgd.fx_rate`, `current.sgd.fx_effective_date`, `current.sgd.fx_source`, `current.sgd.rounding_mode`, `current.sgd.subtotal_cents`, `current.sgd.tax_cents`, `current.sgd.rounding_adjustment_cents`, `current.sgd.total_cents`, `current.sgd.prepaid_credits_applied_cents`, `current.sgd.amount_due_cents`, `current.usd.subtotal`, `current.usd.tax_total`, `current.usd.total`, `current.usd.prepaid_credits_applied`, `current.usd.amount_due`, `current.computed_at` |
 | `billing` | `profile` | `owner_id`, `version`, `customer_type`, `legal_name`, `registration_number`, `tax_id`, `address.line1`, `address.line2`, `address.city`, `address.state`, `address.postal_code`, `address.country`, `source`, `updated_at`, `lago_sync_status`, `lago_synced_version`, `lago_synced_at` |
@@ -440,7 +449,7 @@ They intentionally omit unknown fields during round-trip validation.
 | `assistant_learning_migrations` | `assistant_agent_learning_review::backfill_package_format`: global migration marker. |
 | `assistant_notification_push_budgets` | `assistant_notification_service::claim_push`: reservation timestamp array. |
 | `assistant_notification_push_sources` | `assistant_notification_service::claim_push`: deduplication reservation. |
-| `assistant_service_execution` | `assistant_service_execution::check_inner/attach_org_offer`: acknowledgement-to-execution binding envelope. |
+| `assistant_service_execution` | `assistant_service_execution::check_inner/attach_org_offer`: acknowledgement-to-execution binding envelope. Workspace requests in the same collection use the notification model. Only these rows include the workspace, request, optional item, revision, read state and timestamps. Member, runtime, delivery and cursor details stay private. |
 | `encrypted_record_migration_findings` | `encrypted_record_migration::advance`: keyed diagnostic document, excluded from export. |
 | `encrypted_record_migration_runs` | `encrypted_record_migration::start`: migration coordination document, excluded from export. |
 | `machine_orphan_inventory` | Retained read-only diagnostic investigation document (no active writer; historical rows remain exportable). |

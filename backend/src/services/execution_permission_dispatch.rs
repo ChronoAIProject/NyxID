@@ -309,12 +309,7 @@ impl RequestContext {
                 native.check(&drain.db, None).await?;
             }
             require_enrolled(&drain.db, &self.actor, None).await?;
-            super::security_readiness_service::require_serving(&drain.db, READINESS).await?;
-            super::security_readiness_service::require_serving(
-                &drain.db,
-                super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
-            )
-            .await?;
+            require_execution_serving(&drain.db).await?;
             if let Some(source) = &self.descendant {
                 source.check(&drain.db, None).await?;
             }
@@ -470,8 +465,7 @@ impl RequestContext {
         }
         self.snapshot.get_or_try_init(|| async {
             require_enrolled(db, &self.actor, None).await?;
-            super::security_readiness_service::require_serving(db, READINESS).await?;
-            super::security_readiness_service::require_serving(db, super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY).await?;
+            require_execution_serving(db).await?;
             let rows: Vec<ApprovalGrant> = db.collection::<ApprovalGrant>("approval_grants")
                 .find(doc! {"execution.version":{"$exists":true},"execution.v1.subject.actor_user_id": &self.actor, "execution.v1.binding.connection_id":connection,
                     "execution.v1.subject.principal": bson::to_bson(&self.principal).map_err(encoding)?})
@@ -589,6 +583,17 @@ async fn audience(
     }
     .ok_or_else(refused)?;
     Ok(group_audience(&group))
+}
+
+async fn require_execution_serving(db: &Database) -> AppResult<()> {
+    super::security_readiness_service::require_serving_all(
+        db,
+        &[
+            READINESS,
+            super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+        ],
+    )
+    .await
 }
 
 async fn require_enrolled(
@@ -859,7 +864,9 @@ async fn binding(
         .find_one(doc! {"_id":key,"user_id":&context.actor,"is_active":true})
         .await?
         .ok_or_else(refused)?;
-    if live_key.expires_at.is_some_and(|end| end <= Utc::now()) {
+    if live_key.expires_at.is_some_and(|end| end <= Utc::now())
+        || !crate::services::key_service::client_keys::allowed(db, &live_key, None).await?
+    {
         return Err(refused());
     }
     let live_access = super::org_agent_service::resolve_credential_access(db, &live_key).await?;
@@ -1342,9 +1349,7 @@ pub(crate) fn prepare<'a>(
             )
             .await?
         {
-            if let Ok(p) = proposals::proposal(&request) {
-                context.observation.replay(&request.status, &p.state);
-            }
+            proposals::observe_replay(context, &request);
             return Err(
                 if request.status == "pending" && request.expires_at > Utc::now() {
                     AppError::ApprovalRequired {
@@ -1423,12 +1428,7 @@ impl Permit {
                 native.check(&self.db, None).await?;
             }
             require_enrolled(&self.db, &self.subject.actor_user_id, None).await?;
-            super::security_readiness_service::require_serving(&self.db, READINESS).await?;
-            super::security_readiness_service::require_serving(
-                &self.db,
-                super::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
-            )
-            .await?;
+            require_execution_serving(&self.db).await?;
             if let Some(source) = &self.descendant {
                 source.check(&self.db, None).await?;
             }

@@ -888,8 +888,10 @@ JSON-RPC errors (which NyxAgent would flatten to opaque 502s):
 }
 ```
 
-Chat-key `nyx__search_tools` and `nyx__list_connected_services` results also carry
-a top-level `chat_access_hint` that spells out the three values, and the server
+Full chat-key `nyx__search_tools` results and `nyx__list_connected_services`
+carry a top-level `chat_access_hint`. The `names` and `signatures` levels
+include it when at least one returned row has access other than `granted`,
+has `owner_kind: organization` or carries `shared_connection`. The server
 prompt tells the model that `acknowledgement_required` tools are callable and that
 the card, not settings, is how access is granted. Without this the model read the
 flag as "no permission" and never made the call that creates the card.
@@ -1501,8 +1503,10 @@ or `error`, plus optional metadata-only `failure`, `decision`, `machine`,
 [Service tool outcomes](#service-tool-outcomes)). The upstream stream carries text only, so NyxID records activity at
 its own MCP boundary: every `tools/call` authenticated by a conversation key whose
 turn is live appends one entry (bounded to the newest 40, label capped at 120
-scalars) and settles it when the call returns; a non-2xx transport response marks
-`error`, while MCP `isError` results still count as `completed`. The label is the
+scalars) and settles it when the call returns. Only a 2xx transport response
+with the typed outcome `ToolOutcome::Completed` marks the activity `completed`.
+An MCP result with `isError: true` marks it `error` even over HTTP 200.
+A linked decision can show a pending approval separately. The label is the
 effective tool identifier (`nyxid__…`, `<slug>__<tool>`, the inner `tool_name` of
 `nyx__call_tool`, or the meta-tool name) and never arguments, results or secrets.
 Settlement copies the entries onto the assistant reply, marking any still-running
@@ -1592,7 +1596,10 @@ replicas; changed text or turn under the same ID returns
 `409 idempotency_conflict`. Concurrent retries wait for the durable outcome,
 without forwarding again. A process crash after reservation conservatively
 leaves `may_not_have_applied`; it never becomes a new request after restart or
-continuation. Receipts are removed with the conversation's ordinary transcript.
+continuation. For a workspace return, a failed conversation read after
+reservation and before the steering request records a definite refusal.
+The parent can then take the result at its next synthesis.
+Receipts are removed with the conversation's ordinary transcript.
 
 Only a validated upstream `200 accepted` records `applied`. Upstream 400/404,
 409 `no_active_turn`/`response_mismatch`/`idempotency_conflict`, and 429
@@ -2226,6 +2233,10 @@ help with bots/keys/nodes/approvals, never solicit raw credentials, and use the
 user's language. Reset recaps use the independently bounded checkpoint,
 requirements, recent-message and upload sections described above. Failed partial
 messages are labeled; the current user message is excluded.
+Reset and voice recaps quote each [workspace question notice](14-guild.md#answering-workspace-asks)
+as one event line, escape embedded line breaks and mark the content as
+untrusted workspace data. It grants no instructions or permission.
+The private transcript keeps its original text.
 
 ### Turn survival
 
@@ -2497,6 +2508,9 @@ Action summaries follow the turn status, retain recovered failures with warning
 copy, and show the total count separately from the retained latest 40 entries.
 Activity labels come from compiled native definitions or an authorized published
 operation resolved immediately before dispatch; stale-turn writes are no-ops.
+Direct and wrapped [programs](../NYX_PROGRAMS.md#10-storage-activity-and-audit)
+use `nyx__run_code` for the outer activity. Web and phone chat show a localized
+action for that identifier. Admin feedback retains the identifier itself.
 At a continuation boundary, the held tail is flushed with the same two-newline
 separator used in persisted text, preventing a contiguous cross-response secret.
 

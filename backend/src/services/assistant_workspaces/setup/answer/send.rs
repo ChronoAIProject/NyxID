@@ -1,4 +1,5 @@
 use super::*;
+pub(super) const PERSON_REQUIRED: &str = "Please answer this question on the workspace page.";
 pub(super) const SENT: &str = "Your answer was sent to the workspace.";
 pub(super) const SETTLED: &str = "This question was already answered or canceled.";
 pub(super) const CHANGED: &str =
@@ -137,6 +138,7 @@ pub(super) async fn submit(
                     Ok(()) => SENT,
                     Err(Error::Reason(_, "already_answered")) => SETTLED,
                     Err(Error::Changed) => CHANGED,
+                    Err(Error::Reason(_, "person_required")) => PERSON_REQUIRED,
                     Err(_) => {
                         "The workspace did not accept this answer. Check the current question in Workspaces."
                     }

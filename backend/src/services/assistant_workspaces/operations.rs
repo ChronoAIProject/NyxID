@@ -9,8 +9,8 @@ use guild_client::contract::{
         UpdateWorkspaceLimits, WorkspaceLimits,
     },
     ids::{
-        AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
-        WorkItemId, WorkspaceId,
+        AgentId, AskId, CommentId, ContractId, DepartmentId, GuidanceId, MemberId, RunId,
+        RuntimeId, WorkItemId, WorkspaceId,
     },
     lifecycle::Status,
     operation::{EventOrder, Method, OPERATIONS, Repeat},
@@ -59,6 +59,7 @@ pub(super) mod roles;
 mod search;
 pub(super) mod starts;
 mod switches;
+mod workflows;
 pub(crate) use search::Search;
 
 const PAGE_SIZE: usize = 30;
@@ -99,6 +100,8 @@ impl From<AppError> for Error {
 
 #[derive(Clone, Copy)]
 enum ResponseContext {
+    Workflow,
+    Answer,
     WorkStats,
     SetReview,
     Copy,
@@ -121,6 +124,33 @@ impl Error {
         let Ok(problem) = parse::<Problem>(bytes) else {
             return fallback;
         };
+        if status == StatusCode::CONFLICT
+            && problem.code == "not_independent"
+            && matches!(context, Some(ResponseContext::Workflow))
+            && let Some(field) = problem
+                .errors
+                .iter()
+                .find(|e| e.field.starts_with("/roles/") && workflows::field(&e.field))
+        {
+            return Self::RequestBody {
+                path: field.field.clone(),
+                reason: "not_independent",
+                expected: Value::Null,
+            };
+        }
+        if matches!(status.as_u16(), 400 | 422)
+            && let Some(field) = problem.errors.iter().find(|e| match context {
+                Some(ResponseContext::Workflow) => workflows::field(&e.field),
+                Some(ResponseContext::Answer) => e.field == "/answer/text",
+                _ => false,
+            })
+        {
+            return Self::RequestBody {
+                path: field.field.clone(),
+                reason: "invalid_value",
+                expected: Value::Null,
+            };
+        }
         if matches!(status.as_u16(), 400 | 422)
             && let Some(e) = problem
                 .errors
@@ -147,7 +177,9 @@ impl Error {
                 .any(|e| e.field == "/review" || e.field.starts_with("/review/"))
         {
             return match source {
-                ResponseContext::WorkStats => fallback,
+                ResponseContext::WorkStats
+                | ResponseContext::Workflow
+                | ResponseContext::Answer => fallback,
                 ResponseContext::SetReview => Self::Reason(status, "reviewer_unavailable"),
                 ResponseContext::Copy => {
                     Self::Reason(StatusCode::BAD_REQUEST, "copy_reviewer_unavailable")
@@ -251,11 +283,15 @@ enum View {
     Messages,
     Questions,
     Invitations,
+    #[serde(untagged)]
+    Workflow(workflows::View),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    contract: Option<ContractId>,
+    number: Option<u32>,
     q: Option<String>,
     status: Option<Status>,
     from_comment_id: Option<CommentId>,
@@ -300,6 +336,9 @@ impl Change {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Workflow {
+        command: Box<workflows::Command>,
+    },
     LinkAgentKey {
         agent: AgentId,
         key_id: Uuid,
@@ -501,7 +540,7 @@ impl From<Assignment> for Assignee {
     fn from(value: Assignment) -> Self {
         match value {
             Assignment::Agent(id) => Self::Agent(id),
-            Assignment::Department(id) => Self::Department(id),
+            Assignment::Department(id) => Self::from(id),
         }
     }
 }
@@ -567,6 +606,7 @@ impl DepartmentFields {
     fn create(self) -> Result<CreateDepartment> {
         let fields = self.update()?;
         Ok(CreateDepartment {
+            roles: vec![],
             external_id: None,
             name: fields.name.ok_or(Error::Invalid)?,
             description: fields.description.unwrap_or_default(),
@@ -672,6 +712,8 @@ struct Switch {
 
 #[derive(Deserialize, Serialize)]
 struct Agent {
+    #[serde(default, skip_serializing)]
+    supports: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed: Option<AgentRemoval>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -715,6 +757,8 @@ struct Department {
 
 #[derive(Deserialize, Serialize)]
 struct Member {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_role: Option<Role>,
     id: MemberId,
     display_name: String,
     active: bool,
@@ -729,6 +773,10 @@ struct Connection {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<guild_client::contract::contracts::WorkItemContract>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<guild_client::contract::contracts::WorkItemStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unclaimed_until: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -810,7 +858,7 @@ impl Serialize for ItemReview {
         match &self.review {
             ReviewPolicy::None => json!({}),
             ReviewPolicy::Unknown => json!({"unknown_review":true}),
-            ReviewPolicy::Leader => {
+            ReviewPolicy::Leader { .. } => {
                 json!({"leader_review":true,"revisions_requested":self.revisions_requested})
             }
             ReviewPolicy::Reviewer { reviewer } => {
@@ -1131,6 +1179,7 @@ fn transport_reason(error: &reqwest::Error) -> &'static str {
 }
 
 pub(super) enum Resource<'a> {
+    Contract(&'a ContractId, Option<u32>),
     Trigger(&'a guild_client::contract::ids::TriggerId),
     Subject(Uuid),
     Erasure(&'a guild_client::contract::ids::ErasureId),
@@ -1165,6 +1214,11 @@ pub(super) fn call(
         segments.pop_if_empty();
         for part in op.path.trim_start_matches('/').split('/') {
             let segment = match (part, &resource) {
+                ("{contract_id}", Some(Resource::Contract(id, _))) => id.as_str(),
+                ("{number}", Some(Resource::Contract(_, Some(number)))) if *number > 0 => {
+                    segments.push(&number.to_string());
+                    continue;
+                }
                 ("{erasure_id}", Some(Resource::Erasure(id))) => id.as_str(),
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
@@ -1214,7 +1268,11 @@ pub(super) fn call(
         (Method::Delete, Repeat::Natural)
             if matches!(
                 name,
-                "removeMember" | "deleteTrigger" | "removeAgentKey" | "archiveAgent"
+                "removeMember"
+                    | "deleteTrigger"
+                    | "removeAgentKey"
+                    | "archiveAgent"
+                    | "revokeContractApproval"
             ) =>
         {
             config.http.delete(url)
@@ -1230,7 +1288,7 @@ pub(super) fn call(
         (Method::Put, Repeat::Natural)
             if matches!(
                 name,
-                "putMember" | "putConnection" | "putAgent" | "putAgentKey"
+                "putMember" | "putConnection" | "putAgent" | "putAgentKey" | "approveContract"
             ) =>
         {
             config.http.put(url)
@@ -1309,7 +1367,7 @@ impl Call {
         invalid: Option<&std::sync::atomic::AtomicBool>,
         context: Option<ResponseContext>,
     ) -> Result<Vec<u8>> {
-        let (client, request) = self
+        let (mut client, request) = self
             .request
             .header(header::AUTHORIZATION, bearer.clone())
             .build_split();
@@ -1318,17 +1376,34 @@ impl Call {
         // valid page may exceed our response bound, even with a cursor.
         // Only a list GET can shrink. Keep its position, filters, authority
         // and the original time budget over all attempts.
-        // A read changes nothing, so a broken connection gets one more try.
         let name = self.name;
         let mut reconnect = true;
+        let mut timeout_reason = "timeout";
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let retry = (request.method() == reqwest::Method::GET)
                     .then(|| request.try_clone())
                     .flatten();
-                let reason = match client.execute(request).await {
-                    Err(error) => transport_reason(&error),
-                    Ok(response) => {
+                let send = client.execute(request);
+                let response = if retry.is_some() && reconnect {
+                    // Allow the three-second connection budget plus a second for
+                    // headers. A second attempt gets the remaining time.
+                    timeout_reason = "first_read_no_headers";
+                    tokio::time::timeout(Duration::from_secs(4), send)
+                        .await
+                        .ok()
+                } else {
+                    if retry.is_some() {
+                        timeout_reason = "second_read_no_headers";
+                    }
+                    Some(send.await)
+                };
+                let reason = match response {
+                    None => timeout_reason,
+                    Some(Err(error)) if error.is_timeout() => timeout_reason,
+                    Some(Err(error)) => transport_reason(&error),
+                    Some(Ok(response)) => {
+                        timeout_reason = "timeout";
                         let status = response.status();
                         // An older or disabled report answers 503.
                         let expected = status == StatusCode::SERVICE_UNAVAILABLE
@@ -1340,16 +1415,25 @@ impl Call {
                                 "Workspaces answered with a server error"
                             );
                         }
-                        match Self::bounded(response, self.success, &bearer, invalid, context)
-                            .await?
+                        match Self::bounded(response, self.success, &bearer, invalid, context).await
                         {
-                            Reply::Whole(bytes) => return Ok(bytes),
-                            Reply::Broken { reason, refused } => {
+                            Err(_)
+                                if status == StatusCode::SERVICE_UNAVAILABLE
+                                    && !expected
+                                    && reconnect
+                                    && retry.is_some() =>
+                            {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                "service_unavailable"
+                            }
+                            Err(error) => return Err(error),
+                            Ok(Reply::Whole(bytes)) => return Ok(bytes),
+                            Ok(Reply::Broken { reason, refused }) => {
                                 // Without its text a refusal says too little to act on.
                                 reconnect &= !refused;
                                 reason
                             }
-                            Reply::TooLarge => {
+                            Ok(Reply::TooLarge) => {
                                 request = retry.ok_or(Error::Unavailable)?;
                                 let mut query: Vec<_> =
                                     request.url().query_pairs().into_owned().collect();
@@ -1381,6 +1465,8 @@ impl Call {
                     && let Some(again) = retry
                 {
                     tracing::info!(operation = name, reason, "Workspaces read is repeated");
+                    // A cloned client shares its connection pool, including HTTP/2.
+                    client = super::Config::http_client().map_err(|_| Error::Unavailable)?;
                     request = again;
                     continue;
                 }
@@ -1392,7 +1478,7 @@ impl Call {
         .map_err(|_| {
             tracing::warn!(
                 operation = name,
-                reason = "timeout",
+                reason = timeout_reason,
                 "Workspaces did not answer"
             );
             Error::Unavailable
@@ -1713,6 +1799,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if let View::Workflow(view) = query.view {
+        return Box::pin(workflows::read(state, person, view, query)).await;
+    }
+    if query.contract.is_some() || query.number.is_some() {
+        return Err(Error::Invalid);
+    }
     let discussion = matches!(query.view, View::Comments) && query.item.is_some();
     if (query.from_comment_id.is_some() && !discussion)
         || (query.q.is_some()
@@ -1755,6 +1847,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        contract: None,
+        number: None,
         q,
         status,
         from_comment_id,
@@ -1886,7 +1980,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Computer
+        View::Workflow(_)
+        | View::Computer
         | View::AgentKeys
         | View::Activity
         | View::Usage
@@ -1977,7 +2072,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         _ => None,
     };
     let mut page = match view {
-        View::Computer
+        View::Workflow(_)
+        | View::Computer
         | View::AgentKeys
         | View::Activity
         | View::Usage
@@ -2278,6 +2374,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         action,
     } = change;
     let ws = workspace.as_ref();
+    let answered = match &action {
+        Action::Route { ask, .. }
+        | Action::Decide { ask, .. }
+        | Action::Answer { ask, .. }
+        | Action::Review { ask, .. } => Some(ask.clone()),
+        _ => None,
+    };
     let new_workspace = matches!(action, Action::NewWorkspace { .. });
     if !matches!(
         action,
@@ -2307,7 +2410,11 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let directed =
         matches!(&action,Action::Comment{mentioned_agents,..} if !mentioned_agents.is_empty());
     let creating = matches!(action, Action::Create { .. });
-    let review = matches!(action, Action::SetReview { .. }).then_some(ResponseContext::SetReview);
+    let review = match action {
+        Action::SetReview { .. } => Some(ResponseContext::SetReview),
+        Action::Answer { .. } => Some(ResponseContext::Answer),
+        _ => None,
+    };
     let restore = matches!(action, Action::RestoreAgent { .. });
     let coordinator = matches!(
         action,
@@ -2317,6 +2424,16 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         }
     );
     let (mut request, body) = match action {
+        Action::Workflow { command } => {
+            return Box::pin(workflows::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                key,
+                *command,
+            ))
+            .await;
+        }
         Action::LinkAgentKey { agent, key_id } => {
             return Box::pin(computer::keys::change(
                 state,
@@ -2681,6 +2798,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 None => Owner::Person(person.user.to_string()),
             };
             let body = value(CreateWorkspace {
+                questions_to_people: None,
                 external_id: None,
                 organization_access: access.map(Into::into),
                 owner,
@@ -2912,6 +3030,10 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     } else {
         answer?
     };
+    if let (Some(ws), Some(ask)) = (ws, answered) {
+        crate::services::guild::notices::answered(&state.db, &person.user.to_string(), ws, &ask)
+            .await;
+    }
     if new_workspace {
         value(parse::<Created<WorkspaceId>>(&bytes)?)
     } else if creating {
@@ -2924,6 +3046,148 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    // Hold each connection independently so a late reply on the first
+    // cannot serve the second request.
+    async fn delayed_read(
+        method: reqwest::Method,
+        headers: [u64; 2],
+        body: u64,
+        invalidate: bool,
+    ) -> (Result<Vec<u8>>, usize, Duration) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/items?limit=7", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let invalid = Arc::new(AtomicBool::new(false));
+        let count = seen.clone();
+        let flag = invalid.clone();
+        let server = tokio::spawn(async move {
+            let mut replies = tokio::task::JoinSet::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    if stream.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let attempt = count.fetch_add(1, Ordering::SeqCst);
+                if invalidate {
+                    flag.store(true, Ordering::Release);
+                }
+                replies.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(headers[attempt])).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n")
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(body)).await;
+                    let _ = stream.write_all(&[b'1' + attempt as u8]).await;
+                });
+            }
+        });
+        let call = Call {
+            name: "test",
+            request: super::super::Config::http_client()
+                .unwrap()
+                .request(method, url),
+            success: 200,
+        };
+        let start = tokio::time::Instant::now();
+        let result = call
+            .send_checked(
+                header::HeaderValue::from_static("Bearer private-test-value"),
+                Some(&invalid),
+                None,
+            )
+            .await;
+        server.abort();
+        (result, seen.load(Ordering::SeqCst), start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn repeat_a_read_that_gets_no_answer() {
+        let (reply, count, _) = delayed_read(reqwest::Method::GET, [30, 0], 0, false).await;
+        assert_eq!(reply.unwrap(), b"2");
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn two_reads_without_headers_share_one_deadline() {
+        let (reply, count, elapsed) = delayed_read(reqwest::Method::GET, [30, 30], 0, false).await;
+        assert_eq!(reply, Err(Error::Unavailable));
+        assert_eq!(count, 2);
+        assert!((Duration::from_secs(9)..Duration::from_secs(12)).contains(&elapsed));
+    }
+
+    #[tokio::test]
+    async fn a_late_first_answer_cannot_replace_the_second() {
+        let (reply, count, _) = delayed_read(reqwest::Method::GET, [5, 2], 0, false).await;
+        assert_eq!(reply.unwrap(), b"2");
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_second_503_a_change_and_a_503_after_silence_keep_the_refusal() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        for (method, silent, calls) in [
+            (reqwest::Method::GET, false, 2),
+            (reqwest::Method::POST, false, 1),
+            (reqwest::Method::GET, true, 2),
+        ] {
+            server.reset().await;
+            if silent {
+                Mock::given(any())
+                    .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+                    .up_to_n_times(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "7"))
+                .mount(&server)
+                .await;
+            let reply = Call {
+                name: "test",
+                request: super::super::Config::http_client()
+                    .unwrap()
+                    .request(method, server.uri()),
+                success: 200,
+            }
+            .send_with(header::HeaderValue::from_static(
+                "Bearer private-test-value",
+            ))
+            .await;
+            assert_eq!(
+                reply,
+                Err(Error::RetryAfter(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    Duration::from_secs(7)
+                ))
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_bodies_changes_and_refused_credentials_do_not_repeat() {
+        let (body, change, refused) = tokio::join!(
+            delayed_read(reqwest::Method::GET, [0, 0], 5, false),
+            delayed_read(reqwest::Method::POST, [5, 0], 0, false),
+            delayed_read(reqwest::Method::GET, [30, 0], 0, true),
+        );
+        for (reply, count, _) in [body, change] {
+            assert_eq!(reply.unwrap(), b"1");
+            assert_eq!(count, 1);
+        }
+        assert_eq!(refused.0, Err(Error::Unavailable));
+        assert_eq!(refused.1, 1);
+    }
 
     /// Hangs up on the first `lost` requests, before or in the middle of the
     /// reply, and answers the later ones.

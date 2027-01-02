@@ -813,10 +813,47 @@ async fn resume_batch(
         let mut independent_card = None;
         let mut private_result = None;
         let mut activity_outcome = None;
+        let mut http_status = None;
+        let mut program_response = None;
+        let mut program_accepted = false;
         let (state_name, text, code) = match outcome {
             Ok(response) if sent => {
                 let status = response.status();
-                if status == axum::http::StatusCode::ACCEPTED {
+                http_status = Some(status.as_u16());
+                let accepted = status == axum::http::StatusCode::ACCEPTED;
+                // Only a program needs the accepted response body. Preserve the
+                // ordinary pending notice and the independent wake decision.
+                let body = if accepted && (!p.program || provider_path.is_some()) {
+                    None
+                } else {
+                    let headers = response
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| ("content-type".to_owned(), v.to_owned()))
+                        .into_iter()
+                        .collect();
+                    let body = tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        read_response(response.into_body(), p.program),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    if p.program
+                        && let Some(Some(bytes)) = &body
+                        && matches!(&p.task.audience, crate::models::execution_permission::Audience::Private {user_id} if user_id == &request.user_id)
+                        && row.group_id.is_none()
+                        && row.collaboration.is_none()
+                    {
+                        program_response = Some((status.as_u16(), headers, bytes.clone()));
+                    }
+                    body
+                };
+                if accepted {
+                    // Includes a fully drained, oversized answer. A timeout
+                    // or lost body cannot establish acceptance for replay.
+                    program_accepted = body.is_some();
                     activity_outcome = Some("pending");
                     (
                         "unknown",
@@ -824,8 +861,12 @@ async fn resume_batch(
                         Some("provider_completion_pending"),
                     )
                 } else {
-                    match tokio::time::timeout(std::time::Duration::from_secs(120),axum::body::to_bytes(response.into_body(),MAX_PAYLOAD)).await {
-                    Ok(Ok(bytes))=>{
+                    match body {
+                    Some(None) if provider_path.is_none() => {
+                        activity_outcome = Some(if status.is_success() {"completed"} else {"failed"});
+                        ("completed", format!("Operation finished (HTTP {}). The response was too large to retain.",status.as_u16()),Some("response_partial"))
+                    }
+                    Some(Some(bytes))=>{
                         if let Some(path) = &provider_path {
                             use crate::services::supervisor_write::{ProviderResult, provider_result};
                             match provider_result(path, status.as_u16(), &bytes) {
@@ -938,10 +979,29 @@ async fn resume_batch(
             "activity_outcome": activity_outcome,
             "execution_proposal.v1.state": state_name,
             "execution_proposal.v1.failure_code": code,
+            "execution_proposal.v1.http_status": http_status.map(i32::from),
             "execution_proposal.v1.result": binary(result),
             "execution_proposal.v1.independent_request_id": independent_request,
             "execution_proposal.v1.independent_card_id": independent_card,
         };
+        if program_accepted {
+            set.insert("execution_proposal.v1.program_accepted", true);
+        }
+        if let Some((status, headers, bytes)) = program_response
+            && crate::services::service_tool_outcome::program_proposal_settled(
+                state_name,
+                http_status,
+                activity_outcome,
+                code,
+                version == AssistantVersion::V5,
+                program_accepted,
+            )
+        {
+            let result = v2::retained_response(status, headers, bytes.to_vec(), false, true);
+            let raw = v2::encode_result(&result)?;
+            let value = record::seal_program(&state.encryption_keys, request, &raw).await?;
+            set.insert("execution_proposal.program_result", value);
+        }
         let successful = state_name == "completed" && activity_outcome == Some("completed");
         if p.owner_continuation.as_ref().is_some_and(|proof| {
             !typed_wake
@@ -1151,6 +1211,31 @@ pub(crate) async fn resume_boundary(
     if let Ok(hook) = RESUME_BOUNDARY.try_with(Clone::clone) {
         hook(db.clone(), row.clone(), boundary).await;
     }
+}
+
+/// Exhaust a program response even after the buffer fills. Only a clean
+/// end of stream distinguishes a known oversized answer from a lost body.
+async fn read_response(
+    body: axum::body::Body,
+    program: bool,
+) -> Result<Option<bytes::Bytes>, axum::Error> {
+    if !program {
+        return axum::body::to_bytes(body, MAX_PAYLOAD).await.map(Some);
+    }
+    use futures::StreamExt;
+    let mut stream = body.into_data_stream();
+    let mut retained = Some(bytes::BytesMut::new());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if let Some(bytes) = &mut retained {
+            if bytes.len() + chunk.len() <= nyxid_programs::limits::ANSWER {
+                bytes.extend_from_slice(&chunk);
+            } else {
+                retained = None;
+            }
+        }
+    }
+    Ok(retained.map(bytes::BytesMut::freeze))
 }
 
 #[cfg(test)]

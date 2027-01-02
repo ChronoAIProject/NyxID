@@ -354,7 +354,7 @@ pub(crate) fn work_fields(row: &mut Value, w: &WorkItem, partial: &mut bool) {
     row["key"] = json!(label(&w.key, 40, partial));
     row["title"] = json!(label(&w.title, 200, partial));
     if let Some(id) = w.department_id.as_ref().or(match &w.assignee {
-        Some(Assignee::Department(id)) => Some(id),
+        Some(Assignee::Department { id, .. }) => Some(id),
         _ => None,
     }) {
         row["department_id"] = json!(id);

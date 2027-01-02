@@ -56,8 +56,8 @@ pub(crate) async fn observe_legacy_model_refusal_for_test(
 #[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;
 mod authority;
+pub use authority::connection_binding;
 pub(crate) use authority::{checkpoint_binding_matches, watch_binding};
-pub use authority::{connection_binding, org_card_binding};
 mod availability;
 pub(crate) mod guest_model;
 pub(crate) mod model_diagnostic;
@@ -161,6 +161,15 @@ fn digest(value: Value) -> String {
     mcp_service::canonical_sha256(value)
 }
 
+/// A retained user key on a platform route is neither the account being
+/// used nor a source of availability evidence for the current connection.
+fn active_user_key(service: &UserService) -> Option<&str> {
+    service
+        .api_key_id
+        .as_deref()
+        .filter(|_| super::platform_key_service::binding(service) != "platform")
+}
+
 /// Alternatives must preserve account as well as destination. Shared credential
 /// identity is provable; unrelated OAuth authorizations are never equivalent just
 /// because they have the same provider or URL. Inference has no implicit account
@@ -170,7 +179,7 @@ fn equivalent(a: &UserService, b: &UserService, inference: bool) -> bool {
         && a.catalog_service_id == b.catalog_service_id
         && a.service_type == b.service_type
         && (inference
-            || (a.api_key_id.is_some() && a.api_key_id == b.api_key_id)
+            || active_user_key(a).is_some_and(|id| Some(id) == active_user_key(b))
             || (a.auth_method == "none" && b.auth_method == "none"))
 }
 
@@ -311,7 +320,7 @@ pub fn check<'a>(
         summary,
         pool,
         target,
-        model_consent,
+        ModelConsent::preapproved(model_consent),
         semantic_input,
         false,
         false,
@@ -350,7 +359,7 @@ pub(crate) fn check_mcp<'a>(
         summary,
         false,
         Some(target),
-        false,
+        ModelConsent::Absent,
         semantic_input,
         resource_replay,
         false,
@@ -369,6 +378,53 @@ where
     Box::pin(make())
 }
 
+/// A stored grant is evidence to check against the live execution binding.
+/// Only an already approved caller may supply consent without a grant.
+enum ModelConsent {
+    Absent,
+    Preapproved,
+    Stored(String),
+}
+
+impl ModelConsent {
+    fn preapproved(approved: bool) -> Self {
+        if approved {
+            Self::Preapproved
+        } else {
+            Self::Absent
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ServiceOwner {
+    service: UserService,
+    #[serde(default)]
+    kind: crate::models::user::UserType,
+}
+
+async fn model_service_owner(
+    db: &Database,
+    owner: &str,
+    id: &str,
+) -> AppResult<Option<ServiceOwner>> {
+    let pipeline = [
+        doc! {"$match":{"_id":owner,"is_active":true}},
+        doc! {"$project":{"_id":0,"kind":"$user_type"}},
+        doc! {"$lookup":{"from":"user_services","pipeline":[
+        {"$match":{"_id":id,"user_id":owner}}],"as":"service"}},
+        doc! {"$unwind":"$service"},
+        doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]}}},
+    ];
+    Ok(db
+        .collection::<Document>("users")
+        .aggregate(pipeline)
+        .with_type::<ServiceOwner>()
+        .await?
+        .try_next()
+        .await?)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn check_inner(
     db: &Database,
@@ -382,7 +438,7 @@ async fn check_inner(
     summary: &str,
     pool: bool,
     target: Option<&super::proxy_service::ProxyTarget>,
-    model_consent: bool,
+    consent: ModelConsent,
     semantic_input: Option<(&[u8], Option<&str>)>,
     resource_replay: bool,
     archive_leg: bool,
@@ -393,13 +449,30 @@ async fn check_inner(
     if chat.workspace_report() && operation["kind"] != "raw_inference" {
         return Err(AppError::AssistantTurnRequired);
     }
-    let service =
-        super::user_service_service::get_user_service(db, effective_owner, connection_id).await?;
-    let instruction_covered = instruction::covered(db, chat, &service).await?
-        && !matches!(
-            operation["kind"].as_str(),
-            Some("raw_inference" | "legacy_inference" | "machine_job")
-        );
+    let raw = operation["kind"] == "raw_inference"
+        && authority::personal_reader(chat)
+        && chat.user_id == effective_owner;
+    let joined = if raw {
+        Box::pin(model_service_owner(db, effective_owner, connection_id)).await?
+    } else {
+        None
+    };
+    #[cfg(test)]
+    if joined.is_some() {
+        tests::after_model_owner_read(db).await;
+    }
+    let (service, owner_kind) = match joined {
+        Some(row) => (row.service, Some(row.kind)),
+        None => (
+            super::user_service_service::get_user_service(db, effective_owner, connection_id)
+                .await?,
+            None,
+        ),
+    };
+    let instruction_covered = !matches!(
+        operation["kind"].as_str(),
+        Some("raw_inference" | "legacy_inference" | "machine_job")
+    ) && instruction::covered(db, chat, &service).await?;
     let instruction_required =
         instruction_covered && !instruction::owner_instruction(db, chat, &service).await?;
     if let Some(access) = chat.org_agent_access.as_ref().and_then(|a| a.shared()) {
@@ -429,9 +502,9 @@ async fn check_inner(
         {
             return Err(AppError::Forbidden("Use the person's exact selected connection; choose a new connection before changing accounts".into()));
         }
-        let binding = connection_binding(db, connection_id, &chat.api_key_id).await?;
-        let approval =
-            approval_binding(db, chat, connection_id, &binding, instruction_covered).await?;
+        let (binding, approval) =
+            authority::admission_bindings(db, chat, connection_id, &consent, instruction_covered)
+                .await?;
         let needs_connection_consent = service.user_id == chat.user_id
             && !shared_platform_model(chat, &service, operation, target)
             && !super::execution_permission_dispatch::covers(
@@ -538,12 +611,16 @@ async fn check_inner(
             }),
         });
     }
-    let owner_row = db
-        .collection::<crate::models::user::User>("users")
-        .find_one(doc! {"_id":effective_owner,"is_active":true})
-        .await?
-        .ok_or_else(|| AppError::Forbidden("Service owner unavailable".into()))?;
-    let org = owner_row.user_type == crate::models::user::UserType::Org;
+    let org = match owner_kind {
+        Some(kind) => kind.is_org(),
+        None => db
+            .collection::<crate::models::user::User>("users")
+            .find_one(doc! {"_id":effective_owner,"is_active":true})
+            .await?
+            .ok_or_else(|| AppError::Forbidden("Service owner unavailable".into()))?
+            .user_type
+            .is_org(),
+    };
     if org {
         scope(chat)?;
     }
@@ -560,8 +637,19 @@ async fn check_inner(
     if !eligible || !access.allows_resource(connection_id) {
         return Err(AppError::Forbidden("Service access revoked".into()));
     }
-    let binding = connection_binding(db, connection_id, &chat.api_key_id).await?;
-    let approval = approval_binding(db, chat, connection_id, &binding, instruction_covered).await?;
+    let (binding, approval) = if raw {
+        Box::pin(authority::model_admission_bindings(
+            db,
+            chat,
+            connection_id,
+            &consent,
+        ))
+        .await?
+    } else {
+        authority::admission_bindings(db, chat, connection_id, &consent, instruction_covered)
+            .await?
+    };
+    let model_consent = !matches!(consent, ModelConsent::Absent);
     if pool
         && let Some(failure) =
             availability::pool_predispatch_failure(db, chat, connection_id, &binding, operation)
@@ -623,7 +711,16 @@ async fn check_inner(
         args["acknowledgement_id"] = json!(id);
     }
     let selected = selection::selected(db, chat).await?;
-    if let Some(selected) = selected.as_ref()
+    let explicit = selected.as_ref().is_some_and(|row| {
+        row.get_str("connection_id") == Ok(connection_id)
+            && selection_matches(row, &service, &approval)
+            && row.get("operation").is_none_or(|bound| {
+                card_binding::operation_bson(operation).is_ok_and(|current| current == *bound)
+            })
+    });
+
+    if !explicit
+        && let Some(selected) = selected.as_ref()
         && let Ok(selected_id) = selected.get_str("connection_id")
     {
         let selected_service =
@@ -661,11 +758,7 @@ async fn check_inner(
             } else {
                 false
             };
-        if (same_group || selected_id == connection_id)
-            && !pool_fallback
-            && applies
-            && (selected_id != connection_id || !selection_matches(selected, &service, &approval))
-        {
+        if (same_group || selected_id == connection_id) && !pool_fallback && applies {
             let (reason, instructions) = match selected_service.as_ref() {
                 None => (
                     "selected_connection_unavailable",
@@ -688,14 +781,6 @@ async fn check_inner(
             });
         }
     }
-    let explicit = selected.as_ref().is_some_and(|row| {
-        row.get_str("connection_id") == Ok(connection_id)
-            && selection_matches(row, &service, &approval)
-            && row.get("operation").is_none_or(|bound| {
-                card_binding::operation_bson(operation).is_ok_and(|current| current == *bound)
-            })
-    });
-
     if !explicit && service.catalog_service_id.is_some() {
         let key = db
             .collection::<ApiKey>("api_keys")
@@ -711,51 +796,27 @@ async fn check_inner(
         .await?;
         let (allow_all_nodes, allowed_nodes) =
             super::org_agent_service::key_nodes(db, &key, request_access.as_deref()).await?;
-        let memberships =
-            super::org_service::list_memberships_for_member(db, &chat.user_id, false).await?;
-        let rows = super::user_service_service::list_user_services_with_sources_selected_in_group(
-            db,
-            &chat.user_id,
-            false,
-            false,
-            &memberships,
-            super::user_service_service::ServiceSelection {
-                ids: None,
-                catalog_service_id: service.catalog_service_id.as_deref(),
-            },
-        )
-        .await?;
         let inference = matches!(
             operation["kind"].as_str(),
             Some("inference" | "raw_inference")
         );
-        let mut candidates: Vec<_> = rows
-            .into_iter()
-            .filter(|row| {
-                !matches!(
-                    row.source,
-                    super::user_service_service::CredentialSource::Org { allowed: false, .. }
-                ) && (chat.turn_live || row.service.user_id == chat.user_id)
+        let candidates =
+            resolution::priority_candidates(db, &chat.user_id, &service, |candidate| {
+                (chat.turn_live || candidate.user_id == chat.user_id)
                     && (key.allow_all_services
-                        || allowed_services.contains(&row.service.id)
+                        || allowed_services.contains(&candidate.id)
                         || matches!(
                             operation["kind"].as_str(),
                             Some("raw_inference" | "legacy_inference")
                         ))
                     && (allow_all_nodes
-                        || row
-                            .service
+                        || candidate
                             .node_id
                             .as_ref()
                             .is_none_or(|id| allowed_nodes.contains(id)))
-                    && row.service.catalog_service_id == service.catalog_service_id
+                    && (candidate.id == connection_id || !pool_members.contains(&candidate.id))
             })
-            .map(|row| row.service)
-            .collect();
-        candidates.retain(|candidate| {
-            candidate.id == connection_id || !pool_members.contains(&candidate.id)
-        });
-        resolution::order_candidates(db, &chat.user_id, &mut candidates, None).await?;
+            .await?;
         for candidate in candidates {
             if candidate.id == connection_id {
                 break;
@@ -820,15 +881,17 @@ async fn check_inner(
                     automatic: None,
                 });
             }
-            let endpoint = super::service_history::collection::<UserEndpoint>(db, "user_endpoints")
-                .find_one(doc! {"_id": &candidate.endpoint_id, "user_id": &candidate.user_id})
-                .await?;
-            let proposed = super::service_history::collection::<UserEndpoint>(db, "user_endpoints")
-                .find_one(doc! {"_id": &service.endpoint_id, "user_id": &service.user_id})
-                .await?;
-            if !endpoint
-                .zip(proposed)
-                .is_some_and(|(a, b)| a.url == b.url && a.openapi_spec_url == b.openapi_spec_url)
+            let endpoints =
+                super::service_history::collection::<UserEndpoint>(db, "user_endpoints");
+            let load = async |row: &UserService| {
+                endpoints
+                    .find_one(doc! {"_id": &row.endpoint_id, "user_id": &row.user_id})
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Service destination unavailable".into()))
+            };
+            let (endpoint, proposed) = tokio::try_join!(load(&candidate), load(&service))?;
+            if endpoint.url != proposed.url
+                || endpoint.openapi_spec_url != proposed.openapi_spec_url
             {
                 continue;
             }
@@ -1008,30 +1071,6 @@ pub(crate) async fn workspace_connection(
         target.service.auth_scheme,
         target.service.destination_targets
     ]))))
-}
-
-/// Organization cards omit access mode. Execution keeps the live binding.
-async fn approval_binding(
-    db: &Database,
-    chat: &acks::ChatAuthority,
-    connection_id: &str,
-    binding: &str,
-    instruction_covered: bool,
-) -> AppResult<String> {
-    if chat
-        .org_agent_access
-        .as_ref()
-        .is_some_and(|a| a.workspace().is_some())
-    {
-        return workspace_connection(db, &chat.user_id, connection_id)
-            .await?
-            .ok_or(AppError::AssistantTurnRequired);
-    }
-    if instruction_covered {
-        org_card_binding(db, connection_id, &chat.api_key_id).await
-    } else {
-        Ok(binding.to_owned())
-    }
 }
 
 async fn attach_org_offer(

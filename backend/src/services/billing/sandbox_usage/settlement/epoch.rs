@@ -15,7 +15,7 @@ use crate::{
         },
         service_billing::BillingMetric,
     },
-    services::billing::sandbox_runtime::METRICS,
+    services::{billing::sandbox_runtime::METRICS, security_readiness_service},
 };
 
 use super::super::{
@@ -24,6 +24,7 @@ use super::super::{
     facts::Fact,
     fingerprint,
     hold::{Hold, Reason},
+    policies::ACTIVATION_NOTICE,
 };
 
 pub(super) struct EpochSelection {
@@ -165,18 +166,31 @@ async fn first_epoch(
         .ok_or(Error::Unavailable)
 }
 
-pub(super) async fn latest_readiness_sample(
+pub(super) async fn readiness_sample(
     db: &Database,
     service_id: &str,
     namespace: &str,
+    payer: &str,
 ) -> Result<PolicyEpoch, Error> {
+    let active_since = security_readiness_service::sandbox_finance_active_since(db, None)
+        .await?
+        .ok_or(Error::Unavailable)?;
+    // A change of producer does not restart the account's pricing timeline.
+    let timeline = doc! {"account_ref":payer,"service_id":service_id};
+    let first = find_epoch(db, timeline, doc! {"effective_at_ms":1}, None)
+        .await?
+        .ok_or(Error::Unavailable)?;
+    let earliest_ms = (active_since + ACTIVATION_NOTICE).timestamp_millis();
+    if first.effective_at_ms < earliest_ms {
+        return Err(Error::Unavailable);
+    }
     find_epoch(
         db,
         doc! {
-            "service_id":service_id,"producer_namespace":namespace,
+            "service_id":service_id,"producer_namespace":namespace,"account_ref":payer,
             "effective_at_ms":{"$lte":DateTime::now().timestamp_millis()},
         },
-        doc! {"effective_at_ms":-1,"account_ref":1},
+        doc! {"effective_at_ms":-1},
         None,
     )
     .await?

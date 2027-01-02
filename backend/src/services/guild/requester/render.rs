@@ -24,10 +24,18 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
 }
 
 fn question_data(ask: &Ask) -> Option<Value> {
-    let AskBody::Question { text, choices } = &ask.body else {
+    let AskBody::Question {
+        text,
+        choices,
+        closed,
+    } = &ask.body
+    else {
         return None;
     };
     let mut data = json!({"sender":ask.from,"question":text,"choices":choices});
+    if *closed {
+        data["closed"] = json!(true);
+    }
     answers::movement(&mut data, ask);
     Some(data)
 }
@@ -150,7 +158,7 @@ pub(super) async fn owner_question(
 }
 
 pub(super) fn answerable(notice: &Notice, ask: &Ask, url: &str, language: Language) -> bool {
-    let AskBody::Question { text, choices } = &ask.body else {
+    let AskBody::Question { text, choices, .. } = &ask.body else {
         return false;
     };
     safe(text)
@@ -287,6 +295,7 @@ pub(in crate::services::guild) async fn directed(
 
 mod notice;
 pub(super) use notice::Notice;
+pub(crate) use notice::choice_prompt;
 
 pub(super) enum Update {
     Work { title: String, data: Value },
@@ -316,7 +325,15 @@ pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Op
             Box::pin(answers::result(a, row)).await?,
         )));
     }
-    let w = a.read(row).await?;
+    work_update(a, row, d, a.read(row).await?).await
+}
+
+pub(super) async fn work_update(
+    a: &Access,
+    row: &Link,
+    d: &Delivery,
+    w: WorkItem,
+) -> AppResult<Option<Update>> {
     let data = if let Some(id) = &d.guidance {
         message(a, &w, id).await?
     } else if let Some(id) = &d.ask {
@@ -369,6 +386,10 @@ impl Update {
             Self::Answer(reply) => Some(&reply.data),
             Self::Limit(_) | Self::Paused(_) | Self::RunEnded => None,
         }
+    }
+
+    pub(super) fn withheld(&self) -> bool {
+        self.data().is_some_and(|data| !safe(&data.to_string()))
     }
 
     pub(super) fn attributed(&self, a: &Access, row: &Link, follow_up: bool) -> String {

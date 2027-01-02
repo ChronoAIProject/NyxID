@@ -494,12 +494,13 @@ const ALLOWLIST: &[Verifier] = &[
     // MCP admission.
     v(
         "handlers/mcp_transport.rs",
-        "authenticate_mcp_or_public",
+        "authenticate_request",
         "verify_token",
         1,
-        "Bearer access tokens at /mcp admission",
-        "token_type access; oauth_token_authority_service::validate_claims (outage -> \
-         503); DPoP/mTLS cnf binding; relay agent key active; catalog delegation live \
+        "Access tokens at /mcp admission and program call reauthentication",
+        "token_type access; validate_claims_with_user_for_route (outage -> 503); \
+         DPoP/mTLS validated at ingress for the exact retained credential; \
+         relay agent key active; catalog delegation live \
          grant; active service account/user; org agent key; session fallback only for \
          session_fallback_allowed sessions",
     ),

@@ -217,11 +217,12 @@ async fn duplicate_epoch_cutoff_is_rejected_and_raw_worker_holds_ambiguous_prepa
 async fn raw_debit_startup_samples_the_latest_effective_epoch_and_prepaid_policy() {
     let f = fixture("sandbox_epoch_startup").await;
     let stream = Stream::open(&f).await;
+    raw_readiness::set_activation_lead(&f, 600_000).await;
     stream.first_epoch(&f).await;
     let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
     let account_without_wallet = "ffffffff-ffff-4fff-bfff-ffffffffffff";
     assert!(f.owner.as_str() < account_without_wallet);
-    for (label, effective) in [("tie", BOUNDARY), ("future", FUTURE)] {
+    for (label, effective) in [("earlier", 0), ("tie", BOUNDARY), ("future", FUTURE)] {
         epochs
             .insert_one(doc! {
                 "account_ref":account_without_wallet,"service_id":&f.service.id,
@@ -241,16 +242,18 @@ async fn raw_debit_startup_samples_the_latest_effective_epoch_and_prepaid_policy
         .await
         .unwrap();
     let before = SettlementState::capture(&f).await;
-    assert!(matches!(
-        stream.billing.prepare_sandbox_usage_debit().await,
-        Err(Error::Unavailable)
-    ));
+    assert_eq!(
+        stream.billing.check_sandbox_usage_debit().await,
+        Err(sandbox_usage::DebitCheck::Retry(
+            "effective policy or payer"
+        ))
+    );
     before.assert_unchanged(&f).await;
     policies
         .update_one(modern, doc! {"$set":{"schema_version":1_i32}})
         .await
         .unwrap();
-    stream.billing.prepare_sandbox_usage_debit().await.unwrap();
+    stream.billing.check_sandbox_usage_debit().await.unwrap();
     before.assert_unchanged(&f).await;
     f.db.drop().await.unwrap();
 }

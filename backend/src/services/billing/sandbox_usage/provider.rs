@@ -106,7 +106,10 @@ pub(in crate::services::billing) async fn verify_delivery(
         || row.status != UsageStatus::Finalized
         || !row.released
         || !funding.settled
-        || funding.lago_billable_quantity_micros.is_some()
+        || funding.lago_billable_quantity_micros != delivery.wallet_quantity_micros
+        || funding.lago_carry_id != delivery.carry_id
+        || funding.grant_consumptions != delivery.grants
+        || funding.wallet_funded != Some(delivery.base)
         || funding.settlement_rate != Some(price.rate)
         || funding.wallet_tax_credits != Some(delivery.tax)
         || funding.wallet_charge_credits != Some(delivery.base.checked_add(delivery.tax)?)

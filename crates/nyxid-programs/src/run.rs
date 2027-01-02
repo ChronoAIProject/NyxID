@@ -1,0 +1,939 @@
+//! The only side effects of a replay are journal writes. Each tool entry
+//! follows a verified frontier and a durable scheduling transition.
+use crate::{
+    answer::{self, Audience, Counts, Output},
+    rules::{self, Action, Call, Decision, Disposition, Effect, Event, State},
+    *,
+};
+use futures::{StreamExt, stream};
+use program_engine::{Data, Entry, Limits, Outcome, Program, Replay, Request};
+use serde_json::Value;
+
+const MISMATCH: Failure = Failure("replay_mismatch");
+const TIME: Failure = Failure("time_limit");
+const FUEL: Failure = Failure("fuel_limit");
+const STORAGE: Failure = Failure("storage_unavailable");
+const INVALID: Failure = Failure("invalid_input");
+
+pub struct Input {
+    source: String,
+    selector: Selector,
+}
+
+pub fn parse(args: &Value) -> std::result::Result<Input, Output> {
+    let invalid = || Output::error(INVALID.0);
+    if args.get("program").is_some() {
+        return Err(Output::invalid_program());
+    }
+    let object = args.as_object().ok_or_else(invalid)?;
+    if object.keys().any(|k| !matches!(k.as_str(), "code" | "run")) {
+        return Err(invalid());
+    }
+    let code = args["code"]
+        .as_str()
+        .filter(|s| s.len() <= limits::SOURCE && !s.trim().is_empty())
+        .ok_or_else(invalid)?;
+    let selector = match args.get("run") {
+        None => Selector::Latest,
+        Some(Value::String(s)) if s == "new" => Selector::New,
+        Some(Value::String(s)) if s.len() == 36 => {
+            Selector::Id(uuid::Uuid::parse_str(s).map_err(|_| invalid())?)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Input {
+        source: code.into(),
+        selector,
+    })
+}
+
+pub struct Runner<'a, J, T, C> {
+    pub journal: &'a J,
+    pub tools: &'a T,
+    pub clock: &'a C,
+    pub audience: Audience,
+}
+
+struct Execution<'a, L> {
+    selected: &'a Selected<L>,
+    program: Program,
+    input: &'a Data,
+    history: History,
+    calls: Vec<Call>,
+    fed: u32,
+    bytes: u64,
+    active: ActiveTime,
+    charged: std::collections::BTreeSet<u32>,
+    position: Option<u32>,
+    ended: bool,
+    parked: bool,
+}
+
+impl<L> Execution<'_, L> {
+    fn id(&self) -> &str {
+        &self.selected.id
+    }
+    fn lease(&self) -> &L {
+        &self.selected.lease
+    }
+    fn counts(&self) -> Counts {
+        self.history.counts
+    }
+
+    // A resumed read may precede answers already held for this group.
+    // An earlier pending answer can change which position crosses the
+    // cumulative limit. Count the contiguous prefix before feeding it.
+    fn check_group(&mut self) -> Result<()> {
+        let mut used = self.bytes;
+        self.history
+            .progress
+            .ready
+            .sort_unstable_by_key(|(n, _)| *n);
+        for (offset, (n, reply)) in self.history.progress.ready.iter().enumerate() {
+            if *n != self.fed + 1 + offset as u32 {
+                break;
+            }
+            let size = match reply {
+                Reply::Wait(_) => break,
+                Reply::Stopped(stop) => {
+                    self.position = Some(*n);
+                    return Err(stop.failure());
+                }
+                Reply::Known(answer) => answer::bytes(answer),
+                Reply::Refused(msg) | Reply::Failed(msg) => msg.len() as u64,
+            };
+            used = charge_bytes(used, size).inspect_err(|_| self.position = Some(*n))?;
+        }
+        Ok(())
+    }
+    fn charge_time(&mut self, now: u64) -> Result<u64> {
+        let used = self.active.elapsed(now);
+        self.history.progress.active_ms = used;
+        if used == limits::ACTIVE_MS {
+            return Err(TIME);
+        }
+        Ok(limits::ACTIVE_MS - used)
+    }
+}
+
+// Even with missing earlier replies, the ordered sum of the known sizes
+// is a lower bound. An answer beyond this bound can never be delivered.
+// Keep a small stop at its position. check_group resolves the first error
+// only after every earlier position has a disposition.
+pub(crate) fn bound_buffer(mut used: u64, ready: &mut [(u32, Reply)]) {
+    ready.sort_unstable_by_key(|(n, _)| *n);
+    for (_, reply) in ready {
+        let size = match reply {
+            Reply::Known(a) => answer::bytes(a),
+            Reply::Refused(v) | Reply::Failed(v) => v.len() as u64,
+            Reply::Stopped(_) | Reply::Wait(_) => continue,
+        };
+        if let Some(total) = rules::charge_answer(used, size) {
+            used = total;
+        } else {
+            *reply = Reply::Stopped(if size > limits::ANSWER as u64 {
+                Stop::AnswerTooLarge
+            } else {
+                Stop::AnswersTooLarge
+            });
+        }
+    }
+}
+
+fn effect(call: &Prepared) -> Effect {
+    if call.binding.read {
+        Effect::Read
+    } else {
+        Effect::Change
+    }
+}
+
+fn disposition(reply: &Reply) -> Disposition {
+    match reply {
+        Reply::Known(Ok(_)) => Disposition::Answer,
+        Reply::Known(Err(_)) => Disposition::ToolError,
+        Reply::Refused(_) | Reply::Stopped(_) => Disposition::NotSent,
+        Reply::Failed(_) => Disposition::Failed,
+        Reply::Wait(p) if p.receipt_only() => Disposition::Background,
+        Reply::Wait(_) => Disposition::Wait,
+    }
+}
+
+fn check_ask(request: &Request, stored: &Request) -> Result<()> {
+    if !rules::matches(
+        request.n,
+        stored.n,
+        request.name == stored.name,
+        request.args == stored.args || request.args.to_json() == stored.args.to_json(),
+    ) {
+        return Err(MISMATCH);
+    }
+    Ok(())
+}
+
+fn charge_answer(used: u64, answer: &Answer) -> Result<u64> {
+    charge_bytes(used, answer::bytes(answer))
+}
+
+fn charge_bytes(used: u64, bytes: u64) -> Result<u64> {
+    rules::charge_answer(used, bytes).ok_or(if bytes > limits::ANSWER as u64 {
+        Failure("answer_too_large")
+    } else {
+        Failure("answers_too_large")
+    })
+}
+
+fn check_prefix(history: &History) -> Result<(u32, u64)> {
+    let mut offset = 0;
+    let mut issued = 0;
+    let mut fed = 0;
+    let mut bytes = 0;
+    for (i, b) in history.boundaries.iter().enumerate() {
+        if b.after_entries != offset {
+            return Err(MISMATCH);
+        }
+        let last = i + 1 == history.boundaries.len();
+        if let Outcome::Waiting(asks) = &b.replay.outcome {
+            for ask in asks {
+                issued += 1;
+                if ask.n != issued {
+                    return Err(MISMATCH);
+                }
+                match history.entries.get(offset) {
+                    Some(Entry::Ask(stored)) => {
+                        check_ask(ask, stored)?;
+                        check_ask(
+                            ask,
+                            &history
+                                .prepared
+                                .get(issued as usize - 1)
+                                .ok_or(MISMATCH)?
+                                .request,
+                        )?;
+                        offset += 1;
+                    }
+                    None if last => {}
+                    _ => return Err(MISMATCH),
+                }
+            }
+            if let Some(Entry::Answer(n, answer)) = history.entries.get(offset) {
+                if !rules::accept_answer(*n, fed + 1) || *n > issued {
+                    return Err(MISMATCH);
+                }
+                bytes = charge_answer(bytes, answer)?;
+                offset += 1;
+                fed += 1;
+            } else if !last {
+                return Err(MISMATCH);
+            }
+        } else if !last {
+            return Err(MISMATCH);
+        }
+    }
+    if offset != history.entries.len() || history.prepared.len() + fed as usize != offset {
+        return Err(MISMATCH);
+    }
+    Ok((fed, bytes))
+}
+
+impl<J: Journal, T: Tools<J::Lease>, C: Clock> Runner<'_, J, T, C> {
+    pub async fn execute(&self, input: Input, catalog: Catalog) -> Output {
+        match self.select(input, catalog).await {
+            Ok(out) => out,
+            Err(e) => Output::error(e.0),
+        }
+    }
+    async fn select(&self, input: Input, catalog: Catalog) -> Result<Output> {
+        self.tools.live().await?;
+        let program =
+            engine::blocking(self.journal.caller(), move || catalog.bind(input.source)).await?;
+        let data = Data::parse(b"{}").map_err(|_| INVALID)?;
+        self.tools.live().await?;
+        let selected = match self.journal.admit(&program, &data, input.selector).await? {
+            Selection::Acquired(s) => s,
+            Selection::Waiting(wait) => {
+                let pending = &wait.pending;
+                // The prompt deadline limits permission to start. A receipt
+                // describes work already owned by a separate dispatcher.
+                let (resolution, decision) = if pending.receipt_only() {
+                    let r = self.tools.decision(pending).await?;
+                    let decision = r.decision;
+                    (r, decision)
+                } else {
+                    let r = if self.clock.now_ms() >= pending.expires_ms {
+                        Resolution {
+                            decision: Decision::Expired,
+                            receipt: None,
+                        }
+                    } else {
+                        self.tools.decision(pending).await?
+                    };
+                    let decision =
+                        rules::resume(r.decision, self.clock.now_ms(), pending.expires_ms);
+                    (r, decision)
+                };
+                let parked = Call {
+                    effect: if wait.read {
+                        Effect::Read
+                    } else {
+                        Effect::Change
+                    },
+                    matched: true,
+                    state: if pending.receipt_only() {
+                        State::Background
+                    } else {
+                        State::Waiting
+                    },
+                };
+                let state = rules::step(parked, Event::Resume(decision)).ok_or(MISMATCH)?;
+                match state {
+                    State::Waiting | State::Background => return answer::waiting(&wait),
+                    State::Stopped => {
+                        let failure = match decision {
+                            Decision::Denied => Failure("denied"),
+                            Decision::Expired => Failure("expired"),
+                            Decision::Revoked => Failure("authority_changed"),
+                            Decision::Cancelled => Failure("cancelled"),
+                            _ => return Err(MISMATCH),
+                        };
+                        let out =
+                            answer::failure(&wait.id, wait.counts, failure, Some(wait.position));
+                        self.journal.stop(&program, &data, &wait, &out).await?;
+                        return Ok(out);
+                    }
+                    State::Prepared | State::Receipt => {
+                        self.tools.live().await?;
+                        let s = self.journal.resume(&program, &data, &wait).await?;
+                        if state == State::Receipt {
+                            let receipt = match resolution.receipt {
+                                Some(project) => project.await,
+                                None => Reply::Failed(answer::failed(None)),
+                            };
+                            let mut counts = wait.counts;
+                            counts.changes += u32::from(!wait.read);
+                            let position = wait.position;
+                            let call = Call { state, ..parked };
+                            if !wait.read
+                                && let Reply::Refused(message) = &receipt
+                            {
+                                self.journal.refuse(&s.lease, position, message).await?;
+                            } else if wait.read && !matches!(receipt, Reply::Known(_)) {
+                                self.journal
+                                    .answer(&s.lease, position, &Err(answer::failed(None)))
+                                    .await?;
+                            } else if let (Some(State::Answered), Reply::Known(value)) = (
+                                rules::step(call, Event::Settle(disposition(&receipt))),
+                                receipt,
+                            ) {
+                                if let Err(e) =
+                                    self.journal.answer(&s.lease, position, &value).await
+                                {
+                                    if matches!(e.0, "answer_too_large" | "answers_too_large") {
+                                        return Ok(answer::failure(
+                                            &wait.id,
+                                            counts,
+                                            e,
+                                            Some(position),
+                                        ));
+                                    }
+                                    if wait.read {
+                                        return Err(e);
+                                    }
+                                    self.journal.unknown(&s.lease, position).await?;
+                                    return Ok(answer::failure(
+                                        &wait.id,
+                                        counts,
+                                        Failure("outcome_unknown"),
+                                        Some(position),
+                                    ));
+                                }
+                            } else {
+                                self.journal.unknown(&s.lease, position).await?;
+                                return Ok(answer::failure(
+                                    &wait.id,
+                                    counts,
+                                    Failure("outcome_unknown"),
+                                    Some(position),
+                                ));
+                            }
+                        }
+                        s
+                    }
+                    _ => return Err(MISMATCH),
+                }
+            }
+            Selection::Closed(out) => {
+                self.tools.live().await?;
+                return Ok(out);
+            }
+        };
+        let start = self.clock.now_ms();
+        let mut run = Execution {
+            selected: &selected,
+            program,
+            input: &data,
+            history: History::default(),
+            calls: vec![],
+            fed: 0,
+            bytes: 0,
+            active: ActiveTime::new(start),
+            charged: Default::default(),
+            position: None,
+            ended: false,
+            parked: false,
+        };
+        let result = tokio::select! {
+            result=self.drive(&mut run)=>result,
+            lost=self.journal.renew(&selected.lease)=>Err(lost.err().unwrap_or(STORAGE)),
+        };
+        if run.parked {
+            self.tools.live().await?;
+            return result;
+        }
+        let output = match rules::finish(&run.calls, run.ended) {
+            rules::Finish::AlreadyEnded => result
+                .unwrap_or_else(|err| answer::failure(run.id(), run.counts(), err, run.position)),
+            rules::Finish::Unknown(n) => {
+                // Even loss of the conditional settlement cannot release the
+                // claim. The successor sees the durable dispatch marker.
+                // A concurrent or ambiguous settlement can already have
+                // parked or closed this occurrence. Do not contradict it.
+                self.journal.unknown(run.lease(), n).await?;
+                answer::failure(run.id(), run.counts(), Failure("outcome_unknown"), Some(n))
+            }
+            rules::Finish::End => {
+                let output = match result {
+                    Ok(output) => output,
+                    Err(err) if err == STORAGE => return Err(err),
+                    Err(err) => answer::failure(run.id(), run.counts(), err, run.position),
+                };
+                self.journal.finish(run.lease(), &output).await?;
+                output
+            }
+        };
+        self.tools.live().await?;
+        Ok(output)
+    }
+
+    async fn restore(&self, r: &mut Execution<'_, J::Lease>) -> Result<Option<Replay>> {
+        r.history = self.journal.history(r.lease(), &r.program, r.input).await?;
+        if let Some(prelude) = r.history.prelude.take() {
+            r.program.prelude = prelude;
+        }
+        if let Some(n) = r.history.dispatching {
+            for call in &r.history.prepared {
+                let mut step = Call {
+                    effect: effect(call),
+                    state: State::Prepared,
+                    matched: false,
+                };
+                if call.request.n == n {
+                    step.state = State::Dispatching;
+                    step.state = rules::step(step, Event::Recover).ok_or(MISMATCH)?;
+                }
+                r.calls.push(step);
+            }
+            return Err(Failure("outcome_unknown"));
+        }
+        if r.history.prepared.len() > limits::CALLS
+            || r.history
+                .progress
+                .reads
+                .iter()
+                .any(|(n, a)| *n == 0 || *a == 0 || *n as usize > r.history.prepared.len())
+            || r.history
+                .progress
+                .ready
+                .iter()
+                .enumerate()
+                .any(|(i, (n, _))| {
+                    *n == 0
+                        || !r.history.progress.reads.iter().any(|(p, _)| p == n)
+                        || r.history.progress.ready[..i].iter().any(|(p, _)| p == n)
+                })
+        {
+            return Err(MISMATCH);
+        }
+        let progress = &r.history.progress;
+        r.active.prior = progress.active_ms;
+        (r.fed, r.bytes) = check_prefix(&r.history)?;
+        for b in &r.history.boundaries {
+            if r.active.elapsed(self.clock.now_ms()) == limits::ACTIVE_MS {
+                return Err(TIME);
+            }
+            let entries = r.history.entries.get(..b.after_entries).ok_or(MISMATCH)?;
+            if b.identity.limits.fuel > rules::MAX_REPLAY_FUEL
+                || r.history.fuel_used >= limits::FUEL
+            {
+                return Err(FUEL);
+            }
+            let mut check_limits = b.identity.limits;
+            check_limits.fuel = check_limits.fuel.min(limits::FUEL - r.history.fuel_used);
+            let (id, result) = engine::replay(
+                self.journal.caller(),
+                &r.program,
+                r.input,
+                entries,
+                check_limits,
+            )
+            .await?;
+            let cost = result.as_ref().map_or(id.limits.fuel, |x| x.steps);
+            self.journal.charge_check(r.lease(), cost).await?;
+            r.history.fuel_used = rules::charge_fuel(r.history.fuel_used, cost).ok_or(FUEL)?;
+            if check_limits.fuel < b.identity.limits.fuel
+                && matches!(
+                    &result,
+                    Err(program_engine::Error::Steps)
+                        | Ok(Replay {
+                            outcome: Outcome::Failed(program_engine::Fault::Steps),
+                            ..
+                        })
+                )
+            {
+                return Err(FUEL);
+            }
+            if !result.is_ok_and(|current| current.agrees_with(&id, &b.replay, &b.identity)) {
+                return Err(MISMATCH);
+            }
+        }
+        r.history.progress.ready.retain(|(n, _)| *n > r.fed);
+        r.history.progress.reads.retain(|(n, _)| *n > r.fed);
+        for p in &r.history.prepared {
+            let n = p.request.n;
+            let mut call = Call {
+                effect: effect(p),
+                state: State::Prepared,
+                matched: true,
+            };
+            if n <= r.fed {
+                call.state = State::Answered;
+            } else if r.history.progress.reads.contains(&(n, p.attempt)) {
+                call.state = rules::step(call, Event::Schedule).ok_or(MISMATCH)?;
+                if let Some((_, reply)) = r.history.progress.ready.iter().find(|(i, _)| *i == n) {
+                    call.state =
+                        rules::step(call, Event::Settle(disposition(reply))).ok_or(MISMATCH)?;
+                } else {
+                    call.state = rules::step(call, Event::Recover).ok_or(MISMATCH)?;
+                    r.history
+                        .progress
+                        .ready
+                        .push((n, Reply::Failed(answer::failed(None))));
+                }
+            }
+            if p.attempt > 1 && !r.history.progress.reads.contains(&(n, p.attempt)) {
+                r.history.progress.ready.retain(|(i, _)| *i != n);
+                if n > r.fed
+                    && p.binding.read
+                    && p.continuation.as_ref().is_some_and(|d| d.receipt_only())
+                {
+                    // A crash between claiming a receipt and recording it
+                    // loses a read. The background owner cannot be retried.
+                    call.state = rules::step(call, Event::Schedule).ok_or(MISMATCH)?;
+                    call.state = rules::step(call, Event::Recover).ok_or(MISMATCH)?;
+                    r.history
+                        .progress
+                        .ready
+                        .push((n, Reply::Failed(answer::failed(None))));
+                }
+            }
+            r.calls.push(call);
+        }
+        r.check_group()?;
+        if r.history.boundaries.len() == r.fed as usize {
+            return Ok(None);
+        }
+        Ok(Some(
+            r.history.boundaries.last().ok_or(MISMATCH)?.replay.clone(),
+        ))
+    }
+
+    async fn turn(&self, r: &mut Execution<'_, J::Lease>) -> Result<Replay> {
+        let mut limits = Limits::CODE;
+        limits.fuel = limits
+            .fuel
+            .min(limits::FUEL.checked_sub(r.history.fuel_used).ok_or(FUEL)?);
+        if limits.fuel == 0 {
+            return Err(FUEL);
+        }
+        let (id, result) = engine::replay(
+            self.journal.caller(),
+            &r.program,
+            r.input,
+            &r.history.entries,
+            limits,
+        )
+        .await?;
+        let cost = result.as_ref().map_or(id.limits.fuel, |x| x.steps);
+        let time = r.charge_time(self.clock.now_ms());
+        r.history.counts.fuel = cost;
+        self.journal
+            .checkpoint(r.lease(), &id, &result, &r.history.progress)
+            .await?;
+        r.history.fuel_used = rules::charge_fuel(r.history.fuel_used, cost).ok_or(FUEL)?;
+        time?;
+        let replay = result.map_err(|e| match e {
+            program_engine::Error::Mismatch { .. } => MISMATCH,
+            program_engine::Error::Steps => FUEL,
+            program_engine::Error::Memory | program_engine::Error::Depth => Failure("memory_limit"),
+            program_engine::Error::AnswerSize => Failure("answer_too_large"),
+            program_engine::Error::TotalAnswerSize => Failure("answers_too_large"),
+            _ => Failure("engine_unavailable"),
+        })?;
+        r.history.counts.calls = replay.issued;
+        Ok(replay)
+    }
+
+    async fn admit_call(&self, r: &mut Execution<'_, J::Lease>, n: u32) -> Result<()> {
+        if r.charged.insert(n) {
+            let remaining = r.charge_time(self.clock.now_ms())?;
+            tokio::time::timeout(
+                std::time::Duration::from_millis(remaining),
+                self.tools.admit_call(),
+            )
+            .await
+            .map_err(|_| TIME)??;
+            r.charge_time(self.clock.now_ms())?;
+        }
+        Ok(())
+    }
+
+    async fn drive(&self, r: &mut Execution<'_, J::Lease>) -> Result<Output> {
+        let mut restored = self.restore(r).await?;
+        let bindings = r.program.bindings.to_json();
+        let names = bindings.as_array().ok_or(MISMATCH)?;
+        loop {
+            self.tools.live().await?;
+            r.charge_time(self.clock.now_ms())?;
+            let replay = match restored.take() {
+                Some(t) => t,
+                None => self.turn(r).await?,
+            };
+            r.charge_time(self.clock.now_ms())?;
+            let Outcome::Waiting(asks) = &replay.outcome else {
+                return Ok(answer::terminal(
+                    r.id(),
+                    r.counts(),
+                    &replay,
+                    &r.history.entries,
+                    self.audience,
+                ));
+            };
+            for ask in asks {
+                r.position = Some(ask.n);
+                if ask.n == 0 || ask.n as usize > limits::CALLS {
+                    return Err(Failure("call_limit"));
+                }
+                if let Some(p) = r.history.prepared.get(ask.n as usize - 1) {
+                    check_ask(ask, &p.request)?;
+                    continue;
+                }
+                if ask.n as usize != r.calls.len() + 1 {
+                    return Err(MISMATCH);
+                }
+                if ask.name.len() > limits::NAME
+                    || ask.args.len() > limits::ARGUMENTS
+                    || !ask.args.as_str().starts_with('{')
+                {
+                    return Err(Failure("invalid_arguments"));
+                }
+                if !names.iter().any(|b| b[0] == ask.name) {
+                    return Err(Failure("invalid_binding"));
+                }
+                self.admit_call(r, ask.n).await?;
+                let prepared = Prepared {
+                    request: ask.clone(),
+                    binding: self.tools.prepare(ask).await?,
+                    attempt: 1,
+                    continuation: None,
+                };
+                self.journal.prepare(r.lease(), &prepared).await?;
+                r.calls.push(Call {
+                    effect: effect(&prepared),
+                    state: State::Prepared,
+                    matched: true,
+                });
+                r.history.prepared.push(prepared);
+                r.history.entries.push(Entry::Ask(ask.clone()));
+            }
+            let checked = replay.issued as usize == r.calls.len()
+                && replay.open.iter().copied().eq(r.fed + 1..=replay.issued);
+            loop {
+                r.position = Some(r.fed + 1);
+                let action = rules::next(&r.calls, r.fed, checked, r.ended);
+                match action {
+                    Action::Await(n) => {
+                        let Some((_, Reply::Wait(p))) =
+                            r.history.progress.ready.iter().find(|(i, _)| *i == n)
+                        else {
+                            return Err(MISMATCH);
+                        };
+                        let pending = p.clone();
+                        return self.park(r, n, pending).await;
+                    }
+                    Action::Reads { first, count } => self.reads(r, first, count).await?,
+                    Action::Mark(marker) => {
+                        if let Some(output) = self.change(r, marker).await? {
+                            return Ok(output);
+                        }
+                    }
+                    Action::Unknown(_) => return Err(Failure("outcome_unknown")),
+                    Action::Feed(n) => {
+                        if !rules::accept_answer(n, r.fed + 1) {
+                            return Err(MISMATCH);
+                        }
+                        let ready = &mut r.history.progress.ready;
+                        let i = ready.iter().position(|(p, _)| *p == n).ok_or(MISMATCH)?;
+                        let answer = match ready.remove(i).1 {
+                            Reply::Known(answer) => answer,
+                            Reply::Wait(_) => return Err(MISMATCH),
+                            Reply::Stopped(stop) => return Err(stop.failure()),
+                            Reply::Failed(msg) | Reply::Refused(msg) => Err(msg),
+                        };
+                        r.bytes = charge_answer(r.bytes, &answer)?;
+                        if r.calls[n as usize - 1].effect == Effect::Read {
+                            self.journal.answer(r.lease(), n, &answer).await?;
+                        }
+                        r.history.entries.push(Entry::Answer(n, answer));
+                        r.history.progress.reads.retain(|(pos, _)| *pos != n);
+                        r.fed = n;
+                        r.position = None;
+                        break;
+                    }
+                    Action::Mismatch => return Err(MISMATCH),
+                    _ => return Err(Failure("programs_unavailable")),
+                }
+            }
+        }
+    }
+
+    async fn check_continuation(&self, p: &Prepared) -> Result<()> {
+        if let Some(pending) = &p.continuation {
+            if pending.receipt_only() {
+                return Err(MISMATCH);
+            }
+            let grant = self.tools.decision(pending).await?;
+            match rules::resume(grant.decision, self.clock.now_ms(), pending.expires_ms) {
+                Decision::Approved => (),
+                Decision::Denied => return Err(Failure("denied")),
+                Decision::Expired => return Err(Failure("expired")),
+                Decision::Cancelled => return Err(Failure("cancelled")),
+                _ => return Err(Failure("authority_changed")),
+            }
+        } else if p.attempt != 1 {
+            return Err(MISMATCH);
+        }
+        Ok(())
+    }
+
+    async fn park(
+        &self,
+        r: &mut Execution<'_, J::Lease>,
+        n: u32,
+        pending: Pending,
+    ) -> Result<Output> {
+        let change = r.calls[n as usize - 1].effect == Effect::Change;
+        let mut counts = r.counts();
+        if change {
+            counts.changes -= 1;
+        }
+        let wait = Wait {
+            id: r.id().into(),
+            position: n,
+            pending,
+            counts,
+            read: !change,
+        };
+        let _ = r.charge_time(self.clock.now_ms());
+        let saved = match self
+            .journal
+            .park(r.lease(), &wait, &r.history.progress)
+            .await
+        {
+            // The database clock can reach the deadline while parking.
+            // The adapter has already committed this terminal disposition.
+            Err(Failure("run_closed")) => {
+                r.ended = true;
+                return Ok(answer::failure(r.id(), counts, Failure("expired"), Some(n)));
+            }
+            Err(e @ Failure("outcome_unknown")) => {
+                r.ended = true;
+                return Ok(answer::failure(r.id(), r.counts(), e, Some(n)));
+            }
+            other => other?,
+        };
+        r.parked = true;
+        answer::waiting(&saved)
+    }
+
+    async fn change(
+        &self,
+        r: &mut Execution<'_, J::Lease>,
+        marker: rules::Marker,
+    ) -> Result<Option<Output>> {
+        let n = rules::position(&marker);
+        let index = n as usize - 1;
+        r.charge_time(self.clock.now_ms())?;
+        self.admit_call(r, n).await?;
+        let p = &r.history.prepared[index];
+        self.tools.live().await?;
+        if self.tools.prepare(&p.request).await? != p.binding {
+            return Err(Failure("authority_changed"));
+        }
+        self.check_continuation(p).await?;
+        r.charge_time(self.clock.now_ms())?;
+        let p = &r.history.prepared[index];
+        self.journal.mark(r.lease(), p).await?;
+        let permit = rules::marked(marker, true).ok_or(STORAGE)?;
+        let call = r.calls[index];
+        r.calls[index].state = rules::step(call, Event::Marked).ok_or(STORAGE)?;
+        r.history.counts.changes += 1;
+        // A slow marker commit can outlive authority or the active budget.
+        // No handler has been entered, so a definite stop can release it.
+        let live = self.tools.live().await;
+        let time = match live.and_then(|_| {
+            let now = self.clock.now_ms();
+            if let Some(grant) = &r.history.prepared[index].continuation
+                && rules::resume(Decision::Approved, now, grant.expires_ms) == Decision::Expired
+            {
+                return Err(Failure("expired"));
+            }
+            r.charge_time(now)
+        }) {
+            Ok(time) => time,
+            Err(reason) => {
+                let mut counts = r.counts();
+                counts.changes -= 1;
+                let out = answer::failure(r.id(), counts, reason, Some(n));
+                self.journal.stop_unsent(r.lease(), n, &out).await?;
+                r.ended = true;
+                return Ok(Some(out));
+            }
+        };
+        let send = rules::send(permit);
+        let clock = r.active.for_call();
+        let reply = clock
+            .timed(
+                time,
+                self.tools.call(
+                    r.lease(),
+                    &r.history.prepared[send as usize - 1],
+                    clock.clone(),
+                ),
+            )
+            .await;
+        let state =
+            rules::step(r.calls[index], Event::Settle(disposition(&reply))).ok_or(MISMATCH)?;
+        let settled = match &reply {
+            Reply::Stopped(stop) => {
+                let mut counts = r.counts();
+                counts.changes -= 1;
+                let out = answer::failure(r.id(), counts, stop.failure(), Some(n));
+                self.journal.stop_unsent(r.lease(), n, &out).await?;
+                r.ended = true;
+                return Ok(Some(out));
+            }
+            Reply::Wait(p) => return self.park(r, n, p.clone()).await.map(Some),
+            Reply::Known(a) => self.journal.answer(r.lease(), n, a).await,
+            Reply::Refused(msg) => self.journal.refuse(r.lease(), n, msg).await,
+            Reply::Failed(_) => return Err(Failure("outcome_unknown")),
+        };
+        // Until durable settlement, any failure leaves the change in flight.
+        if let Err(err) = settled {
+            if matches!(err.0, "answer_too_large" | "answers_too_large") {
+                if state == State::Refused {
+                    r.history.counts.changes -= 1;
+                }
+                r.ended = true;
+                return Err(err);
+            }
+            return Err(Failure("outcome_unknown"));
+        }
+        if state == State::Refused {
+            r.history.counts.changes -= 1;
+        }
+        r.calls[index].state = state;
+        r.history.progress.ready.push((n, reply));
+        Ok(None)
+    }
+
+    async fn reads(&self, r: &mut Execution<'_, J::Lease>, first: u32, count: u32) -> Result<()> {
+        let end = first + count - 1;
+        for n in first..=end {
+            self.admit_call(r, n).await?;
+            let call = &mut r.calls[n as usize - 1];
+            call.state = rules::step(*call, Event::Schedule).ok_or(MISMATCH)?;
+        }
+        r.charge_time(self.clock.now_ms())?;
+        let meter = r.active.clone();
+        let active = &meter;
+        r.history
+            .progress
+            .reads
+            .retain(|(n, _)| *n < first || *n > end);
+        for n in first..=end {
+            r.history
+                .progress
+                .reads
+                .push((n, r.history.prepared[n as usize - 1].attempt));
+        }
+        self.journal
+            .progress(r.lease(), &r.history.progress)
+            .await?;
+        let batch = &r.history.prepared[first as usize - 1..end as usize];
+        let lease = &r.selected.lease;
+        let calls = stream::iter(batch.to_vec())
+            .map(|p| async move {
+                self.tools.live().await?;
+                if self.tools.prepare(&p.request).await? != p.binding {
+                    return Err(Failure("authority_changed"));
+                }
+                self.check_continuation(&p).await?;
+                let time = limits::ACTIVE_MS - active.elapsed(self.clock.now_ms());
+                if time == 0 {
+                    return Err(TIME);
+                }
+                let clock = active.for_call();
+                let reply = clock
+                    .timed(time, self.tools.call(lease, &p, clock.clone()))
+                    .await;
+                Ok::<_, Failure>((p.request.n, reply))
+            })
+            .buffer_unordered(limits::READS);
+        // A sibling may hold the database connection needed by the journal.
+        // Keep polling it while writing each settlement. The channel holds
+        // at most one read group and both futures drop with the lease.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(limits::READS);
+        let drain = async move {
+            futures::pin_mut!(calls);
+            while let Some(result) = calls.next().await {
+                tx.send(result).await.map_err(|_| STORAGE)?;
+            }
+            Ok::<_, Failure>(())
+        };
+        let record = async {
+            let mut failure = None;
+            while let Some(result) = rx.recv().await {
+                match result {
+                    Ok((n, reply)) => {
+                        let call = &mut r.calls[n as usize - 1];
+                        call.state = rules::step(*call, Event::Settle(disposition(&reply)))
+                            .ok_or(MISMATCH)?;
+                        r.history.progress.ready.push((n, reply));
+                        bound_buffer(r.bytes, &mut r.history.progress.ready);
+                        let _ = r.charge_time(self.clock.now_ms());
+                        self.journal.progress(lease, &r.history.progress).await?;
+                    }
+                    Err(e) => failure = Some(e),
+                }
+            }
+            Ok::<_, Failure>(failure)
+        };
+        let (_, failure) = tokio::try_join!(drain, record)?;
+        r.check_group()?;
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        r.charge_time(self.clock.now_ms())?;
+        Ok(())
+    }
+}

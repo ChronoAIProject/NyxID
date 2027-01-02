@@ -32,6 +32,7 @@ function preflight(status, expected) {
   const before = hash();
   const result = run("--file", script);
   assert.equal(result.status, status, result.stderr);
+  assert.doesNotMatch(result.stdout, /owner_id|private-owner/);
   const metadata = JSON.parse(result.stdout);
   for (const [field, value] of Object.entries(expected)) {
     assert.equal(metadata[field], value);
@@ -85,10 +86,55 @@ test("rollback preflight on a local replica set", async (suite) => {
     });
   }
 
+  for (const [field, indicator] of [
+    ["cma_crossing", "crossingPresent"],
+    ["cma_wallet_pair", "walletPairPresent"],
+  ]) {
+    await suite.test(`${field} alone refuses a downgrade`, () => {
+      writeFixture(`db.billing_wallet.insertOne({_id:"crossing",${field}:{}})`);
+      preflight(2, { [indicator]: true, walletRevisionPresent: false });
+      writeFixture('db.billing_wallet.deleteOne({_id:"crossing"})');
+    });
+  }
+
+  await suite.test("restricted standing alone permits a v3 downgrade", () => {
+    writeFixture(`
+      db.billing_wallet.insertOne({_id:"standing",cma_standing:{
+        reason:"credits_exhausted",revision:1,restricted_since_revision:1,watch:true
+      }});
+    `);
+    preflight(0, { compatibility: "compatible", restrictionPeriodCount: 0 });
+    writeFixture('db.billing_wallet.deleteOne({_id:"standing"})');
+  });
+
+  await suite.test("count all periods still available to late disk facts", () => {
+    writeFixture('db.billing_wallet.insertOne({_id:"old",owner_id:"private-owner",cma_restrictions:[]})');
+    preflight(0, { restrictionPeriodCount: 0 });
+    writeFixture('db.billing_wallet.updateOne({_id:"old"},{$push:{cma_restrictions:{start_ms:1,end_ms:2}}})');
+    preflight(2, { compatibility: "refused", restrictionPeriodCount: 1 });
+    writeFixture('db.billing_wallet.insertOne({_id:"new",cma_restrictions:[{start_ms:3,end_ms:4},{start_ms:5,end_ms:null}]})');
+    preflight(2, { compatibility: "refused", restrictionPeriodCount: 3 });
+    writeFixture('db.billing_wallet.updateOne({_id:"old"},{$set:{cma_restrictions:null}})');
+    preflight(2, { compatibility: "unknown" });
+    writeFixture('db.billing_wallet.deleteMany({_id:{$in:["old","new"]}})');
+  });
+
+  await suite.test("crossing floor alone refuses a v3 candidate", () => {
+    writeFixture('db.schema_migrations.insertOne({_id:"sandbox_raw_financial_protocol_v3"})');
+    preflight(2, { financialFloorPresent: true });
+    writeFixture('db.schema_migrations.deleteOne({_id:"sandbox_raw_financial_protocol_v3"})');
+  });
+
   await suite.test("wallet revision marker alone refuses", () => {
     writeFixture('db.billing_wallet.insertOne({_id:"wallet",sandbox_financial_revision:1})');
     preflight(2, { walletRevisionPresent: true });
     writeFixture('db.billing_wallet.deleteOne({_id:"wallet"})');
+  });
+
+  await suite.test("split and waiver floor alone refuses a wallet-only candidate", () => {
+    writeFixture('db.schema_migrations.insertOne({_id:"sandbox_raw_financial_protocol_v2"})');
+    preflight(2, { financialFloorPresent: true });
+    writeFixture('db.schema_migrations.deleteOne({_id:"sandbox_raw_financial_protocol_v2"})');
   });
 
   await suite.test("permanent floor refuses after all deliveries and revisions are gone", () => {

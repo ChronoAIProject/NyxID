@@ -70,6 +70,7 @@ pub struct BillingReconciler {
     lago: Option<Arc<dyn LagoApi>>,
     config: Arc<AppConfig>,
     stripe: Option<super::stripe::Stripe>,
+    sandbox_debit_retry: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -192,12 +193,24 @@ impl BillingReconciler {
             lago,
             config,
             stripe: None,
+            sandbox_debit_retry: Arc::default(),
         }
     }
 
-    pub(super) fn with_stripe(mut self, stripe: Option<super::stripe::Stripe>) -> Self {
-        self.stripe = stripe;
+    pub(super) fn with_runtime(mut self, billing: &super::BillingService) -> Self {
+        self.stripe = billing.stripe.clone();
+        self.sandbox_debit_retry = billing.sandbox_debit_retry.clone();
         self
+    }
+
+    #[cfg(test)]
+    pub(super) async fn run_application_for_test(&self) -> AppResult<ReconcileStats> {
+        Box::pin(self.run_leased(
+            cluster_lease_runtime(),
+            &crate::services::shutdown::process(),
+            true,
+        ))
+        .await
     }
 
     #[cfg(test)]
@@ -250,7 +263,7 @@ impl BillingReconciler {
                 let pass = async {
                     if application_due {
                         DbJob::SandboxDebit
-                            .scope(self.run_sandbox_application(&mut report))
+                            .scope(self.run_sandbox_application(&mut report, &token))
                             .await
                     } else {
                         self.run_steps(&mut report, &token).await
@@ -313,9 +326,20 @@ impl BillingReconciler {
         report.result(result)
     }
 
-    async fn run_sandbox_application(&self, report: &mut Pass) -> AppResult<ReconcileStats> {
-        let stats = ReconcileStats::default();
+    async fn run_sandbox_application(
+        &self,
+        report: &mut Pass,
+        token: &crate::services::coordination_service::LeaseToken,
+    ) -> AppResult<ReconcileStats> {
+        let mut stats = ReconcileStats::default();
         if !self.config.billing_enabled || !self.config.sandbox_usage.debit_enabled() {
+            return Ok(stats);
+        }
+        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
+        billing.lago = self.lago.clone();
+        billing.sandbox_debit_retry = self.sandbox_debit_retry.clone();
+        // A failed startup check must not select, hold or advance any event.
+        if !billing.sandbox_debit_ready().await {
             return Ok(stats);
         }
         if !report.observe(
@@ -324,18 +348,35 @@ impl BillingReconciler {
         )? {
             return Ok(stats);
         }
-        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
-        billing.lago = self.lago.clone();
         let mut deferred = false;
-        for _ in 0..32 {
+        let mut worked = false;
+        let mut pass = super::sandbox_usage::ApplicationPass::default();
+        for _ in 0..super::sandbox_usage::ApplicationPass::LIMIT {
             if !continue_reconcile() {
                 break;
             }
-            match billing.apply_sandbox_usage().await {
-                Ok(true) => {}
+            match billing.apply_sandbox_usage_in_pass(&mut pass).await {
+                Ok(true) => worked = true,
                 Ok(false) => break,
                 Err(_) => deferred = true,
             }
+        }
+        if worked && continue_reconcile() {
+            billing.confirm_sandbox_crossing().await;
+        }
+        // Drain earlier commits even after a restart or a held fact. The same
+        // reconcile lease serializes this pass with ordinary usage delivery.
+        if continue_reconcile()
+            && let Some(lago) = self.lago.as_deref()
+        {
+            let cutoff = bson::DateTime::from_chrono(Utc::now() - Duration::seconds(5));
+            let filter = super::recovery_indexes::raw_push_filter(cutoff);
+            report.record(
+                "sandbox_delivery",
+                self.push_rows(lago, &mut stats, filter, true, MAX_RECONCILE_PUSH_BATCH)
+                    .await,
+            );
+            self.retry_refused(lago, &mut stats, report, token).await;
         }
         report.observe(
             "sandbox_application",
@@ -453,12 +494,20 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        stats.grants_expired += report
-            .record(
-                "grant_expiry",
-                super::grants::expire_due_grants(&self.db, Utc::now()).await,
-            )
-            .unwrap_or_default();
+        let expired = async {
+            let now = super::database_now(&self.db).await?;
+            super::grants::expire_due_grants(&self.db, now).await
+        }
+        .await;
+        stats.grants_expired += report.record("grant_expiry", expired).unwrap_or_default();
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
+        let expiry =
+            super::offers::end_due(&self.db, self.config.billing_allocations_enabled).await;
+        if !matches!(expiry, Ok(false)) {
+            report.record("credit_offers", expiry);
+        }
         if !continue_reconcile() {
             return Ok(stats);
         }
@@ -642,10 +691,11 @@ impl BillingReconciler {
         }
         report.record(
             "taxes_after_prices",
-            super::taxes::reconcile(
+            super::taxes::reconcile_ahead(
                 &self.db,
                 lago.as_ref(),
                 self.config.billing_rate_cache_ttl_secs,
+                self.config.billing_reconcile_interval_secs,
             )
             .await,
         );
@@ -794,7 +844,9 @@ impl BillingReconciler {
         }
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
         let mut allow_raw = false;
-        if self.config.sandbox_usage.debit_enabled() {
+        if self.config.sandbox_usage.debit_enabled()
+            && self.sandbox_debit_retry.lock().unwrap().is_none()
+        {
             match fleet::require_raw_financial_fleet(&self.db).await {
                 Ok(()) => allow_raw = true,
                 Err(error) => {
@@ -802,18 +854,57 @@ impl BillingReconciler {
                 }
             }
         }
+        let filter =
+            super::recovery_indexes::push_filter(bson::DateTime::from_chrono(cutoff), allow_raw);
+        self.push_rows(lago, stats, filter, false, MAX_RECONCILE_PUSH_BATCH)
+            .await
+    }
+
+    pub(super) async fn retry_refused(
+        &self,
+        lago: &dyn LagoApi,
+        stats: &mut ReconcileStats,
+        report: &mut Pass,
+        token: &crate::services::coordination_service::LeaseToken,
+    ) {
+        const STEP: &str = "sandbox_delivery_retry";
+        if !continue_reconcile() || !self.config.sandbox_usage.debit_enabled() {
+            return;
+        }
+        match report.claim_raw_retry(&self.db, token).await {
+            Ok(false) => return,
+            Err(error) => {
+                report.record::<()>(STEP, Err(error));
+                return;
+            }
+            Ok(true) => {}
+        }
+        let cutoff = bson::DateTime::from_chrono(Utc::now() - Duration::minutes(5));
+        let filter = super::recovery_indexes::refused_push_filter(cutoff);
+        report.record(STEP, self.push_rows(lago, stats, filter, true, 10).await);
+    }
+
+    async fn push_rows(
+        &self,
+        lago: &dyn LagoApi,
+        stats: &mut ReconcileStats,
+        filter: Document,
+        raw_only: bool,
+        limit: i64,
+    ) -> AppResult<()> {
         let rows: Vec<Document> = self
             .db
             .collection::<Document>(USAGE_METER)
-            .find(super::recovery_indexes::push_filter(
-                bson::DateTime::from_chrono(cutoff),
-                allow_raw,
-            ))
+            .find(filter)
             .sort(doc! { "updated_at": 1 })
-            .limit(MAX_RECONCILE_PUSH_BATCH)
+            .limit(limit)
             .await?
             .try_collect()
             .await?;
+
+        if raw_only && !rows.is_empty() {
+            fleet::require_raw_financial_fleet(&self.db).await?;
+        }
 
         // Events pushed without an external_subscription_id are stored by
         // Lago but never attached to a subscription's charges, so usage
@@ -822,6 +913,7 @@ impl BillingReconciler {
         let mut subscriptions: BTreeMap<String, Option<super::usage_delivery::UsageTarget>> =
             BTreeMap::new();
         let mut failures = super::recovery_batch::Failures::default();
+        let mut raw_waits = false;
         for raw in rows {
             if !continue_reconcile() {
                 break;
@@ -829,6 +921,9 @@ impl BillingReconciler {
             failures
                 .unit(async {
                     let row: UsageMeterRow = super::recovery_batch::decode(&raw)?;
+                    if raw_waits && delivery::is_raw_origin(&row) {
+                        return Ok(());
+                    }
                     if row.funding.as_ref().is_some_and(|funding| {
                         funding.settled
                             && !delivery::is_raw_origin(&row)
@@ -929,7 +1024,39 @@ impl BillingReconciler {
                         ));
                     }
                     let event = super::usage_delivery::event(&receipt);
+                    let attempt =
+                        delivery::is_raw_origin(&row).then(|| uuid::Uuid::new_v4().to_string());
+                    if let Some(token) = &attempt {
+                        match delivery::start(&self.db, &raw, &row, &receipt, token).await {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(()),
+                            Err(error @ AppError::SecurityReadinessUnavailable) => {
+                                tracing::warn!(%error, "Raw Sandbox delivery waits for fleet readiness");
+                                raw_waits = true;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                     let result = lago.record_event(&event).await;
+                    if let (Some(token), Err(error)) = (&attempt, &result) {
+                        match delivery::failure(error) {
+                            delivery::Failure::Refused(reason) => {
+                                delivery::refuse(&self.db, &raw, &receipt, token, reason).await?;
+                                stats.retried += 1;
+                                return Ok(());
+                            }
+                            delivery::Failure::Unanswered => {
+                                bump_attempt(&self.db, &row.id, "Lago event push will retry")
+                                    .await?;
+                                stats.retried += 1;
+                                return Err(AppError::BillingProviderUnavailable(
+                                    "Lago event push will retry".into(),
+                                ));
+                            }
+                            delivery::Failure::Duplicate => {}
+                        }
+                    }
                     let duplicate = result
                         .as_ref()
                         .err()
@@ -955,7 +1082,8 @@ impl BillingReconciler {
                     });
                     match decide_lago_push(result) {
                         LagoPushDecision::Ack => {
-                            mark_delivered(&self.db, &row.id, Some((receipt, duplicate))).await?;
+                            mark_attempt(&self.db, &row.id, Some((receipt, duplicate)), attempt)
+                                .await?;
                             stats.pushed += 1;
                         }
                         LagoPushDecision::Retry => {
@@ -1099,13 +1227,24 @@ pub(super) async fn mark_lago_acked(db: &mongodb::Database, row_id: &str) -> App
     mark_delivered(db, row_id, None).await
 }
 
+type DeliveryAck = (
+    crate::models::billing_usage_delivery::BillingUsageDelivery,
+    bool,
+);
+
 async fn mark_delivered(
     db: &mongodb::Database,
     row_id: &str,
-    receipt: Option<(
-        crate::models::billing_usage_delivery::BillingUsageDelivery,
-        bool,
-    )>,
+    receipt: Option<DeliveryAck>,
+) -> AppResult<()> {
+    mark_attempt(db, row_id, receipt, None).await
+}
+
+async fn mark_attempt(
+    db: &mongodb::Database,
+    row_id: &str,
+    receipt: Option<DeliveryAck>,
+    attempt: Option<String>,
 ) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
     let database = db.clone();
@@ -1113,7 +1252,14 @@ async fn mark_delivered(
     session
         .start_transaction()
         .and_run2(async move |session| {
-            let result = ack_in_session(&database, session, &row_id, receipt.as_ref()).await;
+            let result = ack_in_session(
+                &database,
+                session,
+                &row_id,
+                receipt.as_ref(),
+                attempt.as_deref(),
+            )
+            .await;
             crate::services::api_key_mutation_service::transaction_result(result)
         })
         .await
@@ -1124,23 +1270,24 @@ async fn ack_in_session(
     db: &mongodb::Database,
     session: &mut mongodb::ClientSession,
     row_id: &str,
-    receipt: Option<&(
-        crate::models::billing_usage_delivery::BillingUsageDelivery,
-        bool,
-    )>,
+    receipt: Option<&DeliveryAck>,
+    attempt: Option<&str>,
 ) -> AppResult<()> {
     let now = Utc::now();
     let expires_at = now + Duration::days(ACKED_RETENTION_DAYS);
+    let mut filter = doc! { "_id": row_id, "lago_acked": false };
+    let mut update = doc! { "$set": {
+        "lago_acked": true,
+        "updated_at": bson::DateTime::from_chrono(now),
+        "expires_at": bson::DateTime::from_chrono(expires_at),
+    } };
+    if let Some(token) = attempt {
+        filter.insert("raw_attempt", token);
+        update.insert("$unset", doc! {"raw_attempt":""});
+    }
     let row = db
         .collection::<UsageMeterRow>(USAGE_METER)
-        .find_one_and_update(
-            doc! { "_id": row_id, "lago_acked": false },
-            doc! { "$set": {
-                "lago_acked": true,
-                "updated_at": bson::DateTime::from_chrono(now),
-                "expires_at": bson::DateTime::from_chrono(expires_at),
-            } },
-        )
+        .find_one_and_update(filter, update)
         .session(&mut *session)
         .await?;
     if let Some(row) = row {
@@ -1157,16 +1304,22 @@ async fn ack_in_session(
             )
             .await?;
         }
+        let raw = delivery::is_raw_origin(&row);
         if let Some(wallet_id) = &row.wallet_id {
             // The acknowledgement can make pending debits clearable. A
             // provider read started before it cannot decide that clearing.
-            db.collection::<BillingWallet>(BILLING_WALLET)
-                .update_one(
-                    doc! { "_id": wallet_id },
-                    doc! { "$inc": { "snapshot_generation": 1_i64 } },
-                )
+            let mut change = doc! { "$inc": { "snapshot_generation": 1_i64 } };
+            if raw {
+                change.insert("$set", doc! {(delivery::ACK_PENDING_REFRESH):true});
+            }
+            let saved = db
+                .collection::<BillingWallet>(BILLING_WALLET)
+                .update_one(doc! { "_id": wallet_id }, change)
                 .session(&mut *session)
                 .await?;
+            if raw && saved.matched_count != 1 {
+                return Err(AppError::Conflict("Sandbox delivery wallet changed".into()));
+            }
         }
         if let Some((receipt, duplicate)) = receipt
             && receipt.transaction_id == row.transaction_id
@@ -1174,6 +1327,17 @@ async fn ack_in_session(
             && Some(&receipt.wallet_id) == row.wallet_id.as_ref()
         {
             super::usage_delivery::acknowledge(db, session, receipt, *duplicate).await?;
+            if raw && receipt.rejection_count > 0 {
+                // Replace the token even if a worker is finishing an older read.
+                db.collection::<Document>("billing_wallet_refresh_requests")
+                    .update_one(
+                        doc! {"_id":&receipt.wallet_id},
+                        super::webhook::refresh_request(),
+                    )
+                    .upsert(true)
+                    .session(session)
+                    .await?;
+            }
         }
     }
     Ok(())
@@ -1395,6 +1559,8 @@ mod tests {
             status: Some(StatusCode::UNPROCESSABLE_ENTITY),
             code: Some("billable_metric_not_found".to_string()),
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: "missing metric".to_string(),
             kind: LagoErrorKind::DeadLetter,
         }));

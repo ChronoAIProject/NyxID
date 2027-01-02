@@ -110,6 +110,7 @@ pub(crate) async fn complete(
         .as_ref()
         .map(|r| ExecutionResult {
             status: r.status,
+            program_image: None,
             body: r.text.clone(),
             headers: Vec::new(),
             partial: r.media.is_some() || r.text.len() + 4096 > MAX_PAYLOAD,

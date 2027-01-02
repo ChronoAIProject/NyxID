@@ -184,7 +184,6 @@ impl BillingService {
             .read_concern(ReadConcern::snapshot())
             .await?;
         let observation: AppResult<(Status, &'static str)> = async {
-            let now = Utc::now();
             let snapshot_rate = self.db.collection::<crate::models::billing_rate_cache::BillingRateCache>(crate::models::billing_rate_cache::COLLECTION_NAME)
                 .find_one(doc! {"_id": &rate.id}).session(&mut session).await?;
             if snapshot_rate.as_ref() != Some(&rate) {
@@ -208,7 +207,7 @@ impl BillingService {
                 return Ok((Status::TemporarilyUnverifiable, "funding_changed"));
             }
             let mut remainder = query.maximum_credits;
-            let mut cursor = self.db.collection::<CreditGrant>(GRANTS).find(super::grants::active_for_user_filter(&ctx.billing_owner_id, now))
+            let mut cursor = self.db.collection::<CreditGrant>(GRANTS).find(super::grants::active_for_user_filter(&ctx.billing_owner_id, None))
                 .session(&mut session).await?;
             while let Some(grant) = cursor.next(&mut session).await.transpose()? {
                 if !super::grants::service_scope_applies(&grant.scope, ctx.catalog_service_id.as_deref(), ctx.service_slug.as_deref()) { continue; }

@@ -1745,6 +1745,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_sandbox_rates::list).post(handlers::admin_sandbox_rates::publish),
         )
         .route(
+            "/billing/sandbox-usage/summary",
+            get(handlers::admin_billing::sandbox_usage_summary),
+        )
+        .route(
             "/billing/overview",
             get(handlers::admin_billing::get_overview),
         )
@@ -1757,10 +1761,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_sandbox_settings::get).put(handlers::admin_sandbox_settings::put),
         )
         .route(
+            "/billing/services/{id}/sandbox/policies",
+            get(handlers::admin_sandbox_policies::list)
+                .post(handlers::admin_sandbox_policies::publish),
+        )
+        .route(
+            "/billing/services/{id}/sandbox/policies/preview",
+            post(handlers::admin_sandbox_policies::preview),
+        )
+        .route(
             "/billing/services/{id}",
             get(handlers::admin_billing::get_service)
                 .put(handlers::admin_billing::update_service_billing),
         )
+        .merge(handlers::billing_offers::admin_routes())
         .route(
             "/credits/allocations/summary",
             get(handlers::billing_credits::allocation_summary),
@@ -1942,6 +1956,19 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/organization-memberships",
             post(handlers::oauth::organization_memberships)
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/client-keys", post(handlers::oauth::client_keys::create))
+        .route(
+            "/client-keys/{key_id}/renew",
+            post(handlers::oauth::client_keys::renew),
+        )
+        .route(
+            "/client-keys/{key_id}/confirm",
+            post(handlers::oauth::client_keys::confirm),
+        )
+        .route(
+            "/client-keys/{key_id}",
+            axum::routing::delete(handlers::oauth::client_keys::end),
         )
         .route("/introspect", post(handlers::oauth::introspect))
         .route("/revoke", post(handlers::oauth::revoke));
@@ -2438,6 +2465,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::billing::invoice_pdf),
         )
         .route("/benefits", get(handlers::billing_benefits::get))
+        .merge(handlers::billing_offers::public_routes())
         .route("/grants", get(handlers::billing_credits::user_list_grants))
         .route(
             "/allowances",
@@ -3472,6 +3500,34 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_key_request::review)
                 .post(handlers::assistant_key_request::issue)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations",
+            get(handlers::assistant_workspaces::creation_options)
+                .post(handlers::assistant_workspaces::creation_confirm)
+                .layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/places",
+            get(handlers::assistant_workspaces::creation_places),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/jobs",
+            get(handlers::assistant_workspaces::creation_jobs),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}",
+            get(handlers::assistant_workspaces::creation_get),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}/cancel",
+            post(handlers::assistant_workspaces::creation_cancel).layer(DefaultBodyLimit::max(64)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-creations/{id}/review",
+            get(handlers::assistant_workspaces::creation_review)
+                .post(handlers::assistant_workspaces::creation_accept)
+                .layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/nyxagent/workspaces/cma-agents",

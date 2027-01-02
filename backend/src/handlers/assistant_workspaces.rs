@@ -228,6 +228,116 @@ pub async fn manage_erasures(
     reply(Box::pin(erasure::admin(&state, person, request)).await)
 }
 
+use setup::cma::create as creation;
+type CreationQuery = Result<Query<creation::Query>, QueryRejection>;
+pub async fn creation_options(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    q: CreationQuery,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Query(q)) = q else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(creation::options(&state, p, q, false)).await)
+}
+pub async fn creation_places(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    q: CreationQuery,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Query(q)) = q else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(creation::options(&state, p, q, true)).await)
+}
+pub async fn creation_jobs(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    q: Result<Query<creation::Jobs>, QueryRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Query(q)) = q else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(creation::jobs(&state, p, q)).await)
+}
+pub async fn creation_get(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(creation::get(&state, p, &id, false)).await)
+}
+pub async fn creation_cancel(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    if !matches!(body,Ok(Json(v)) if v==json!({})) {
+        return reply(Err(Error::Invalid));
+    }
+    reply(Box::pin(creation::get(&state, p, &id, true)).await)
+}
+pub async fn creation_confirm(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<creation::Form>, JsonRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let (Some(key), Ok(Json(form))) = (idempotency_key(&headers), body) else {
+        return reply(Err(Error::Invalid));
+    };
+    match Box::pin(creation::confirm(&state, p, key, form)).await {
+        Ok((true, v)) => private((StatusCode::ACCEPTED, Json(v)).into_response()),
+        other => reply(other.map(|(_, v)| v)),
+    }
+}
+
+pub async fn creation_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(creation::review(&state, p, &id, None)).await)
+}
+pub async fn creation_accept(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Result<Json<creation::Accept>, JsonRejection>,
+) -> Response {
+    let Ok(p) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Json(body)) = body else {
+        return reply(Err(Error::Invalid));
+    };
+    match Box::pin(creation::review(&state, p, &id, Some(body))).await {
+        Ok(v) => private((StatusCode::ACCEPTED, Json(v)).into_response()),
+        Err(e) => reply(Err(e)),
+    }
+}
 pub async fn cma_agents(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -485,6 +595,10 @@ fn reply(result: Result<Value, Error>) -> Response {
             );
         }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
+        Error::RequestBody { path, reason: "not_independent", .. } => {
+            let problem = json!({"path":path,"reason":"not_independent"});
+            return private((StatusCode::CONFLICT, Json(json!({"error":"not_independent","problems":[problem]}))).into_response());
+        }
         Error::RequestBody { path, reason, expected } => {
             let fix = match reason {
                 "missing_field" => "Supply this required field.",
@@ -576,7 +690,17 @@ fn frame(
     let (name, position) = match notice {
         Notice::Live => ("live", None),
         Notice::Capacity => ("capacity", None),
-        Notice::Changed(seq) => ("changed", Some(seq)),
+        Notice::Changed(seq, hints) => {
+            let event = axum::response::sse::Event::default().event("changed");
+            let event = if !hints.is_empty()
+                && let Ok(id) = serde_json::to_string(&hints)
+            {
+                event.id(id)
+            } else {
+                event
+            };
+            return event.data(String::from(seq));
+        }
         Notice::Progress(seq) => ("progress", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
@@ -631,6 +755,24 @@ mod tests {
     use guild_client::contract::common::Sequence;
 
     #[tokio::test]
+    async fn role_conflict_preserves_status_and_field() {
+        let response = reply(Err(Error::RequestBody {
+            path: "/roles/review_id".into(),
+            reason: "not_independent",
+            expected: Value::Null,
+        }));
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"not_independent","problems":[
+                {"path":"/roles/review_id","reason":"not_independent"}]})
+        );
+    }
+
+    #[tokio::test]
     async fn human_plan_errors_match_tools_and_never_echo_input() {
         let body = json!({"version":1,"digest":"test","plan":{
             "name":"Test","key_prefix":"TEST","goal":"Go","coordinator":"lead",
@@ -675,7 +817,7 @@ mod tests {
         let notices = [
             Notice::Live,
             Notice::Capacity,
-            Notice::Changed(Sequence::new(5).unwrap()),
+            Notice::Changed(Sequence::new(5).unwrap(), Vec::new()),
             Notice::Progress(Sequence::new(6).unwrap()),
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),

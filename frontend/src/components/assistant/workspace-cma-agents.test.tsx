@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { accountKey } from "@/hooks/use-assistant-workspaces";
+import { changes, workspaceRefresh } from "@/hooks/workspace-refresh";
 import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -91,6 +93,21 @@ it.each([
   await u.click(screen.getByRole("button", { name: link }));
   await waitFor(() => expect(writes).toEqual([{ action: "link", workspace, agent: "agt_one", preset: "guarded",
     review: initial.review, expires_at: "2026-12-08T08:00:00.000Z" }]));
+});
+
+it("refreshes today's starts in the open CMA list when work moves", async () => {
+  items = [linked];
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  await screen.findByText("1 of 5 starts used today");
+  items = [{ ...linked, grant: { ...grant, used_today: 2 } }];
+  const account = accountKey({ user: "owner", revision: getAssistantIdentityRevision() });
+  const refresh = workspaceRefresh(client, account, workspace, () => false);
+  refresh.request(changes(JSON.stringify([{
+    kind: "work_item.moved", item: "wrk_00000000000000000000000000", from: "queued", status: "working",
+  }])));
+  expect(await screen.findByText("2 of 5 starts used today")).toBeVisible();
+  expect(writes).toEqual([]);
 });
 
 it("reports availability and usage separately and never interrupts an active grant to renew", async () => {
@@ -246,6 +263,7 @@ it("keeps stop and unlink available when the workspace is stopped", async () => 
   await u.click(screen.getByText("Back"));
   expect(screen.queryByText("Renew")).toBeNull();
   await u.click(screen.getByText("Unlink"));
+  expect(screen.getByText(/The agent stays in CMA/)).toBeVisible();
   await u.click(screen.getByText("Unlink"));
   await waitFor(() => expect(writes).toEqual([{ workspace, agent: "agt_one", review: initial.review, action: "unlink" }]));
 });

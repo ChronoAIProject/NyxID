@@ -2300,3 +2300,482 @@ async fn web_chat_prior_task_grant_does_not_prohibit_same_operation_in_new_live_
 
 #[path = "proposal_record_tests.rs"]
 mod mixed_records;
+
+async fn program_setup(f: &Fixture, response: ResponseTemplate) {
+    use crate::services::{feature_flag_service as flags, security_readiness_service as readiness};
+    crate::services::mcp_programs::ensure_indexes(&f.state.db)
+        .await
+        .unwrap();
+    readiness::ready_programs_test_replica(&f.state.db).await;
+    flags::set_platform_override(
+        &f.state.db,
+        flags::MCP_PROGRAMS_FLAG_KEY,
+        &flags::FlagTarget::User(f.owner.clone()),
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    f.state
+        .db
+        .collection("service_endpoints")
+        .insert_one(test_utils::test_service_endpoint(
+            &f.catalog, "status", "POST", "/status",
+        ))
+        .await
+        .unwrap();
+    f.server.reset().await;
+    Mock::given(any_request())
+        .respond_with(response)
+        .mount(&f.server)
+        .await;
+}
+
+async fn run_program(f: &Fixture, code: &str, new: bool) -> serde_json::Value {
+    let mut args = json!({"code":code});
+    if new {
+        args["run"] = json!("new");
+    }
+    let params = json!({"name":"nyx__run_code","arguments":args});
+    let response = f
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("x-api-key", &f.raw)
+                .header("x-nyxid-approval-mode", "async")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_str::<serde_json::Value>(
+        envelope["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap()
+}
+
+const PROGRAM_CALL: &str = "return await nyx.call('execution-fixture__status',{})";
+
+async fn approve_program(f: &Fixture, row: &AssistantConversation) -> AssistantConversation {
+    let request = f
+        .state
+        .db
+        .collection::<ApprovalRequest>("approval_requests")
+        .find_one(doc! {"status":"pending"})
+        .await
+        .unwrap()
+        .unwrap();
+    proposals::decide(
+        &f.state,
+        &f.owner,
+        &request.id,
+        &decision(&request, "operation"),
+    )
+    .await
+    .unwrap();
+    finish(f, row, "Waiting").await;
+    let next = event_turn(f, row).await;
+    let _ = resume(f, &next).await;
+    next
+}
+
+#[tokio::test]
+async fn program_continues_on_enrolled_permission_event_without_another_send() {
+    let (f, row) = assistant("program_enrolled").await;
+    program_setup(
+        &f,
+        ResponseTemplate::new(200).set_body_json(json!([{"id":2},{"id":7}])),
+    )
+    .await;
+    let code = "const rows = await nyx.call('execution-fixture__status',{}); return rows.filter(r => r.id === 7)";
+    let wait = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    approve_program(&f, &row).await;
+    let result = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(result["run"], wait["run"], "{result}");
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result["value"], json!([{"id":7}]));
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_repeated_denial_in_same_turn_never_sends() {
+    let (f, _) = assistant("program_same_denial").await;
+    program_setup(&f, ResponseTemplate::new(200)).await;
+    let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    let request = proposal(&f).await;
+    let denied = Decision {
+        approved: false,
+        expected_revision: 1,
+        choice_id: None,
+        choice_digest: None,
+        idempotency_key: Uuid::new_v4().to_string(),
+    };
+    proposals::decide(&f.state, &f.owner, &request.id, &denied)
+        .await
+        .unwrap();
+    for new in [false, true] {
+        let result = Box::pin(run_program(&f, PROGRAM_CALL, new)).await;
+        assert_eq!(result["error"], "denied", "{result}");
+        assert_eq!(result["changes"], 0);
+    }
+    assert_eq!(count(&f, "approval_requests").await, 1);
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_accepted_after_chat_approval_keeps_pending_notice() {
+    let (f, row) = assistant("program_accepted").await;
+    let value = json!({"job":"accepted-42"});
+    program_setup(&f, ResponseTemplate::new(202).set_body_json(value.clone())).await;
+    let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    Box::pin(approve_program(&f, &row)).await;
+    let request = proposal(&f).await;
+    let p = proposals::proposal(&request).unwrap();
+    assert_eq!(request.activity_outcome.as_deref(), Some("pending"));
+    assert_eq!(p.state, "unknown");
+    assert_eq!(
+        p.failure_code.as_deref(),
+        Some("provider_completion_pending")
+    );
+    let result = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(result["value"], value, "{result}");
+    assert_eq!(result["changes"], 1);
+    let repeated = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(repeated["value"], value);
+    assert_eq!(repeated["repeated"], true);
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_unconfirmed_write_ignores_legacy_sealed_success_body() {
+    let (f, row) = assistant("program_unconfirmed").await;
+    program_setup(
+        &f,
+        ResponseTemplate::new(200).set_body_json(json!({"code":1254004})),
+    )
+    .await;
+    let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    Box::pin(approve_program(&f, &row)).await;
+    // Reproduce an older writer's inconsistent receipt, including its real
+    // encrypted response. A reader must check disposition before opening it.
+    let request = proposal(&f).await;
+    let envelope = request.execution_proposal.unwrap();
+    assert!(envelope.program_result.is_some());
+    f.state.db.collection::<mongodb::bson::Document>("approval_requests")
+        .update_one(doc! {"_id":&request.id},doc! {"$set":{"activity_outcome":"failed",
+            format!("execution_proposal.v{}.failure_code",envelope.version):"provider_application_rejected"}})
+        .await.unwrap();
+    assert_uncertain(&f).await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_uncertain_after_chat_approval() {
+    for status in [408, 504] {
+        let (f, row) = assistant("program_uncertain_chat").await;
+        program_setup(&f, ResponseTemplate::new(status).set_body_string("unknown")).await;
+        let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        approve_program(&f, &row).await;
+        assert_uncertain(&f).await;
+        f.cleanup().await;
+    }
+}
+
+async fn assert_uncertain(f: &Fixture) {
+    for new in [false, true] {
+        let result = Box::pin(run_program(f, PROGRAM_CALL, new)).await;
+        assert_eq!(result["error"], "outcome_unknown", "{result}");
+    }
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn program_abandoned_answer_settles_without_private_content() {
+    let (f, row) = assistant("program_abandoned").await;
+    program_setup(
+        &f,
+        ResponseTemplate::new(200).set_body_json(json!({"private":true})),
+    )
+    .await;
+    let code =
+        "try { return await nyx.call('execution-fixture__status',{}) } catch(e) { return e.code }";
+    let wait = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(wait["status"], "waiting", "{wait}");
+    Box::pin(approve_program(&f, &row)).await;
+    let request = proposal(&f).await;
+    let version = request.execution_proposal.unwrap().version;
+    f.state
+        .db
+        .collection::<Document>("approval_requests")
+        .update_one(
+            doc! {"_id":&request.id},
+            doc! {"$set":{
+            format!("execution_proposal.v{version}.delivery_abandoned"):true}},
+        )
+        .await
+        .unwrap();
+    let result = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(result["value"], "answer_too_large", "{result}");
+    assert_eq!(result["changes"], 1);
+    assert_eq!(
+        Box::pin(run_program(&f, code, false)).await["repeated"],
+        true
+    );
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_background_answer_checks_activity_and_retries_storage() {
+    for failed in [true, false] {
+        let f = Fixture::new("program_background_answer").await;
+        f.enroll(true).await;
+        let value = json!({"id":"accepted"});
+        program_setup(&f, ResponseTemplate::new(200).set_body_json(value.clone())).await;
+        let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        let requests = f
+            .state
+            .db
+            .collection::<ApprovalRequest>("approval_requests");
+        let request = requests
+            .find_one(doc! {"execution_proposal.version":2})
+            .await
+            .unwrap()
+            .unwrap();
+        let approved = proposals::decide(
+            &f.state,
+            &f.owner,
+            &request.id,
+            &super::proposal_v2_tests::choice(&request, "operation"),
+        )
+        .await
+        .unwrap();
+        super::proposal_v2_tests::run(&f, &approved).await;
+        let filter = doc! {"_id":&request.id};
+        if failed {
+            requests
+                .update_one(filter, doc! {"$set":{"activity_outcome":"failed"}})
+                .await
+                .unwrap();
+            assert_uncertain(&f).await;
+        } else {
+            let row = requests.find_one(filter.clone()).await.unwrap().unwrap();
+            let original = proposals::v2::proposal(&row)
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap();
+            let mut unreadable = original.clone();
+            unreadable.bytes.clear();
+            requests
+                .update_one(
+                    filter.clone(),
+                    doc! {"$set":{"execution_proposal.v2.result":unreadable}},
+                )
+                .await
+                .unwrap();
+            let result = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+            assert_eq!(result["error"], "storage_unavailable", "{result}");
+            requests
+                .update_one(
+                    filter,
+                    doc! {"$set":{"execution_proposal.v2.result":original.clone()}},
+                )
+                .await
+                .unwrap();
+            let recovered = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+            assert_eq!(recovered["value"], value, "{recovered}");
+            assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+        }
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn program_uncertain_after_background_approval() {
+    for status in [408, 504] {
+        let f = Fixture::new("program_uncertain_background").await;
+        f.enroll(true).await;
+        program_setup(&f, ResponseTemplate::new(status).set_body_string("unknown")).await;
+        let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        let request = f
+            .state
+            .db
+            .collection::<ApprovalRequest>("approval_requests")
+            .find_one(doc! {"execution_proposal.version":2})
+            .await
+            .unwrap()
+            .unwrap();
+        let approved = proposals::decide(
+            &f.state,
+            &f.owner,
+            &request.id,
+            &super::proposal_v2_tests::choice(&request, "operation"),
+        )
+        .await
+        .unwrap();
+        super::proposal_v2_tests::run(&f, &approved).await;
+        assert_uncertain(&f).await;
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn program_passes_id_after_chat_approval_to_the_next_request() {
+    let (f, row) = assistant("program_chain").await;
+    let answer = json!({"pad":"a".repeat(300_000),"id":"record7"});
+    program_setup(&f, ResponseTemplate::new(200).set_body_json(answer)).await;
+    let mut lookup = test_utils::test_service_endpoint(&f.catalog, "lookup", "GET", "/rows/{id}");
+    lookup.parameters =
+        Some(json!([{"name":"id","in":"path","required":true,"schema":{"type":"string"}}]));
+    f.state
+        .db
+        .collection("service_endpoints")
+        .insert_one(lookup)
+        .await
+        .unwrap();
+    let code = "const r = await nyx.call('execution-fixture__status',{}); const item = await nyx.call('execution-fixture__lookup',{id:r.id}); return item.id";
+    let first = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(first["status"], "waiting", "{first}");
+    let next = Box::pin(approve_program(&f, &row)).await;
+    let second = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(second["status"], "waiting", "{second}");
+    assert_eq!(second["calls"], 2, "{second}");
+    assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+    Box::pin(approve_program(&f, &next)).await;
+    let done = Box::pin(run_program(&f, code, false)).await;
+    assert_eq!(done["value"], "record7", "{done}");
+    let requests = f.server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].url.path(), "/rows/record7");
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn program_catches_missing_legacy_and_oversized_answers_after_one_send() {
+    for legacy in [false, true] {
+        let (f, row) = assistant("program_missing_body").await;
+        let len = if legacy {
+            20_000
+        } else {
+            nyxid_programs::limits::ANSWER + 1
+        };
+        program_setup(
+            &f,
+            ResponseTemplate::new(200).set_body_string("x".repeat(len)),
+        )
+        .await;
+        let code = "try { await nyx.call('execution-fixture__status',{}); return false } catch (e) { return [e.code,e.max_bytes,e.message] }";
+        let wait = Box::pin(run_program(&f, code, false)).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        Box::pin(approve_program(&f, &row)).await;
+        if legacy {
+            let request = proposal(&f).await;
+            let sentence = proposals::result_for_human(&f.state, &request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(sentence.starts_with("Operation finished (HTTP 200)."));
+            assert_eq!(sentence.lines().nth(1).unwrap().len(), 16_384);
+            let version = request.execution_proposal.as_ref().unwrap().version;
+            f.state
+                .db
+                .collection::<Document>("approval_requests")
+                .update_one(
+                    doc! {"_id":&request.id},
+                    doc! {"$unset":{"execution_proposal.program_result":"",
+                    format!("execution_proposal.v{version}.program"):"",
+                    format!("execution_proposal.v{version}.http_status"):""}},
+                )
+                .await
+                .unwrap();
+        }
+        let result = Box::pin(run_program(&f, code, false)).await;
+        assert_eq!(result["value"][0], "answer_too_large", "{result}");
+        assert_eq!(result["value"][1], nyxid_programs::limits::ANSWER);
+        assert!(
+            result["value"][2]
+                .as_str()
+                .unwrap()
+                .contains("change was made")
+        );
+        assert_eq!(result["changes"], 1);
+        assert_eq!(
+            Box::pin(run_program(&f, code, false)).await["repeated"],
+            true
+        );
+        assert_eq!(f.server.received_requests().await.unwrap().len(), 1);
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn program_proposal_expiry_compares_pending_and_reads_the_winner() {
+    for race in [false, true] {
+        let f = Fixture::new("program_expiry").await;
+        f.enroll(true).await;
+        program_setup(&f, ResponseTemplate::new(200)).await;
+        let wait = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+        assert_eq!(wait["status"], "waiting", "{wait}");
+        let rows = f
+            .state
+            .db
+            .collection::<ApprovalRequest>("approval_requests");
+        let mut pending = rows
+            .find_one(doc! {"status":"pending"})
+            .await
+            .unwrap()
+            .unwrap();
+        if race {
+            let approved = proposals::decide(
+                &f.state,
+                &f.owner,
+                &pending.id,
+                &super::proposal_v2_tests::choice(&pending, "operation"),
+            )
+            .await
+            .unwrap();
+            pending.expires_at = Utc::now() - chrono::Duration::seconds(1);
+            let winner = proposals::expire_program_pending(&f.state.db, pending)
+                .await
+                .unwrap();
+            assert_eq!(winner.status, approved.status);
+            assert_eq!(proposals::v2::proposal(&winner).unwrap().state, "queued");
+        } else {
+            rows.update_one(doc!{"_id": &pending.id},doc!{"$set":{"expires_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::seconds(1))}}).await.unwrap();
+            let result = Box::pin(run_program(&f, PROGRAM_CALL, false)).await;
+            assert_eq!(result["error"], "expired", "{result}");
+            let expired = rows
+                .find_one(doc! {"_id": &pending.id})
+                .await
+                .unwrap()
+                .unwrap();
+            let p = proposals::v2::proposal(&expired).unwrap();
+            assert_eq!(expired.status, "expired");
+            assert_eq!(p.state, "expired");
+            assert!(p.payload.is_none());
+        }
+        assert!(f.server.received_requests().await.unwrap().is_empty());
+        f.cleanup().await;
+    }
+}

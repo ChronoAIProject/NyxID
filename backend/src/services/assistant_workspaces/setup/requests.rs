@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 mod input;
 use input::{RuntimeRef, Target};
 mod review;
+pub(crate) mod sharing;
 pub(crate) use review::{Decision, page};
 mod send;
 pub(crate) use send::{confirmed, roles, sweep};
@@ -33,6 +34,8 @@ mod confirmation;
 pub(crate) use confirmation::{Details, PURPOSE, read_details};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::specialist::Sharing;
 
 pub(crate) const READY: &str = "assistant:workspace-requests-v1";
 const RETENTION: Duration = Duration::days(7);
@@ -94,6 +97,8 @@ struct Payload {
     return_to: Option<String>,
     deployment: String,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sharing: Option<sharing::Request>,
     start_until: Option<i64>,
     reason_code: Option<String>,
 }
@@ -217,7 +222,11 @@ async fn seal(state: &AppState, row: &mut Approval, data: &Payload) -> Result<()
 
 async fn open(state: &AppState, row: &Approval) -> Result<Payload> {
     let data = unseal(state, row).await?;
-    if data.deployment != deployment(state)? {
+    let mut expected = deployment(state)?;
+    if data.sharing.is_some() {
+        expected = sharing::deployment(&expected);
+    }
+    if data.deployment != expected {
         return Err(Error::Missing);
     }
     Ok(data)
@@ -251,6 +260,19 @@ async fn load(state: &AppState, owner: &str, id: &str, client: Option<&str>) -> 
             return Err(Error::Missing);
         }
         if row.expires_at > now.to_chrono() || row.state == State::Expired {
+            if row.state == State::Sending && row.due_at.is_none() {
+                let mut data = unseal(state, &row).await?;
+                if let Some(request) = &data.sharing
+                    && !sharing::pending(&state.db, &row, request).await?
+                {
+                    data.reason_code = Some("superseded".into());
+                    finish(&mut row, State::Failed, now.to_chrono());
+                    match save(state, &mut row, &data, None).await {
+                        Err(Error::Conflict) => continue,
+                        result => result?,
+                    }
+                }
+            }
             return Ok(row);
         }
         match row.state {
@@ -270,7 +292,18 @@ async fn load(state: &AppState, owner: &str, id: &str, client: Option<&str>) -> 
             State::Sending => {
                 // Expiry needs neither a working deployment nor an active owner.
                 let mut data = unseal(state, &row).await?;
-                refresh_sending(&mut row, &mut data, now.timestamp_millis())?;
+                if let Some(request) = &data.sharing {
+                    let deadline = row.expires_at;
+                    let reason = if sharing::pending(&state.db, &row, request).await? {
+                        request.expiry_reason()
+                    } else {
+                        "superseded"
+                    };
+                    data.reason_code = Some(reason.into());
+                    finish(&mut row, State::Failed, deadline);
+                } else {
+                    refresh_sending(&mut row, &mut data, now.timestamp_millis())?;
+                }
                 match save(state, &mut row, &data, None).await {
                     Err(Error::Conflict) => continue,
                     result => result?,
@@ -303,7 +336,7 @@ async fn audit(
         api_key_name: None,
     };
     let key = audit_service::audit_chain_hmac_key().ok_or_else(workspaces::refused)?;
-    let targets = data
+    let mut targets = data
         .entries
         .iter()
         .map(|entry| {
@@ -317,6 +350,9 @@ async fn audit(
             target
         })
         .collect::<Vec<_>>();
+    if let Some(request) = &data.sharing {
+        targets.push(request.audit_target());
+    }
     let mut details = json!({
         "request_id":row.id, "requester_kind":requester.kind,
         "requester_id":requester.id, "targets":targets
@@ -380,7 +416,7 @@ pub(crate) async fn post(
     key: Option<&str>,
     raw: Option<&RawValue>,
 ) -> Result<Value> {
-    let requester = caller(state, auth).await?;
+    let mut requester = caller(state, auth).await?;
     let owner = auth.user_id.to_string();
     let key = canonical_digest(&json!(plans::valid_key(key)?));
     let client = requester.client();
@@ -403,10 +439,13 @@ pub(crate) async fn post(
             return Err(Error::Conflict);
         }
         let saved = load(state, &owner, &row.id, Some(&client)).await?;
-        open(state, &saved).await?;
-        return Ok(receipt(state, &saved));
+        let data = open(state, &saved).await?;
+        return Ok(receipt(state, &saved, &data));
     }
     let decoded = value.to_string();
+    if !value.is_object() {
+        return Err(Error::Invalid);
+    }
     if team::looks_secret(&decoded) || decoded.contains("whsec_") {
         return Err(schema::issue("requests", "invalid_value"));
     }
@@ -422,11 +461,45 @@ pub(crate) async fn post(
         let id = auth.oauth_client_id.as_deref().ok_or(Error::Refused)?;
         plans::registered(db, id, uri).await?;
     }
+    let mut deployment = deployment(state)?;
+    let (entries, sharing) = if submission.requests.iter().any(sharing::operation) {
+        if requester.kind != "app" {
+            return Err(Error::Refused);
+        }
+        let limit = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
+            db.clone(),
+            "workspace_specialist_request",
+            30,
+            60,
+        );
+        if !limit.check_shared(&format!("{owner}:{client}")).await? {
+            return Err(Error::Busy);
+        }
+        deployment = sharing::deployment(&deployment);
+        (
+            Vec::new(),
+            Some(
+                Box::pin(sharing::prepare(
+                    state,
+                    &owner,
+                    &requester,
+                    submission.requests,
+                ))
+                .await?,
+            ),
+        )
+    } else {
+        if requester.kind == "app" && requester.name.is_empty() {
+            requester.name = "A connected app".into();
+        }
+        (input::entries(submission.requests)?, None)
+    };
     let data = Payload {
         requester,
         return_to: submission.return_to,
-        entries: input::entries(submission.requests)?,
-        deployment: deployment(state)?,
+        entries,
+        sharing,
+        deployment,
         start_until: None,
         reason_code: None,
     };
@@ -478,14 +551,22 @@ pub(crate) async fn post(
     if saved.digest != row.digest {
         return Err(Error::Conflict);
     }
-    Ok(receipt(state, &saved))
+    if saved.id != row.id {
+        let data = open(state, &saved).await?;
+        return Ok(receipt(state, &saved, &data));
+    }
+    Ok(receipt(state, &saved, &data))
 }
 
-fn receipt(state: &AppState, row: &Approval) -> Value {
+fn receipt(state: &AppState, row: &Approval, data: &Payload) -> Value {
     let url = AssistantPage::WorkspaceRequest { id: &row.id }.url(&state.config.frontend_url);
     let window_url =
         AssistantPage::WorkspaceRequestReview { id: &row.id }.url(&state.config.frontend_url);
-    json!({"id":row.id,"url":url,"window_url":window_url,"status":row.state,"expires_at":row.expires_at})
+    let mut receipt = json!({"id":row.id,"url":url,"window_url":window_url,"status":row.state,"expires_at":row.expires_at});
+    if let Some(request) = &data.sharing {
+        request.status(&mut receipt, row.state, data.reason_code.as_deref());
+    }
+    receipt
 }
 
 fn secret_present(answer: &Value) -> bool {
@@ -521,7 +602,11 @@ pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<V
     for _ in 0..4 {
         let mut row = load(state, &auth.user_id.to_string(), id, Some(&client)).await?;
         let mut data = open(state, &row).await?;
-        let mut reply = receipt(state, &row);
+        let mut reply = receipt(state, &row, &data);
+        if let Some(request) = &data.sharing {
+            reply["results"] = json!([{"operation":request.operation(),"status":reply["status"]}]);
+            return Ok(reply);
+        }
         if let Some(reason) = &data.reason_code {
             reply["reason_code"] = json!(reason);
         }

@@ -722,26 +722,45 @@ impl PlatformAdapter for DiscordAdapter {
                 .map(|id| Some(id.to_string()))
                 .ok_or_else(media::upload_failed);
         }
-        crate::services::channel_platform::revalidate_post_effect().await?;
-        crate::services::channel_turn_preparation::effect().await?;
-        let resp: serde_json::Value = request
-            .send()
-            .await
-            .map_err(|e| {
-                AppError::ChannelPlatformError(format!(
-                    "Discord create message request failed: {}",
-                    e.without_url()
-                ))
-            })?
-            .json()
-            .await
-            .map_err(|e| {
-                AppError::ChannelPlatformError(format!(
-                    "Discord create message response parse failed: {}",
-                    e.without_url()
-                ))
-            })?;
+        if super::workspace_post() {
+            crate::services::channel_platform::mark_provider_attempt().await?;
+        } else {
+            crate::services::channel_platform::revalidate_post_effect().await?;
+            crate::services::channel_turn_preparation::effect().await?;
+        }
+        let response = request.send().await.map_err(|e| {
+            AppError::ChannelPlatformError(format!(
+                "Discord create message request failed: {}",
+                e.without_url()
+            ))
+        })?;
+        super::workspace_response(response.status())?;
+        if super::workspace_post() && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let delay = super::retry_after(&response);
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or_default();
+            let seconds = body["retry_after"].as_f64().unwrap_or_default().ceil() as u64;
+            return Err(AppError::RateLimitedWithRetry {
+                retry_after: delay.max(seconds).min(86400),
+            });
+        }
+        let resp: serde_json::Value = response.json().await.map_err(|e| {
+            AppError::ChannelPlatformError(format!(
+                "Discord create message response parse failed: {}",
+                e.without_url()
+            ))
+        })?;
 
+        // Text creation can fail for an unknown channel, missing access,
+        // a closed DM or missing permissions. Ignore unrelated error prose.
+        if super::workspace_post()
+            && resp.get("code").is_some()
+            && !matches!(resp["code"].as_i64(), Some(10003 | 50001 | 50007 | 50013))
+        {
+            return Err(crate::services::channel_text_delivery::unconfirmed());
+        }
         // Discord returns the message object on success with an `id` field.
         // On error it returns `{ "code": ..., "message": "..." }`.
         if let Some(error_msg) = resp.get("message").filter(|_| resp.get("code").is_some()) {

@@ -343,6 +343,15 @@ async fn identity_org_deletion_and_erasure_invalidate_members_and_grants() {
 
 #[tokio::test]
 async fn identity_timeout_retries_exact_bytes_and_only_one_replica_claims() {
+    retry_delivery(false).await;
+}
+
+#[tokio::test]
+async fn standing_delivery_retries_the_same_signed_hint_to_one_receiver() {
+    retry_delivery(true).await;
+}
+
+async fn retry_delivery(standing: bool) {
     use axum::{
         Router,
         http::{HeaderMap, StatusCode},
@@ -373,13 +382,27 @@ async fn identity_timeout_retries_exact_bytes_and_only_one_replica_claims() {
     enable(&db, &client, &format!("{origin}/hook"), &secret).await;
     let mut tx = db.client().start_session().await.unwrap();
     tx.start_transaction().await.unwrap();
-    emit(&db, &mut tx, Event::Disabled { user_id: &user })
-        .await
-        .unwrap();
+    if standing {
+        let service = Uuid::new_v4().to_string();
+        db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME)
+            .insert_one(doc! {"_id":&service,"standing_receiver_client_id":&client})
+            .await
+            .unwrap();
+        db.collection::<Document>(CLIENTS)
+            .insert_one(doc!{"_id":Uuid::new_v4().to_string(),"is_active":true,"identity_event_generation":"other"}).await.unwrap();
+        standing_changed(&db, &mut tx, &client, &service, &user, 1, None)
+            .await
+            .unwrap();
+    } else {
+        emit(&db, &mut tx, Event::Disabled { user_id: &user })
+            .await
+            .unwrap();
+    }
     tx.commit_transaction().await.unwrap();
     let keys = test_encryption_keys();
     // A worker stalled until lease loss cannot send or settle its successor.
     let stalled = claim(&db).await.unwrap().unwrap();
+    assert_eq!(stalled.client_id, client);
     db.collection::<Document>(COLLECTION_NAME)
         .update_one(doc! {}, doc! {"$set":{"due_at":bson::DateTime::now()}})
         .await
@@ -413,6 +436,13 @@ async fn identity_timeout_retries_exact_bytes_and_only_one_replica_claims() {
             serde_json::from_str::<Value>(&body).unwrap()["event_id"],
             id
         );
+        if standing {
+            let event: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                event["data"].get("restricted_since_revision"),
+                Some(&Value::Null)
+            );
+        }
         if attempt == 0 {
             original = Some((id, body));
             assert!(
@@ -472,4 +502,61 @@ fn identity_signatures_and_published_standard_webhook_vectors() {
             identity
         );
     }
+}
+
+#[tokio::test]
+async fn standing_hints_pin_one_receiver_and_stop_on_rebinding_or_rotation() {
+    let (db, user, client) = fixture("standing_event").await;
+    let other = Uuid::new_v4().to_string();
+    let service = Uuid::new_v4().to_string();
+    let settings =
+        db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME);
+    settings
+        .insert_one(doc! {"_id":&service,"standing_receiver_client_id":&client})
+        .await
+        .unwrap();
+    db.collection::<Document>(CLIENTS)
+        .insert_one(doc! {"_id":&other,"is_active":true,"identity_event_generation":"second"})
+        .await
+        .unwrap();
+    let secret = crate::crypto::token::generate_random_token();
+    enable(&db, &client, "https://example.invalid/hook", &secret).await;
+    let mut tx = super::super::transaction_service::begin_journaled(&db)
+        .await
+        .unwrap();
+    standing_changed(&db, &mut tx, &client, &service, &user, 7, Some(5))
+        .await
+        .unwrap();
+    tx.commit_transaction().await.unwrap();
+    let bodies = events(&db).await;
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["event_type"], "billing.standing_changed");
+    assert_eq!(
+        bodies[0]["data"],
+        json!({"user_id":user,"service_id":service,"standing_revision":"7","restricted_since_revision":"5"})
+    );
+    let row = claim(&db).await.unwrap().unwrap();
+    assert_eq!(row.client_id, client);
+    settings
+        .update_one(doc! {}, doc! {"$set":{"standing_receiver_client_id":other}})
+        .await
+        .unwrap();
+    let keys = test_encryption_keys();
+    assert!(matches!(
+        send(&db, &keys, &row).await.unwrap(),
+        Outcome::Failed
+    ));
+    settings
+        .update_one(
+            doc! {},
+            doc! {"$set":{"standing_receiver_client_id":&client}},
+        )
+        .await
+        .unwrap();
+    enable(&db, &client, "https://example.invalid/hook", &secret).await;
+    assert!(matches!(
+        send(&db, &keys, &row).await.unwrap(),
+        Outcome::Failed
+    ));
+    db.drop().await.unwrap();
 }

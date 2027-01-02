@@ -6,13 +6,14 @@ import {
   notificationReadBody,
   notificationSummarySchema,
   type NotificationKind,
-  type NotificationPushPreferences,
+  type PreferenceUpdate,
   type NotificationReadScope,
 } from "../../features/notifications/notificationContracts";
 
 type JsonRequest = (path: string, options?: RequestOptions) => Promise<unknown>;
 
 export const NOTIFICATIONS_PATH = "/assistant/nyxagent/notifications";
+const headers = { "X-NyxID-Chat-Capabilities": "workspace-asks-v1" };
 const SETTINGS_PATH = "/assistant/nyxagent/settings";
 export const NOTIFICATION_PAGE_LIMIT = 30;
 const MAX_LIMIT = 50;
@@ -44,17 +45,18 @@ export function createNotificationsApi(request: JsonRequest) {
   return {
     async list(params: NotificationListParams = {}, signal?: AbortSignal) {
       return notificationPageSchema.parse(
-        await request(notificationListPath(params), { method: "GET", signal }),
+        await request(notificationListPath(params), { method: "GET", headers, signal }),
       );
     },
     async summary(signal?: AbortSignal) {
       return notificationSummarySchema.parse(
-        await request(`${NOTIFICATIONS_PATH}/summary`, { method: "GET", signal }),
+        await request(`${NOTIFICATIONS_PATH}/summary`, { method: "GET", headers, signal }),
       );
     },
     async markRead(scope: NotificationReadScope) {
       await request(`${NOTIFICATIONS_PATH}/read`, {
         method: "POST",
+        headers,
         body: notificationReadBody(scope),
       });
     },
@@ -64,12 +66,14 @@ export function createNotificationsApi(request: JsonRequest) {
       );
     },
     /** Sends the complete six-switch object so one toggle cannot drop another. */
-    async updatePushPreferences(push: NotificationPushPreferences) {
-      const body = notificationPushPreferencesSchema.parse(push);
+    async updatePushPreferences(update: PreferenceUpdate) {
+      const body = "needs_decision" in update
+        ? { notifications: { push: notificationPushPreferencesSchema.parse(update) } }
+        : { workspace_ask_chat: update.workspace_ask_chat };
       return notificationPushPreferences(
         await request(SETTINGS_PATH, {
           method: "PUT",
-          body: { notifications: { push: body } },
+          body,
         }),
       );
     },

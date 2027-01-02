@@ -33,6 +33,41 @@ pub(crate) fn compiled(slug: &str, name: &str) -> (DownstreamService, McpToolEnd
 }
 
 #[test]
+fn published_im_signatures_keep_message_and_image_arguments() {
+    for slug in ["api-lark", "api-feishu", "api-lark-bot", "api-feishu-bot"] {
+        for (operation, expected, fields) in [
+            (
+                "im_message_create",
+                Kind::Message,
+                ["receive_id: string", "msg_type: string"],
+            ),
+            (
+                "im_message_reply",
+                Kind::Message,
+                ["message_id: string", "msg_type: string"],
+            ),
+            (
+                "im_image_create",
+                Kind::Image,
+                ["image_url?: string", "image_base64?: string"],
+            ),
+        ] {
+            let (_, endpoint) = compiled(slug, operation);
+            assert_eq!(kind(&endpoint), Some(expected));
+            let schema = mcp::build_input_schema(&endpoint);
+            assert!(schema["oneOf"][0]["not"]["required"].is_array());
+            let ty = crate::services::mcp_signatures::signature(&schema);
+            assert!(
+                ty.starts_with("{ ")
+                    && ty.ends_with(" }")
+                    && fields.iter().all(|field| ty.contains(*field)),
+                "{slug}/{operation} rendered as {ty}"
+            );
+        }
+    }
+}
+
+#[test]
 fn lark_im_text_serialization_preserves_unicode_escapes_and_split_parts() {
     for text in [
         "第一行\n第二行 🎉",

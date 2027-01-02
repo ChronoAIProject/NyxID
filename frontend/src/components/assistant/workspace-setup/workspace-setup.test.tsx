@@ -1019,6 +1019,19 @@ it("shows the literal proposed answer and sends only the decision code in this c
   expect(writes[0]!.data.action).toEqual({ kind: "confirm_answer", conversation, code });
 });
 
+it.each([
+  [{ outcome: "refused", reason: "person_required" }, "Please answer this question on the workspace page."],
+  [{ outcome: "refused" }, "The workspace did not accept this answer."],
+] as const)("explains a confirmed answer refusal for %j", async (reply, message) => {
+  globalThis.__nyxidAssistantHttpMock = ({ init }) => init.method === "POST" ? Response.json(reply)
+    : Response.json({ proposals: [], answers: [{
+      code: "D0123456789", text: "Yes", confirmed: false, expires_at: new Date(Date.now() + 600000).toISOString(),
+    }] });
+  const actor = mount();
+  await actor.click(await screen.findByRole("button", { name: "Send this answer" }));
+  expect(await screen.findByText(message)).toBeVisible();
+});
+
 it("links an expired answer draft back to its question without offering to send it", async () => {
   const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
   globalThis.__nyxidAssistantHttpMock = () => Response.json({ proposals: [], answers: [{
@@ -1501,6 +1514,20 @@ it.each([
   }
 });
 
+it("confirms the access proposed in private chat in one click", async () => {
+  current = hiring("owner", "read_and_create");
+  delete current.prepared_by;
+  const u = mount();
+  expect(await screen.findByText("Only me")).toBeVisible();
+  expect(screen.getByText("Read and create work")).toBeVisible();
+  expect(click("Edit access")).toBeEnabled();
+  expect(writes).toHaveLength(0);
+  await u.click(click("Create and share"));
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: {
+    version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, confirm_hire_access: true, start_goal: false,
+  } }]);
+});
+
 it("confirms the revised assignment and tools only after a fresh review", async () => {
   current = hiring("owner", "read");
   current.can_choose_department = true;
@@ -1550,6 +1577,113 @@ it("offers Only me even when the department choice is unavailable", async () => 
   expect(screen.getByText("Receive work only")).toBeVisible();
   await u.click(click("Create and share"));
   expect(writes[1]?.data.confirm_hire_access).toBe(true);
+});
+
+function workspaceAgent(name: string | null, payer: string) {
+  const base = appointment();
+  const agent = { ref: "chief", kind: "workspace_agent", id: "agt_00000000000000000000000003", job: "Coordinate the team" };
+  return proposal.parse({
+    ...base, plan: { ...base.plan, agents: [agent] },
+    agents: [{ ...agent, name, payer, appointment: { replaces: "NyxBot" },
+      ready: true, assigners: [], existing: empty, added: empty }],
+  });
+}
+
+it.each([
+  ["en", "Workspace agent", "Planner replaces NyxBot as coordinator and can read all work in this workspace.", "Its owner"],
+  ["zh-CN", "工作区智能体", "Planner 将接替 NyxBot 担任协调员，并可查看此工作区的所有工作。", "智能体的所有者"],
+  ["zh-TW", "工作區代理程式", "Planner 將接替 NyxBot 擔任協調員，並可檢視此工作區的所有工作。", "代理程式的擁有者"],
+] as const)("reviews the workspace agent and payer in %s", async (locale, label, replacement, payer) => {
+  current = workspaceAgent("Planner", "agent_owner");
+  try {
+    await appI18n.changeLanguage(locale);
+    mount();
+    expect(await screen.findByText(replacement)).toBeVisible();
+    expect(screen.getByText(text => text.includes(label))).toBeVisible();
+    expect(screen.getByText(text => text.includes(payer))).toBeVisible();
+    expect(screen.getByText("Coordinate the team")).toBeVisible();
+    expect(writes).toHaveLength(0);
+  } finally {
+    await act(async () => { await appI18n.changeLanguage("en"); });
+  }
+});
+
+it.each(["agt_00000000000000000000000003", "agt_00000000000000000000000004"])(
+  "shows the exact workspace agent ID next to Planner for %s", async agentId => {
+    current = workspaceAgent("Planner", "agent_owner");
+    current.plan.agents[0]!.id = current.agents[0]!.id = agentId;
+    mount();
+    expect(await screen.findByRole("heading", { name: /Planner.*Workspace agent/ })).toHaveTextContent(agentId);
+  },
+);
+
+it.each([
+  [{ type: "member", name: "Design lead" }, "Another member (Design lead)", "Its owner"],
+  [{ type: "member" }, "Another member", "Its owner"],
+  [{ type: "workspace" }, "The workspace", "Workspace owner"],
+  [{ type: "you" }, "You", "You"],
+] as const)("shows the checked workspace agent owner %j", async (agentOwner, label, payer) => {
+  const card = workspaceAgent("Planner", agentOwner.type === "you" ? owner : "agent_owner");
+  current = proposal.parse({ ...card, agents: [{ ...card.agents[0], owner: agentOwner }] });
+  mount();
+  expect(await screen.findByText(/Agent owner ·/)).toHaveTextContent("Agent owner · " + label);
+  expect(screen.getByText("Who pays · " + payer)).toBeVisible();
+  expect(screen.getByText("The coordinator can give out, move and stop work.")).toBeVisible();
+});
+
+it("lets the reviewer decline a stale workspace agent without confirming it", async () => {
+  current = workspaceAgent("Planner", "agent_owner");
+  current.needs_review = true;
+  current.changed_agents = ["chief"];
+  current.confirm_team = false;
+  const u = mount();
+  const decline = await screen.findByRole("button", { name: "Decline" });
+  expect(screen.queryByRole("button", { name: /Appoint coordinator|Share and appoint|Create and share/ })).toBeNull();
+  await u.click(decline);
+  expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
+});
+
+it.each([
+  ["en", "Checking the coordinator appointment…"],
+  ["zh-CN", "正在核对协调员任命…"],
+  ["zh-TW", "正在核對協調員任命…"],
+] as const)("reports the final appointment check in %s", async (locale, title) => {
+  current = workspaceAgent("Planner", "agent_owner");
+  current.status = "approved";
+  current.confirm_team = false;
+  current.progress = { status: "running", workspace_id: current.audience.id, start_goal: false, steps: [
+    { kind: "workspace_agent", index: 0, status: "done" },
+    { kind: "coordinator", index: null, status: "done" },
+    { kind: "hire_ready", index: null, status: "running" },
+  ] };
+  try {
+    await appI18n.changeLanguage(locale);
+    mount();
+    expect(await screen.findByText(title)).toBeVisible();
+  } finally {
+    await act(async () => { await appI18n.changeLanguage("en"); });
+  }
+});
+
+it("refreshes an appointment using only the four workspace agent fields", async () => {
+  current = workspaceAgent("Planner", "agent_owner");
+  current.refresh_required = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Refresh review" }));
+  expect(writes[0]?.data.plan).toHaveProperty("agents", [{
+    ref: "chief", kind: "workspace_agent", id: "agt_00000000000000000000000003", job: "Coordinate the team",
+  }]);
+});
+
+it("identifies an unnamed workspace agent without offering or claiming new grants", async () => {
+  current = workspaceAgent(null, owner);
+  const u = mount();
+  const appoint = await screen.findByRole("button", { name: "Appoint coordinator" });
+  expect(screen.getByText(/agt_00000000000000000000000003 replaces NyxBot/)).toBeVisible();
+  expect(screen.getByText("Who pays · You")).toBeVisible();
+  expect(screen.queryByText(/create work|assign work|Existing access|Requested access|Share and appoint|Edit access/i)).toBeNull();
+  await u.click(appoint);
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
 });
 
 function appointment(existing = false) {

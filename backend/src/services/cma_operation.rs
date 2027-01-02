@@ -96,7 +96,11 @@ pub fn agent_lifecycle_receipt(
     status: u16,
     body: &str,
 ) -> Option<String> {
-    if catalog_slug != Some("cma") || status != 202 || !body.trim().is_empty() {
+    if catalog_slug != Some("cma")
+        || status != 202
+        || !body.trim().is_empty()
+        || super::service_tool_outcome::program_active()
+    {
         return None;
     }
     let segments: Vec<_> = path.strip_prefix('/')?.split('/').collect();

@@ -1,4 +1,5 @@
 import { useContext } from "react";
+import { openBrowserAsync } from "expo-web-browser";
 import { WorkspaceCornerSensorContext } from "../../components/workspace/WorkspaceLayoutContext";
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
@@ -491,6 +492,9 @@ export function NotificationsScreen({
       if (!item.read) markRead.mutate({ ids: [item.id] });
       const target = notificationTarget(item, firstPartyFrontendUrls());
       switch (target.kind) {
+        case "workspaceAsk":
+          void openBrowserAsync(target.url).catch(() => {});
+          return;
         case "chat":
           openChat({
             conversationId: target.conversationId,

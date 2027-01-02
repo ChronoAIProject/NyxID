@@ -13,7 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { approvalVerbLabels, approvalVerbs } from "@/lib/approval-policies";
+import { approvalVerbLabels, approvalVerbs, canAddApprovalKey } from "@/lib/approval-policies";
 import type {
   ApprovalEffect,
   ApprovalMode,
@@ -41,7 +41,7 @@ const effectLabels: Record<ApprovalEffect, string> = {
 
 interface ApprovalPolicyEditorProps {
   readonly exact?: boolean;
-  readonly apiKeys?: readonly { readonly id: string; readonly name: string }[];
+  readonly apiKeys?: readonly Pick<import("@/types/api").ApiKey, "id" | "name" | "created_by_app">[];
   readonly keysEditable?: boolean;
   readonly onSaveExact?: (
     rules: readonly ApprovalRule[],
@@ -261,7 +261,7 @@ export function ApprovalPolicyEditor({
                           disabled ||
                           !keysEditable ||
                           (!rule.api_key_ids?.includes(key.id) &&
-                            (rule.api_key_ids?.length ?? 0) >= 20)
+                            !canAddApprovalKey(rule.api_key_ids ?? [], key.id, apiKeys))
                         }
                         onCheckedChange={(checked) =>
                           checked

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use super::{BillingStartupDiagnostic, reconcile::RECONCILE_LEASE};
 use crate::errors::{AppError, AppResult};
 use crate::models::coordination::LEASE_COLLECTION_NAME;
-use crate::services::coordination_service::{LeaseToken, active_lease_filter};
+use crate::services::coordination_service::{LeaseStore, LeaseToken, active_lease_filter};
 
 const STEPS: &[&str] = &[
     "exact_readiness",
@@ -25,6 +25,7 @@ const STEPS: &[&str] = &[
     "abandon_unforwarded",
     "funding_releases",
     "grant_expiry",
+    "credit_offers",
     "schedules",
     "grant_ledger",
     "ledger_anchor",
@@ -39,6 +40,8 @@ const STEPS: &[&str] = &[
     "model_prices",
     "sandbox_prices",
     "sandbox_application",
+    "sandbox_delivery",
+    "sandbox_delivery_retry",
     "machine_prices",
     "plan_repair",
     "taxes_after_prices",
@@ -152,6 +155,31 @@ impl Pass {
 
     pub(super) fn wallet_after(&mut self) -> &mut Option<String> {
         &mut self.wallet_after
+    }
+
+    // Reserve the minute before the first send. Release preserves this field
+    // and a successor also sees it if this holder dies halfway through a batch.
+    pub(super) async fn claim_raw_retry(
+        &mut self,
+        db: &Database,
+        token: &LeaseToken,
+    ) -> AppResult<bool> {
+        let Checkpoint::Current(state) = &mut self.previous else {
+            return Ok(false);
+        };
+        let deadline = state.raw.get_datetime("raw_retry_after").ok().copied();
+        if deadline.is_some_and(|at| at > bson::DateTime::now()) {
+            return Ok(false);
+        }
+        let now = super::database_now(db).await?;
+        if deadline.is_some_and(|at| at.to_chrono() > now) {
+            return Ok(false);
+        }
+        state.raw.insert(
+            "raw_retry_after",
+            bson::DateTime::from_chrono(now + chrono::Duration::minutes(1)),
+        );
+        LeaseStore::store_checkpoint(db, token, Bson::Document(state.raw.clone())).await
     }
 
     pub(super) fn observe<T>(&mut self, step: &'static str, result: AppResult<T>) -> AppResult<T> {

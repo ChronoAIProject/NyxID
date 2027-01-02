@@ -5,7 +5,9 @@ operator step. Each backend process publishes its generation and capabilities
 before serving, then renews every ten seconds. A new capability can activate
 after every live generation supports it across a 90-second observation window.
 The shared gate treats roster names and drain declarations as advisories. Raw
-Sandbox finance follows the strict readiness exception described under
+Sandbox finance also waits while two live servers share a name. Once any live
+server declares a roster or a drain, it waits for the complete declaration, as
+described under
 [Entry points and what requires a clean roster](#entry-points-and-what-requires-a-clean-roster).
 
 Feature flags retain their defaults and precedence. The security-gated flags are
@@ -39,7 +41,8 @@ The shared serving gate treats roster conditions and
 `old_replicas_not_declared_drained` as **advisory**.
 Missing or duplicate declared names, undeclared names, differing or empty rosters,
 and a false drain declaration locally or on any live row appear in the strict
-result. Raw Sandbox finance uses that strict result.
+result. Raw Sandbox finance uses that strict result in a fleet that declares
+itself.
 
 The heartbeat records immediately when the legacy `ready` assessment is clean.
 Otherwise it records after consecutive assessments without a hard blocker across
@@ -95,11 +98,13 @@ Optional declarations preserve the old diagnostic and immediate-recording path:
 
 Older binaries can read both declarations. For the shared serving gate, false
 and unset drain values have the same advisory meaning. Raw Sandbox finance
-requires a complete declared roster and a positive drain declaration under the
-[strict readiness exception](#entry-points-and-what-requires-a-clean-roster).
-A declaration exists for mismatch logging when the local process or a live row
-contains a nonempty roster or a positive `drained=true` assertion; historical false
-booleans cannot distinguish explicit false from an unset variable.
+needs no declaration. Without one it requires a separate name for each live
+server, which generated pod names provide. With one, it requires the
+[complete roster and drain declaration](#entry-points-and-what-requires-a-clean-roster).
+A declaration exists for mismatch logging and for raw Sandbox finance when the
+local process or a live row contains a nonempty roster or a positive `drained=true`
+assertion; historical false booleans cannot distinguish explicit false from an
+unset variable.
 
 Node socket ownership and cluster leases do not require unique instance names:
 `node_dispatch.rs` compares name plus generation, `NodeOwnerFence` also binds the
@@ -114,7 +119,7 @@ Public `/health` remains process health, not a fleet-support signal.
 
 | Field | Meaning |
 | --- | --- |
-| `ready`, `blockers` | Strict clean, declared, drained-roster assessment. A diagnostic and immediate-recording signal for the shared serving gate. Raw Sandbox finance also enforces it. |
+| `ready`, `blockers` | Strict clean, declared, drained-roster assessment. A diagnostic and immediate-recording signal for the shared serving gate. Raw Sandbox finance enforces it in a fleet that declares itself. |
 | `activated`, `active_since` | Durable evidence exists and its first UTC timestamp (null without evidence). |
 | `serving_ready`, `serving_blockers` | Durable activation plus no hard blocker; the sorted blocker list includes `capability_not_activated` until evidence exists. |
 | `serving_with_roster_warnings`, `roster_warnings` | Serving with advisory roster/drain conditions; sorted existing blocker strings, also shown when hard blockers refuse serving. The drain condition is included here so all declaration advisories share the existing report/diagnostic envelope. |
@@ -123,9 +128,12 @@ Public `/health` remains process health, not a fleet-support signal.
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
 Use `serving_blockers` to diagnose the shared serving gate. For
-`billing:sandbox-raw-finance-v2`, inspect `ready`, `blockers` and `activated`.
-Raw financial work requires both strict readiness and activation. A duplicate
-replica name can stop raw finance while `serving_ready=true`. See
+`billing:sandbox-raw-finance-v5`, inspect `serving_ready`, `serving_blockers` and
+`roster_warnings`. Without any declaration, raw financial work requires
+`serving_ready=true` and no `missing_or_duplicate_replica` warning. This
+capability reports that warning for a shared name even without a roster. Once any
+live server declares a roster or a drain, raw financial work requires `ready=true`
+and `activated=true`; `blockers` lists what is missing. See
 [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 A missing record with a pending countdown converges automatically. A persistent
 hard blocker identifies the unsupported process, policy issue, or unavailable
@@ -222,11 +230,31 @@ and missing declared names can converge after the settle period.
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
-- `billing:sandbox-raw-finance-v2` uses the strict report. Cursor rotation,
-  shadow settlement, financial application, delivery and marked-wallet balance
-  publication require `ready=true` and `activated=true`, including a clean
-  declared roster. A cursor-only replica or a duplicate replica name blocks
-  v2 readiness. Keep raw debit disabled through the full v2 rollout. See
+- `billing:sandbox-raw-finance-v5` gates cursor rotation, shadow settlement,
+  financial application, delivery and marked-wallet balance publication.
+  Delivery reads the fleet again in the transaction that claims each send.
+  A fleet without any declaration requires `serving_ready=true` and a separate
+  name for each live server. Once one live server declares a roster or a drain,
+  the strict report applies to all: `ready=true` and `activated=true`, including
+  a clean declared roster. All standing readers and balance writers must understand
+  pending `cma_crossing` records and the exact `cma_wallet_pair` bound to
+  `balance_synced_at` and `balance_credits`. All senders and balance writers
+  must preserve local refusals and reconcile acknowledged raw rows.
+  A live v4 replica or duplicate replica name blocks v5 finance. A stored v4
+  activation grants no v5 authority. Keep raw debit disabled through the
+  rollout. Observation cannot show an old server that publishes nothing.
+  Without a drain declaration, an operator confirms in the deployment's list of
+  servers that every one runs a version with v5, before enabling debit and again
+  after a rollback. Before a rollback to a version without v5, disable debit on
+  every server first. Wait for v5 finance to be open before selecting the first
+  payer. The first priced epoch starts at least ten minutes after v5
+  `active_since`. Every candidate without v5, including v4, requires the
+  rollback preflight.
+  The selected payer's standing requires the same gate. For other observations,
+  durable activation alone gates storage of restriction periods so that
+  history continues during live support gaps. A pending crossing, stored
+  pair or stored period blocks downgrade even before the first debit
+  writes the permanent `sandbox_raw_financial_protocol_v3` floor. See
   [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
@@ -289,6 +317,16 @@ verified, including the database-clock purge grace of two minutes and TTL lag.
 Keep the receipt indexes available during recovery. D16 defines the
 [saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
+### OAuth client keys
+
+Turning on [client key renewal](OIDC.md#client-keys) for a confidential
+app requires recorded activation and live serving support for
+`oauth:client-key-renewal-v1`. This per-app setting starts off. An admin
+can leave it enabled or turn it off while readiness is unavailable.
+Follow the rollback instructions in the client key guide before downgrading.
+
+### Feature flag activation
+
 Admin activation (`enabled=true`, global/user/org override) of the following
 feature flags requires deployment readiness:
 
@@ -297,6 +335,7 @@ feature flags requires deployment readiness:
 | `channel:discord-gateway` | Relay socket ownership and gateway transport handoff; every transport writer must wait for relay shutdown before remote setup. The socket worker additionally requires live readiness at acquisition and renewal. |
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
+| `mcp:programs-v1` | [Inline execution and search detail](NYX_PROGRAMS.md#11-switch-readiness-and-rollback) require support on every serving replica before enabling `mcp:programs`. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
 | `assistant:workspace-plans-v1` | Require all replicas before accepting [connected app plans](API.md#workspace-plans-from-a-connected-app) or writing reviews with department text or an empty goal. Drain active app drafts and jobs before rollback. |
@@ -305,13 +344,17 @@ feature flags requires deployment readiness:
 | `assistant:workspace-template-sharing-v1` | Require every serving replica before enabling templates or [sharing](API.md#workspace-templates). Earlier editors can discard grants. Disable templates and drain pending decisions before downgrading. Keep readers for recipient references and share metadata. |
 | `assistant:workspace-templates-v1` | Require all serving readers for the default-off `assistant:workspace-templates` flag, [templates](API.md#workspace-templates) and every plan with 13–16 departments. Disable new template writes and drain template setup drafts and jobs before rollback. Keep erasure and encrypted-record readers for stored templates. |
 | `assistant:workspace-plan-coordinator-v1` | Require every serving replica before storing or applying [plans](chat/14-guild.md#workspace-setup-in-chat) that appoint a coordinator in an existing workspace or have a job longer than 240 characters. Disable new writes and drain affected drafts and jobs before rollback. Completed and stopped cards remain readable for seven days after completion or stop. Wait for every affected card to expire before restoring older servers or an older page. Otherwise a person opening the retained card can see a temporary unavailability error instead of the setup result. |
+| `assistant:workspace-plan-any-coordinator-v1` | Require every serving replica before storing, confirming or applying [existing workspace plans](chat/14-guild.md#workspace-setup-in-chat) that appoint a coordinator other than a personal specialist. Disable new writes and drain affected drafts, jobs and retained cards before rolling back the server or page. |
 | `assistant:workspace-plan-hire-v1` | Require every serving replica before writing [plans for existing workspaces](API.md#workspace-plans-from-a-connected-app), deciding them or applying their steps. Ordinary new workspace plans keep their format during overlap. Disable writers and finish, stop or expire outstanding hires before rollback. |
 | `assistant:workspace-plan-hire-access-v1` | Require every serving replica before storing, confirming or applying [department hires with explicit assignment and tools](API.md#workspace-setup-proposals). Hires without these choices keep their previous format. Disable new writes and let affected jobs and retained cards expire before rollback. |
 | `assistant:workspace-create-v1` | Require fleet readiness to prepare creation versions and start or resume workspace creation under the existing setup flag. Drain before rollback. |
 | `assistant:workspace-requests-v1` | Require all serving replicas for [setup requests](API.md#workspace-setup-requests), including enabling `assistant:workspace-requests` or clearing a deny that restores access. Drain waiting and sending requests before rollback. Keep erasure and encrypted-record readers until retained results expire. |
+| `assistant:workspace-share-specialist-v1` | Require every serving replica before accepting, previewing or approving [specialist sharing](API.md#workspace-setup-requests). Deploy readers first. The existing request states and envelope stay readable. A separate deployment digest keeps older handlers from opening a sharing request as a delivery list. No delivery is scheduled. |
+| `assistant:workspace-change-specialist-tools-v1` | Apply the same gate independently to tools-only requests. Keep legacy requests available during overlap. For both kinds, stop writers, drain waiting reviews and saved registrations, and keep readers through the last seven-day purge before rollback. Verify no `guild_shares.pending_request` markers remain. If an older writer ran during the drain, pause registration and reconcile each marker against its sealed request before restarting. Clear stale markers on withdrawn or already confirmed shares and when the share generation differs from the reviewed generation plus one. Preserve the current share, never credit an older writer’s confirmation to the request, and let the receipt check report supersession. |
 | `assistant:workspace-setup-v1` | [Workspace proposals](chat/14-guild.md#workspace-setup-in-chat). Advertise reader support on every replica. Require serving readiness for enabling `assistant:workspace-setup`, clearing a deny that restores it, and all writes. Drain before rollback. |
 | `assistant:workspace-multi-share-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Startup adds a unique `(agent_id, workspace_id)` index. Keep the older unique `agent_id_1` while versions overlap. The first additional workspace requires live serving support and activation before removing that index and checks support again before writing. Earlier binaries require the single index on startup and cannot rebuild it over duplicate agent IDs. Before rollback drain writers, withdraw and finish archiving additional registrations, retire their local rows only after cleanup, verify at most one row per agent including archived records and restore the single unique index. |
 | `assistant:workspace-open-goals-v1` | [Worker leases and input](chat/14-guild.md#worker-leases-and-input). Startup adds the unique active `(agent_id, parked)` index on `guild_runs`. Keep the old active `agent_id_1` index and limit of one during overlap. Once all serving replicas are ready, publish 20 open goals per agent. Before a second reservation, repair waiting and running markers and recheck readiness before dropping the old index. The published number follows readiness alone, so running replicas cannot lower it. To roll back, clear the flag `assistant:guild` for everyone, including role, organization and personal overrides. The minute sweep withdraws the registrations and ends their open goals as interrupted. Wait until no agent has more than one active `guild_runs` row, and until no active row has a `parked` value that starts with `turn:`, then replace the binaries and restore the flag. A binary without parallel goals ignores that marker and can start one more turn beside it. Agents register again with a limit of one. A person can have to resume an interrupted goal. Older binaries need `agent_id_1` at startup and cannot rebuild it over duplicate active agent IDs. |
+| `assistant:workspace-cma-agent-create-v1` | Require serving support for the [new agent form](chat/14-guild.md#personal-cma-agents), claims, decisions and dispatch. Older workers select only ordinary heads. Disable new submissions, drain or cancel jobs and keep readers through seven-day retention before rollback. Keep encrypted replay receipts readable for erasure. |
 | `assistant:workspace-cma-setup-v1` | Require all replicas before deciding a new [workspace proposal with a CMA agent](chat/14-guild.md#personal-cma-agents). Complete or stop outstanding setups before rollback. The application worker can check registration but cannot give a grant. |
 | `assistant:workspace-cma-agents-v1` | Require all serving replicas before exposing [private CMA link tools and decisions](chat/14-guild.md#personal-cma-agents). Keep the separate switch off until the receiver accepts principal claims. Disable the switch and let ten-minute requests expire before rolling back. Owner stop and unlink remain available on the page. |
 | `assistant:workspace-agent-card-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Require all serving replicas before editing disclosure, publishing name-only skills or sending model labels, including on retry. Upgrade the receiver and all readers first. Earlier writers can reset choices to private. |
@@ -319,6 +362,7 @@ feature flags requires deployment readiness:
 | `assistant:workspace-job-continuation-v1` | Require serving support before carrying [personal service jobs](chat/14-guild.md#connected-service-jobs) across a question or approval checkpoint. Drain these waits and their continuations before downgrade. |
 | `assistant:workspace-service-jobs-v1` | Require serving support before binding [personal service jobs](chat/14-guild.md#connected-service-jobs) to a held run. Older workers require child links for synthesis. Drain these waits before downgrading. |
 | `assistant:workspace-result-correction-v1` | Require serving support before sealing a [length or credential correction](chat/14-guild.md#expected-values). Older workers require structured values and copy the prior reply into the correction. Drain pending corrections before downgrading. |
+| `assistant:workspace-part-revisions-v1` | Upgrade all serving replicas before activating [reopened parts](chat/14-guild.md#work-and-return-routing). During overlap keep the first end. After activation let workers refresh each saved wait missing revision data from the complete parts list and history before trusting it. They restore delivery order on first read, including idle queues, and check earlier outcomes at synthesis. An outcome without a recorded presentation revision may repeat once. Before rollback stop new assignments and restarts and drain affected held parents, paused checkpoints, outstanding deliveries, rechecks and sealed submission retries through closure. Older servers ignore `presented_revision`, `open_revisions`, `parts_during_finish` and `delivery_deadline`. They can repeat results, accept historical ends, overlook work during submission and miss the absolute deadline. |
 | `assistant:workspace-part-options-v1` | [Delegated work](chat/14-guild.md#work-and-return-routing). Require serving support to copy input, set dates or run limits, or queue a part behind active or multiple siblings. Drain pending creations before downgrading. |
 | `assistant:workspace-tool-check-v1` | Require serving support before sealing a [tool discovery round](chat/14-guild.md#expected-values). Older workers would settle a blocked reply before checking tools. Drain pending discovery rounds before downgrading. |
 | `assistant:guild-v1` | [Workspace registration and assigned work](chat/14-guild.md#availability). All supporting replicas advertise protocol support, including those without local configuration. Enabling `assistant:guild` or clearing a deny that restores access requires serving readiness. Configuration, personal flags and owner consent remain separate gates. Requester delivery and sending require separate capabilities. |
@@ -329,7 +373,9 @@ feature flags requires deployment readiness:
 | `assistant:workspace-org-consent-v1` | [Organization ownership](chat/14-guild.md#organization-ownership). Require serving support for policy versions, reviewed public pins, administrator publication, exact action review and one-use continuation alongside storage and execution. Drain reviews and active work and withdraw organization publications before rollback. |
 | `assistant:workspace-assignment-v1` | [Assignment choices](chat/14-guild.md#personal-sharing-and-consent). Require fleet support for wider assignment access and cross-owner work. Narrow active shares before reverting to owner-only publishers. |
 | `assistant:guild-goals-v1` | Require serving support for [workspace goals and live facts](chat/14-guild.md#work-and-return-routing) before tool discovery and dispatch. Preserve the existing registration, requester and mode capabilities. Drain in-flight creates and child decisions before reverting. |
+| `assistant:workspace-ask-notices-v1` | [Personal ask notices](chat/14-guild.md#answering-workspace-asks) require serving support for the delegated read profile before discovery or delivery. Older replicas ignore the isolated notice rows and top-level setting. |
 | `assistant:guild-answers-v1` | [Workspace answers](chat/14-guild.md#answering-workspace-asks). Gate agent answers and shared start accounting on fleet support. Drain open answers before reverting to a worker that ignores them. |
+| `assistant:workspace-routing-retry-v1` | Require serving support before requeuing a [refused routing answer](chat/14-guild.md#answering-workspace-asks). Older workers ignore the rejected choices and reuse the first answer key. Drain these retries before rollback. |
 | `assistant:guild-action-arguments-v1` | [Workspace action arguments](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Seal new paused calls only after all serving replicas can restore and clear them. Drain pending decisions before rollback. |
 | `assistant:guild-modes-v1` | [Workspace permission modes](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Require serving readiness before writing authorization checkpoints and resuming work. Drain pending decisions and resumed turns before reverting to earlier workers. |
 | `assistant:guild-person-question-v1` | Require serving support before queuing a [question for the person](chat/14-guild.md#work-and-return-routing) or pausing for it. Drain pending sends, waits and continuations before rollback. |
@@ -341,6 +387,7 @@ feature flags requires deployment readiness:
 | `assistant:machine-capabilities` | Capability editing and deliberate legacy-assignment materialization behavior; stored assignments and live machine ACLs retain their execution checks. |
 | `assistant:machine-contexts` | Separated-context configuration; backend observations do not certify the node's OS implementation. |
 | `assistant:live-turn-gate` | Conditional execution/route gate; channel and platform turn fences and conversation-key management denial retain their stronger unconditional checks. |
+| `billing:claims-refills-v1` | Upgrade every API server and billing worker and drain old processes before activation. With exact accounting ready and `BILLING_ALLOCATIONS_ENABLED` set, enable the global `billing:claims-refills` flag. It defaults off and changes live. Claims and automatic offer closure require current readiness. Before rollback, stop any refills, disable the flag and drain in-flight work. Keep readers that understand offer records and grant origins. |
 | `billing:recipient-schedules-v1` | Recipient-cycle schedule readers and billing workers. New authoring, resuming a paused recipient schedule and the overview capability require this readiness plus allocation authoring. Pause every recipient schedule and drain upgraded workers before any binary rollback. |
 | `permissions:execution-v1` | Explicit execution-contract reader. Per-person activation requires reader/dispatch/authoring; broad activation additionally requires enrollment readiness below. See [contract](EXECUTION_PERMISSIONS.md). |
 | `permissions:execution-dispatch-v1` | Phase A coordinator, live egress fences and one-operation claims. |
@@ -819,6 +866,12 @@ generation. Enrollments created before activation stay redeemable for their
 15-minute approval window. After activation, wait for pending hash-format
 enrollments to expire before reintroducing older binaries, or have those
 devices start enrollment again. See [device-code binding](device-code-binding.md).
+
+## Nyx Programs
+
+The personal flag `mcp:programs` defaults off. Enabling it requires
+`mcp:programs-v1` across the serving fleet. Live execution and delivery
+recheck the same capability. See [programs rollout](NYX_PROGRAMS.md#11-switch-readiness-and-rollback).
 
 ## MCP session identifier storage
 

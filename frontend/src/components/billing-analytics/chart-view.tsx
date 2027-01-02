@@ -113,6 +113,11 @@ export function ChartView({
     value: plotAmount(slice),
     index,
   }));
+  // A pie cannot represent a return. Keep every category on a signed axis.
+  const chartType =
+    panel.chart === "pie" && plotSlices.some((slice) => (slice.value ?? 0) < 0)
+      ? "bar"
+      : panel.chart;
   const pieData = plotSlices.filter(
     (slice) => slice.value !== null && slice.value > 0,
   );
@@ -142,7 +147,7 @@ export function ChartView({
       <span className="type-card-title text-foreground">{translateUi("No usage in this view")}</span>
       <span className="text-14">{translateUi("Try a different time range or clear a filter.")}</span>
     </div>
-  ) : panel.chart === "pie" ? (
+  ) : chartType === "pie" ? (
     pieData.length ? (
       <ResponsiveContainer
         width="100%"
@@ -188,7 +193,7 @@ export function ChartView({
           : translateUi("No positive values to display.")}
       </div>
     )
-  ) : panel.chart === "bar" ? (
+  ) : chartType === "bar" ? (
     <ResponsiveContainer
       width="100%"
       height="100%"
@@ -271,6 +276,7 @@ export function ChartView({
     >
       {panel.chart === "combo" ? (
         <ComposedChart
+          stackOffset="sign"
           key={tokenSize}
           accessibilityLayer
           data={seriesData}
@@ -483,7 +489,7 @@ export function ChartView({
       )}
       <div
         role="img"
-        aria-label={translateUi("{{value1}}: {{value2}} chart. Values available in the data table.", { value1: panel.title, value2: panel.chart })}
+        aria-label={translateUi("{{value1}}: {{value2}} chart. Values available in the data table.", { value1: panel.title, value2: chartType })}
         aria-describedby={`${chartId}-coverage`}
         className={cn(
           "analytics-plot min-w-0 shrink-0",
@@ -505,7 +511,7 @@ export function ChartView({
           )}
         {unknown > 0 && (
           <p className="text-warning">
-            {unknown.toLocaleString(getFormattingLocale())}{translateUi(" metering events have unknown cost. Affected cost values are unavailable")}{panel.chart === "pie" ? translateUi("; slices show known values only") : ""}.
+            {unknown.toLocaleString(getFormattingLocale())}{translateUi(" metering events have unknown cost. Affected cost values are unavailable")}{chartType === "pie" ? translateUi("; slices show known values only") : ""}.
           </p>
         )}
         {data.totals.legacy_cost_events > 0 && data.unit === "microcredits" && (

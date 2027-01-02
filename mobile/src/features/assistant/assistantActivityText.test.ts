@@ -1,9 +1,27 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { setAppTranslationLanguage } from "../../i18n/appTranslation";
 import { describeToolActivity } from "./assistantActivityText";
 
 // Web PR #1870 cases, run with the mobile package's existing Node test runner.
 describe("describeToolActivity Web parity", () => {
+  it("uses the current language for each program state", () => {
+    try {
+      for (const [language, running, done, error] of [
+        ["en", "Running a program", "Ran a program", "Couldn't run a program"],
+        ["zh-CN", "正在运行程序", "已运行程序", "无法运行程序"],
+        ["zh-TW", "正在執行程式", "已執行程式", "無法執行程式"],
+      ] as const) {
+        setAppTranslationLanguage(language);
+        assert.equal(describeToolActivity("nyx__run_code", "running"), running);
+        assert.equal(describeToolActivity("nyx__run_code", "done"), done);
+        assert.equal(describeToolActivity("nyx__run_code", "error"), error);
+      }
+    } finally {
+      setAppTranslationLanguage("en");
+    }
+  });
+
   it("phrases a service operation for each status", () => {
     assert.equal(
       describeToolActivity("api-github-4__get_issue", "running"),

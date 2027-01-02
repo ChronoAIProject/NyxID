@@ -24,6 +24,7 @@ pub mod metric_resolution;
 pub(crate) mod model_resolution;
 pub mod model_tariffs;
 pub mod model_usage;
+pub mod offers;
 pub mod owner_resolver;
 pub mod periods;
 mod plan_sync;
@@ -46,6 +47,7 @@ pub mod sandbox_rates;
 pub mod sandbox_runtime;
 mod sandbox_runtime_math;
 pub mod sandbox_settings;
+pub(crate) mod sandbox_standing;
 pub(crate) mod sandbox_usage;
 pub mod schedules;
 pub mod stripe;
@@ -78,6 +80,29 @@ pub use meter::MeteredProxyContext;
 pub use owner_resolver::BillingOwnerResolver;
 pub use route_context::{BillingRouteContext, NodeIntent};
 pub use route_inventory::BillingIngress;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_APP_NOW: DateTime<Utc>;
+}
+
+pub(crate) fn app_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = TEST_APP_NOW.try_with(|at| *at) {
+        return now;
+    }
+    Utc::now()
+}
+
+pub(crate) async fn database_now(db: &mongodb::Database) -> AppResult<DateTime<Utc>> {
+    crate::services::transaction_service::durable_database(db)
+        .aggregate([doc! {"$documents":[{}]}, doc! {"$project":{"now":"$$NOW"}}])
+        .await?
+        .try_next()
+        .await?
+        .and_then(|row| row.get_datetime("now").ok().map(|at| at.to_chrono()))
+        .ok_or_else(|| crate::errors::AppError::Internal("Missing database time".into()))
+}
 
 #[derive(Clone, Debug)]
 pub struct BillingStartupDiagnostic {
@@ -252,6 +277,7 @@ pub async fn startup_diagnostics(
     }
     items.extend(reconcile_status::diagnostics(db).await);
     items.extend(usage_comparison::diagnostics(db).await?);
+    items.extend(sandbox_usage::delivery::diagnostics(db).await?);
     items.extend(topup_expiry::unresolved_diagnostics(db).await?);
     items.extend(purchases::diagnostics(db).await?);
     items.extend(hold_conservation::diagnostics(db).await?);
@@ -298,6 +324,7 @@ pub async fn startup_diagnostics(
 #[derive(Clone)]
 pub struct BillingService {
     db: DbHandle,
+    sandbox_debit_retry: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     config: Arc<AppConfig>,
     owner_resolver: BillingOwnerResolver,
     lago: Option<Arc<dyn LagoApi>>,
@@ -369,6 +396,7 @@ impl BillingService {
 
         Self {
             db: db.clone(),
+            sandbox_debit_retry: Arc::default(),
             config,
             stripe,
             owner_resolver: BillingOwnerResolver::new(db),
@@ -388,6 +416,7 @@ impl BillingService {
     ) -> Self {
         Self {
             db: db.clone(),
+            sandbox_debit_retry: Arc::default(),
             config,
             owner_resolver: BillingOwnerResolver::new(db),
             lago: Some(lago),
@@ -543,7 +572,7 @@ impl BillingService {
 
     pub fn reconciler(&self) -> reconcile::BillingReconciler {
         reconcile::BillingReconciler::new(self.db.clone(), self.lago.clone(), self.config.clone())
-            .with_stripe(self.stripe.clone())
+            .with_runtime(self)
     }
 
     /// Overdraft cap for newly provisioned wallets: the global admin default,

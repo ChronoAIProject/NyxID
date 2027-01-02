@@ -49,6 +49,36 @@ pub struct Proposal {
     /// Allows list and pending views to hide gated drafts without opening their text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_template: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cma: Option<CmaSetup>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct CmaSetup {
+    pub workspace: String,
+    pub operation: Option<String>,
+    /// A successful receipt is durable before checking its parent or the journal.
+    pub agent: Option<String>,
+    /// Display only. A failed operation may still have created this agent.
+    pub failed_agent: Option<String>,
+    /// CMA requested sign-in before admission. Consumed on the next dispatch.
+    #[serde(default)]
+    pub credential_retry: bool,
+    /// Bound under the live lease when this job acquires a new Sandbox slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_generation: Option<i64>,
+    pub reviewed_facts: Option<String>,
+    pub reviewed_connects: Option<bool>,
+    pub reviewed_choice: Option<String>,
+    pub grant_version: Option<i64>,
+    pub parent: Option<String>,
+    pub phase: Option<String>,
+    pub action: Option<String>,
+    pub finished: Option<bson::DateTime>,
+    pub spent: Option<bson::Document>,
+    pub review: Option<String>,
+    pub grant: Option<String>,
+    pub expiry: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

@@ -2382,7 +2382,7 @@ pub(crate) async fn bound_thread_for_key(
     validate_bound_thread(conversation, agent, key, authenticated_version)
 }
 
-type BoundThread = (
+pub(super) type BoundThread = (
     AssistantConversation,
     crate::models::assistant_agent::AssistantAgent,
 );
@@ -2408,7 +2408,7 @@ fn validate_bound_thread(
 }
 
 #[derive(serde::Deserialize)]
-struct ModelThread {
+pub(super) struct ModelThread {
     conversation_id: String,
     thread: AssistantConversation,
     agent: crate::models::assistant_agent::AssistantAgent,
@@ -2496,6 +2496,20 @@ pub(super) async fn model_binding_inputs(
     user: &str,
     key: &str,
 ) -> AppResult<Option<(crate::models::api_key::ApiKey, Box<BoundThread>)>> {
+    let Some(joined) = db
+        .collection::<bson::Document>(CREDENTIALS)
+        .aggregate(binding_pipeline(user, key))
+        .with_type::<ModelThread>()
+        .await?
+        .try_next()
+        .await?
+    else {
+        return Ok(None);
+    };
+    validate_binding(db, user, key, joined).await
+}
+
+pub(super) fn binding_pipeline(user: &str, key: &str) -> Vec<bson::Document> {
     let mut pipeline = model_thread_pipeline(user, key);
     pipeline.extend([
         doc! {"$lookup":{"from":"api_keys","pipeline":[
@@ -2515,16 +2529,15 @@ pub(super) async fn model_binding_inputs(
         doc! {"$unwind":"$active_key"},
         doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16 * 1024 * 1024]}}},
     ]);
-    let Some(mut joined) = db
-        .collection::<bson::Document>(CREDENTIALS)
-        .aggregate(pipeline)
-        .with_type::<ModelThread>()
-        .await?
-        .try_next()
-        .await?
-    else {
-        return Ok(None);
-    };
+    pipeline
+}
+
+pub(super) async fn validate_binding(
+    db: &Database,
+    user: &str,
+    key: &str,
+    mut joined: ModelThread,
+) -> AppResult<Option<(crate::models::api_key::ApiKey, Box<BoundThread>)>> {
     let Some(active) = joined.active_key.take() else {
         return Ok(None);
     };
@@ -4140,6 +4153,16 @@ async fn request_candidate_in_session(
         db, chat, candidate, origin, approval, session,
     ))
     .await?;
+    if result.0.status == "pending" {
+        Box::pin(super::mcp_programs::bind_card(
+            session,
+            nyxid_programs::Reason::AcknowledgementRequired,
+            &result.0.id,
+            result.0.expires_at,
+            false,
+        ))
+        .await?;
+    }
     // A durable origin is validated in its own home. Its recovering caller
     // binds the MCP activity after commit using the caller's actual turn.
     let binding = if origin.is_some() {
@@ -4557,6 +4580,13 @@ pub fn presentation_status(row: &AssistantAcknowledgement) -> &str {
 
 pub fn refusal(row: &AssistantAcknowledgement) -> Value {
     let status = presentation_status(row);
+    if status == "pending" {
+        super::service_tool_outcome::pending_decision(
+            "acknowledgement_required",
+            &row.id,
+            row.expires_at,
+        );
+    }
     let review_path = super::assistant_links::AssistantPage::ReviewCard {
         conversation: &row.conversation_id,
         card: &row.id,

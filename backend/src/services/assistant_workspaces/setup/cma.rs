@@ -19,6 +19,7 @@ use chrono::SubsecRound;
 use guild_client::contract::ids::WorkspaceId;
 use serde::Deserialize;
 
+pub(crate) mod create;
 pub(crate) mod planning;
 pub(crate) const READY: &str = "assistant:workspace-cma-agents-v1";
 pub(crate) const GUIDANCE: &str = "\nWhen the workspace CMA tools are available, use nyxid__workspace_cma_agents for personal CMA agents, nyxid__workspace_cma_link for a link or renewal and nyxid__workspace_cma_end for stopping or unlinking. For a new CMA agent follow the existing CMA creation flow first. In workspace plans use kind=cma with the exact owned inventory id and job. Omit name, access, model and mode. Show the owner that linking requires a signed-in decision after workspace creation. Do not treat a linked agent as ready to run. Only the owner can finish on the card or button. Never claim completion or availability on the strength of a proposal.\n";
@@ -221,7 +222,13 @@ pub(crate) async fn review(
     intent.consume(state, person).await?;
     // Leave the retryable DB transaction before making any remote write.
     // Read-back on an uncertain outcome is shared with the page.
-    Box::pin(links::change_from(state, auth, decision, Some(id))).await
+    Box::pin(links::change_from(
+        state,
+        links::Caller::Browser(auth),
+        decision,
+        Some(id),
+    ))
+    .await
 }
 
 #[cfg(test)]

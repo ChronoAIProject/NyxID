@@ -75,6 +75,10 @@ pub(crate) async fn admit(
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+        // A part from a prior round may have rejoined after the batch read.
+        if prior.communication_revision != claim.communication_revision {
+            return Err(AppError::AssistantTurnActive);
+        }
         let marker = store::admit_synthesis(db, tx, &prior).await?;
         if let Some(results) = &m.service_results {
             if prior.service_jobs.is_empty() || !prior.owner_kind.is_person() {
@@ -117,6 +121,23 @@ pub(crate) async fn admit(
             );
         }
         let delivered = requester::consume(db, tx, &prior, &claim.children).await?;
+        if !prior.owner_kind.is_person()
+            && (prior.delivery_deadline.is_some() || prior.delivery_wait_at.is_some())
+            && claim.children.iter().any(requester::Batch::verified_end)
+        {
+            if prior.delivery_deadline.is_none()
+                && let Some(first) = prior.delivery_wait_at
+            {
+                update
+                    .get_document_mut("$set")
+                    .map_err(|_| invalid())?
+                    .insert(
+                        "delivery_deadline",
+                        DateTime::from_chrono(first.to_chrono() + limits::CHILD_WAIT),
+                    );
+            }
+            update.insert("$currentDate", doc! {"delivery_wait_at":true});
+        }
         let receipts = bson::to_bson(&delivered).map_err(|_| invalid())?;
         update
             .get_document_mut("$set")

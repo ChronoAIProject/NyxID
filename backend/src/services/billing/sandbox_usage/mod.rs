@@ -21,11 +21,16 @@ pub(crate) mod fleet;
 #[cfg(test)]
 pub(in crate::services::billing) mod golden_tests;
 pub(super) mod hold;
+pub(crate) mod policies;
 mod pricing;
 pub(super) mod provider;
 pub(crate) mod schema;
 mod settlement;
+pub(super) use settlement::{ApplicationPass, debit_payer};
+#[cfg(test)]
+pub(super) use settlement::{DEBIT_RECHECK, DebitCheck};
 mod statement;
+pub(crate) mod summary;
 pub(crate) mod validation;
 
 pub(crate) const WRITE_SCOPE: &str = "billing:sandbox-usage:write";

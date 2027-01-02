@@ -6,6 +6,7 @@ use crate::models::execution_proposal::{
 pub(crate) mod blocking;
 mod decision;
 mod delivery;
+pub(super) use delivery::{encode_result, retained_response};
 mod readback;
 mod source;
 pub(crate) mod watch;
@@ -13,7 +14,9 @@ pub(crate) use decision::decide;
 pub(crate) use delivery::{
     attach_resume, cancel_in_session, fence_resume, not_sent_before_handoff, resume_voice, sweep,
 };
-pub(crate) use readback::{ExecutionView, decrypt_result, machine_readback, readback, view};
+pub(crate) use readback::{
+    ExecutionView, decrypt_result, machine_readback, program_readback, readback, view,
+};
 pub(in crate::services::execution_permission_dispatch) use source::existing;
 use source::*;
 pub(crate) use source::{eligible, pin_pool};
@@ -206,6 +209,9 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             }
         }
     }
+    if !background_allowed {
+        crate::services::mcp_programs::require_wait_budget(end)?;
+    }
     if end <= now {
         return Err(refused());
     }
@@ -328,6 +334,8 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         .collect::<AppResult<Vec<_>>>()?;
     let p = ProposalV2 {
         background_allowed,
+        program_media: background_allowed
+            && crate::services::service_tool_outcome::program_active(),
         waiter_until: (!background_allowed).then_some(end),
         source,
         locator,
@@ -365,6 +373,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         resume_turn_id: None,
         claimed_at: None,
         result: None,
+        http_status: None,
         result_context_version: None,
         failure_code: None,
     };
@@ -389,6 +398,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: Some(ExecutionProposal {
+            program_result: None,
             v3: None,
             v4: None,
             version: 2,
@@ -452,6 +462,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             if let Some(existing)=collection.find_one(doc!{"execution_proposal.v2.locator":&p.locator}).session(&mut *session).await? {
                 let previous = proposal(&existing)?;
                 if previous.gap_key != p.gap_key { return Err(conflict()); }
+                if previous.background_allowed { crate::services::mcp_programs::dispatching(); }
                 return Ok(existing);
             }
             if collection.count_documents(doc!{"user_id":&context.actor,"execution_proposal.version":2,"execution_proposal.v2.state":{"$in":["pending","queued","preparing","waiting"]}}).session(&mut *session).await?>=32 {return Err(AppError::Forbidden("Too many pending permission requests".into()));}
@@ -459,6 +470,7 @@ pub(in crate::services::execution_permission_dispatch) async fn create(
             if let ProposalSource::Watch{watch_id,operation,..}=&p.source
                 && db.collection::<Document>("assistant_async_operations").update_one(doc!{"_id":watch_id,"execution_pending":null},doc!{"$set":{"execution_pending":{"request_id":&request.id,"operation":operation}}}).session(&mut *session).await?.matched_count!=1{return Err(conflict());}
             audit(db,session,&context.actor,"execution_permission_requested",&request.id).await?;
+            if background_allowed { crate::services::mcp_programs::dispatching(); }
             Ok((*request).clone())
         }.await;
         crate::services::api_key_mutation_service::transaction_result(result)

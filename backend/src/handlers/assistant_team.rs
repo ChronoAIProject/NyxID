@@ -1799,7 +1799,8 @@ async fn execute_authorized_tool_impl(
         // Outline arguments are valid only where discovery advertised them:
         // owner chats with `assistant:skill-runs` on. Ordinary calls skip the
         // flag lookup, and a failed lookup validates as with the flag off.
-        let validation = if crate::services::skill_outline::uses_outline_arguments(name, args)
+        let mut schema = assistant_team_tools::validation_schema(name, args);
+        if crate::services::skill_outline::uses_outline_arguments(name, args)
             && !chat.guest
             && Box::pin(crate::services::skill_outline::enabled(
                 &state.db,
@@ -1808,19 +1809,33 @@ async fn execute_authorized_tool_impl(
             .await
             .unwrap_or(false)
         {
-            let mut schema = assistant_team_tools::schema(name);
             crate::services::skill_outline::extend_schema(name, &mut schema);
-            assistant_team_tools::validate_against(name, args, &schema)
-        } else {
-            assistant_team_tools::validate(name, args)
-        };
-        if let Err(error) = validation {
+        }
+        if let Err(error) = assistant_team_tools::check_against(name, args, &schema) {
             use crate::services::assistant_workspaces::setup;
             let _ = engine::workspace_no_change(&state.db, chat).await;
             if setup::TOOLS.contains(&name) {
                 return Ok((setup::invalid_shape(name, args), true));
             }
-            return Err(error);
+            if let assistant_team_tools::ArgumentError::Specific(error) = error {
+                return Err(error);
+            }
+            let catalog = Box::pin(super::mcp_transport::personal_catalog(state, chat)).await;
+            let offered = assistant_team_tools::offered_schema(catalog, name);
+            if name == "remember" {
+                // Keep the closed reason and recovery metadata. Only the
+                // schema can supply a more specific public message.
+                let mut result = crate::services::assistant_account_tools::memory_error_result_for(
+                    error.explain(args, None), Some(chat), &state.config.frontend_url,
+                );
+                if let Some(message) = offered.as_ref().and_then(|spec|
+                    assistant_team_tools::argument_message("Invalid memory arguments", args, spec)
+                ) {
+                    result.value["message"] = message.into();
+                }
+                return Ok((result.value, true));
+            }
+            return Err(error.explain(args, offered.as_ref()));
         }
         let recovery = if name == "remember" && args.get("recovery").is_some() {
             let Some(part) = memory_recovery::part(args) else {
@@ -5263,6 +5278,8 @@ pub struct SettingsResponse {
     max_group_handoffs_limit: i32,
     max_group_handoffs_per_hour_limit: i32,
     specialist_access_requests: crate::models::assistant_settings::SpecialistAccessRequests,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_ask_chat: Option<bool>,
     notifications: crate::models::assistant_settings::NotificationPreferences,
 }
 impl SettingsResponse {
@@ -5273,10 +5290,14 @@ impl SettingsResponse {
     ) -> AppResult<Self> {
         let eligible =
             crate::services::assistant_system_skills_service::enabled(db, person).await?;
-        Ok(Self::new(row, eligible))
+        Ok(Self::new(row, eligible, false))
     }
 
-    fn new(row: crate::models::assistant_settings::AssistantSettings, eligible: bool) -> Self {
+    fn new(
+        row: crate::models::assistant_settings::AssistantSettings,
+        eligible: bool,
+        notices: bool,
+    ) -> Self {
         Self {
             voice: row.voice.map(Into::into),
             max_auto_continuations: row.max_auto_continuations,
@@ -5304,6 +5325,7 @@ impl SettingsResponse {
             max_group_handoffs_per_hour_limit:
                 crate::models::assistant_settings::MAX_GROUP_HANDOFFS_PER_HOUR_LIMIT,
             specialist_access_requests: row.specialist_access_requests,
+            workspace_ask_chat: notices.then_some(row.workspace_ask_chat),
             notifications: row.notifications,
             system_skills_for_specialists: eligible.then_some(row.system_skills_for_specialists),
         }
@@ -5395,6 +5417,7 @@ pub async fn get_settings(
     Ok(Json(SettingsResponse::new(
         settings::get(&state.db, &owner).await?,
         eligible,
+        crate::services::guild::notices::ready(&state).await?,
     )))
 }
 
@@ -5422,6 +5445,7 @@ pub struct SettingsRequest {
     specialist_access_requests: Option<crate::models::assistant_settings::SpecialistAccessRequests>,
     #[serde(default)]
     notifications: Option<crate::models::assistant_settings::NotificationPreferences>,
+    workspace_ask_chat: Option<bool>,
 }
 
 pub async fn update_settings(
@@ -5434,6 +5458,10 @@ pub async fn update_settings(
     engine::require_enabled(&state.db, &owner).await?;
     let system_skills_enabled =
         crate::services::assistant_system_skills_service::enabled(&state.db, &owner).await?;
+    let notices = crate::services::guild::notices::ready(&state).await?;
+    if body.workspace_ask_chat.is_some() && !notices {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
     if body.system_skills_for_specialists.is_some() && !system_skills_enabled {
         return Err(AppError::Forbidden(
             "System skills are not enabled for this rollout".into(),
@@ -5463,6 +5491,7 @@ pub async fn update_settings(
             max_group_handoffs_per_hour: body.max_group_handoffs_per_hour,
             specialist_access_requests: body.specialist_access_requests,
             notifications: body.notifications,
+            workspace_ask_chat: body.workspace_ask_chat,
             system_skills_for_specialists: body.system_skills_for_specialists,
         },
     )
@@ -5476,7 +5505,11 @@ pub async fn update_settings(
         Some(after.access_mode),
     )
     .await;
-    Ok(Json(SettingsResponse::new(after, system_skills_enabled)))
+    Ok(Json(SettingsResponse::new(
+        after,
+        system_skills_enabled,
+        notices,
+    )))
 }
 
 /// How often NyxID resolves watches and retries deferred wake-ups.
@@ -5581,7 +5614,10 @@ pub fn spawn_sweeps(state: AppState) {
     spawn_completion_handoff_sweep(state.clone());
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
-    crate::services::assistant_notification_service::spawn_worker(state.clone());
+    crate::services::assistant_notification_service::spawn_worker(
+        state.clone(),
+        &super::nyxbot::chats::WorkspacePosts,
+    );
     crate::services::nyxbot_gateway_release_service::spawn_worker(
         state.clone(),
         &super::nyxbot::GatewayConnection,

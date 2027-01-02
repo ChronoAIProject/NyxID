@@ -295,9 +295,10 @@ async fn applies_exact_exposure_once_across_epochs_and_corrections() {
         super::super::super::webhook::apply_balance(&db, &snapshot, partial_provider_balance, None)
             .await
             .unwrap()
-            .is_none()
+            .is_some()
     );
     let held = read_wallet().await;
+    assert_eq!(held.pending_lago_debits.pico(), -4_000_000);
     assert_eq!(
         held.available_credits().unwrap(),
         persisted.available_credits().unwrap()

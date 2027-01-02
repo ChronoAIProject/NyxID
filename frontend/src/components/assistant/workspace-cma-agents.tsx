@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { workspaceRead } from "@/hooks/workspace-read";
+import { useState, type ComponentProps } from "react";
 import { useInfiniteQuery, useMutation } from "@tanstack/react-query";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
@@ -11,8 +12,14 @@ import { accountKey, guard, type Board } from "@/hooks/use-assistant-workspaces"
 import { useFeature } from "@/hooks/use-feature-flag";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { assistantJson } from "@/lib/assistant/assistant-http";
+import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { CmaTerms } from "./workspace-cma-agent-terms";
+import { useCreation } from "./workspace-cma-creation";
+import { NewCmaAgent } from "./workspace-cma-agent-form";
 import { date, result, actions, connectionNotice, feedback, when, knownLink, ending } from "./workspace-cma-link";
+
+export { CmaTerms };
 
 const path = "/assistant/nyxagent/workspaces/cma-agents";
 const row = result.extend({
@@ -30,7 +37,9 @@ const page = z.object({
 const connected = z.object({ ok: z.literal(true) });
 type Agent = z.infer<typeof row>;
 type Action = "link" | "renew" | "stop" | "unlink";
-type Props = { board: Board; name: string; stopped: boolean };
+type Props = { board: Board; name: string; stopped: boolean; hideTrigger?: boolean };
+// A page that moves its button keeps the dialog in one place and opens it from there.
+type Control = { open: boolean; onOpenChange: (open: boolean) => void };
 
 function renewalNotice(grant: NonNullable<Agent["grant"]>) {
   return t("Permission ends {{date}}. You can renew after it ends or after you choose Stop taking work. Stopping interrupts ongoing work.", { date: when(grant.expires_at) });
@@ -70,22 +79,6 @@ function status(agent: Agent) {
   return t("May start work until {{date}}", { date: when(grant.expires_at) });
 }
 
-export function CmaTerms({ preset, connects }: { preset: Agent["preset"]; connects?: boolean }) {
-  return <>
-    <div className="space-y-1">
-      <p>{preset === "guarded" ? t("Guarded · Starts read-only and asks when an action needs more.")
-        : preset === "autonomous" ? t("Full access · Never asks.") : t("CMA hasn’t reported this agent’s rules.")}</p>
-      <p className="type-secondary text-text-secondary">{t("Change these rules in the agent’s settings in CMA. Auto and Ask every time aren’t available for CMA agents.")}</p>
-    </div>
-    {connects && <p>{t("Confirming also connects CMA to this workspace.")}</p>}
-    <p>{t("Only you can give this agent work.")}</p>
-    <div className="space-y-2 rounded-xl border border-line p-3">
-      <p>{t("Earlier chats with this agent can influence its work. Later chats can see it. Consider using a separate agent.")}</p>
-      <p>{t("People in this workspace can read the agent’s final answers.")}</p>
-    </div>
-  </>;
-}
-
 function Review({ agent, now, action, send, pending, back, connects }: {
   connects: boolean;
   agent: Agent; now: string; action: Action; send: (body: object) => void; pending: boolean; back: () => void;
@@ -116,7 +109,7 @@ function Review({ agent, now, action, send, pending, back, connects }: {
             onCheckedChange={value => setValue("accept", value === true)} />
           <span>{t("Use these rules in this workspace.")}</span>
         </Label>
-      </> : <p>{action === "unlink" ? t("Unlinking stops current work and removes this agent from the workspace.")
+      </> : <p>{action === "unlink" ? t("Unlinking stops current work and removes the link to this workspace. The agent stays in CMA.")
         : t("This stops current work. The agent stays linked until you unlink it.")}</p>}
     <div className="flex flex-wrap justify-end gap-2">
       <Button type="button" variant="secondary" disabled={pending} onClick={back}>{t("Back")}</Button>
@@ -135,7 +128,7 @@ function Inventory({ board, stopped }: Props) {
     queryFn: async ({ signal, pageParam }) => {
       const params = new URLSearchParams({ workspace: board.workspace });
       if (pageParam) params.set("cursor", pageParam);
-      const data = await assistantJson(path + "?" + params, { signal, authorityGuard, reportErrors: false });
+      const data = await workspaceRead(() => assistantJson(path + "?" + params, { signal, authorityGuard, reportErrors: false }), signal);
       return page.parse(data);
     },
     getNextPageParam: (last, _pages, _current, previous) =>
@@ -204,18 +197,43 @@ function Inventory({ board, stopped }: Props) {
   </div>;
 }
 
-export function WorkspaceCmaAgents(props: Props) {
+export function CmaAgentsButton(props: ComponentProps<typeof Button>) {
+  return <Button className="mb-3" variant="secondary" size="sm" {...props}>{t("CMA agent")}</Button>;
+}
+
+export function WorkspaceCmaAgents(props: Props & { control?: Control }) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
-  const [open, setOpen] = useState(false);
+  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   if (!enabled) return null;
-  return <Dialog open={open} onOpenChange={setOpen}>
-    <DialogTrigger asChild><Button className="mb-3" variant="secondary" size="sm">{t("CMA agent")}</Button></DialogTrigger>
-    <DialogContent>
+  const { board } = props;
+  return <CmaDialog key={JSON.stringify([accountKey(board), board.workspace])} {...props}
+    create={setup && engine && !props.stopped} />;
+}
+
+function CmaDialog({ create, hideTrigger, control, ...props }: Props & { create: boolean; control?: Control }) {
+  const [own, setOwn] = useState(false);
+  const open = control?.open ?? own;
+  const setOpen = control?.onOpenChange ?? setOwn;
+  const creation = useCreation(props.board);
+  return <Dialog open={open} onOpenChange={next => {
+    // Also on close: a page that opens the dialog by its own state does not pass here.
+    creation.reopen();
+    setOpen(next);
+  }}>
+    {!hideTrigger && !control && <DialogTrigger asChild><CmaAgentsButton /></DialogTrigger>}
+    <DialogContent onCloseAutoFocus={event => {
+      if (!hideTrigger && !control) return;
+      event.preventDefault();
+      restorePanelFocus(document.querySelector<HTMLElement>("[data-workspace-cma], [data-workspace-share]"));
+    }}>
       <DialogHeader>
         <DialogTitle>{t("CMA agent")}</DialogTitle>
-        <DialogDescription className="[overflow-wrap:anywhere]"><bdi>{props.name}</bdi></DialogDescription>
+        <DialogDescription className="[overflow-wrap:anywhere]"><bdi>{creation.focus?.workspace_name ?? props.name}</bdi></DialogDescription>
       </DialogHeader>
-      {open && <Inventory {...props} />}
+      {open && (create ? <NewCmaAgent {...creation}>
+        <Inventory {...props} board={creation.focus ? { ...props.board, workspace: creation.focus.workspace } : props.board} />
+      </NewCmaAgent> : <Inventory {...props} />)}
     </DialogContent>
   </Dialog>;
 }

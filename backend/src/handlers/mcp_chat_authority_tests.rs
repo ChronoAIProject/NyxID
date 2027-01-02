@@ -22,6 +22,9 @@ mod everyday_tools;
 mod github;
 #[path = "mcp_retry_defensive_tests.rs"]
 mod retry_defensive;
+#[path = "mcp_search_detail_tests.rs"]
+mod search_detail;
+pub(super) use search_detail::signature_row;
 #[path = "mcp_skill_runtime_chain_tests.rs"]
 mod skill_runtime_chain;
 #[path = "mcp_skill_source_tests.rs"]
@@ -90,6 +93,150 @@ async fn call(f: &Fixture, auth: &McpAuthContext, name: &str, args: Value) -> Re
         json!({"tool_name": name, "arguments_json": args.to_string()}),
     )
     .await
+}
+
+#[tokio::test]
+async fn native_account_arguments_are_explained_directly_and_through_the_wrapper() {
+    let f = Box::pin(orchestrator_fixture("account_arguments")).await;
+    let auth = authenticate(&f).await;
+    let name = "nyxid__get_agent_key";
+    let direct = result(direct_call(&f, &auth, name, json!({})).await, true).await;
+    let wrapped = result(call(&f, &auth, name, json!({})).await, true).await;
+    assert_eq!(direct, wrapped);
+    assert_eq!(
+        direct["message"],
+        "Invalid account tool arguments: api_key_id: required"
+    );
+    let error = result(
+        call(
+            &f,
+            &auth,
+            "nyxid__update_agent_key",
+            json!({"api_key_id":"key", "rate_limit_burst":0}),
+        )
+        .await,
+        true,
+    )
+    .await;
+    assert_eq!(
+        error["message"],
+        "Invalid account tool arguments: rate_limit_burst: at least 1"
+    );
+}
+
+#[tokio::test]
+async fn native_result_reader_names_the_missing_part_only_for_a_live_chat() {
+    let f = boxed_chat_fixture("reader_arguments").await;
+    let mut auth = authenticate(&f).await;
+    for live in [true, false] {
+        auth.chat.as_mut().unwrap().turn_live = live;
+        let response =
+            retained_results::read(&f.state, &auth, &json!({"ref":"private"}), None).await;
+        let wire: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let message = wire["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(message.ends_with(": part: required"), live);
+        assert!(!message.contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn native_hidden_receipt_keeps_the_general_argument_message() {
+    let f = Box::pin(orchestrator_fixture("hidden_receipt")).await;
+    let auth = authenticate(&f).await;
+    let name = "nyxid__record_group_task_receipt";
+    for args in [
+        json!({"task_id":"task","text":"private"}),
+        json!({"task_id":"task","text":"private","action":"private"}),
+    ] {
+        let error = result(call(&f, &auth, name, args).await, true).await;
+        assert_eq!(error["message"], format!("Invalid arguments for {name}"));
+    }
+}
+
+#[tokio::test]
+async fn native_empty_arguments_follow_the_callers_discovery() {
+    use crate::services::channel_guest_access::personal_records;
+    use std::collections::BTreeSet;
+
+    let f = boxed_chat_fixture("native_empty_arguments").await;
+    let auth = authenticate(&f).await;
+    let mut request = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.into(),
+        id: Some(json!(1)),
+        method: "tools/list".into(),
+        params: None,
+    };
+    let list = Box::pin(handle_tools_list(&f.state, &auth, None, &request)).await;
+    let wire: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let offered = wire["result"]["tools"].as_array().unwrap();
+    let mut names: BTreeSet<_> = native_activity_names()
+        .iter()
+        .filter(|name| name.starts_with("nyxid__"))
+        .cloned()
+        .collect();
+    names.extend(
+        personal_records::tool_definitions()
+            .into_iter()
+            .map(|tool| tool.name),
+    );
+    let mut expected = BTreeSet::new();
+    for tool in offered {
+        let name = tool["name"].as_str().unwrap();
+        if name.starts_with("nyxid__") {
+            assert!(names.contains(name), "{name}");
+            if let Some([field]) = tool["inputSchema"]["required"]
+                .as_array()
+                .map(Vec::as_slice)
+            {
+                expected.insert((name.to_owned(), field.as_str().unwrap().to_owned()));
+            }
+        }
+    }
+    assert!(expected.contains(&("nyxid__get_agent_key".into(), "api_key_id".into())));
+    let mut diagnosed = BTreeSet::new();
+    request.method = "tools/call".into();
+    for name in names {
+        // Exercise the dispatcher without charging a whole catalog against
+        // the activity limit of a single turn.
+        request.params = Some(json!({"name":name,"arguments":{}}));
+        let response = Box::pin(dispatch_tools_call(
+            &f.state,
+            &auth,
+            None,
+            &request,
+            false,
+            crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+        ))
+        .await;
+        let wire: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let text = wire["result"]["content"][0]["text"].as_str().expect(&name);
+        let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        if name == "nyxid__remember" {
+            assert_eq!(value["details"]["reason"], "invalid_note");
+            assert_eq!(value["details"]["category"], "validation");
+        }
+        let message = value["message"].as_str().unwrap_or(text);
+        if let Some(prefix) = message.strip_suffix(": required") {
+            let field = prefix.rsplit(": ").next().unwrap();
+            diagnosed.insert((name, field.to_owned()));
+        }
+    }
+    assert_eq!(diagnosed, expected);
 }
 
 async fn webhook_policy(f: &Fixture, policy: crate::models::trigger_schedule::ConfirmationPolicy) {
@@ -2951,6 +3098,140 @@ async fn assistant_operation_scopes_native_input_rules_save_and_enforce_without_
         .unwrap();
     assert_eq!(unchanged.operation_scopes[&service], *saved_scope);
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_tweet_reads_media_on_the_granted_connection_after_sync() {
+    use crate::models::assistant_agent::AgentGrants;
+    use crate::services::{
+        agent_operation_scope_service as scopes, assistant_team_service as team,
+        catalog_spec_registry, catalog_spec_sync, service_endpoint_service::test_support,
+    };
+    use crate::test_utils;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, query_param},
+    };
+
+    let f = boxed_chat_fixture("post_readback").await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let mut catalog = test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "api-twitter".into();
+    catalog.base_url = server.uri();
+    catalog.requires_user_credential = true;
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let first = connected(db, &f.owner, "other", &other.uri()).await;
+    let selected = connected(db, &f.owner, "selected", &server.uri()).await;
+    db.collection::<bson::Document>("user_services")
+        .update_many(
+            doc! {"_id":{"$in":[first, &selected]}},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let mut previous = (*catalog_spec_registry::spec_for_slug("api-twitter").unwrap()).clone();
+    previous["paths"]["/tweets/{id}"]["get"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["name"] != "media.fields" && p["name"] != "post.fields");
+    let old_sync = || {
+        let inputs = catalog_spec_sync::destination_endpoint_inputs(&catalog, &previous).unwrap();
+        test_support::upsert_endpoints_additive(db, &catalog.id, inputs)
+    };
+    let read = old_sync()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|op| op.name == "get_tweet")
+        .unwrap();
+    test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    team::set_grants(
+        db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Add(AgentGrants {
+            service_ids: vec![selected.clone()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let selection = serde_json::from_value(json!({
+        "expected_revision":0, "endpoint_ids":[read.id]
+    }))
+    .unwrap();
+    scopes::set(db, &f.owner, &f.chat.agent_id, &selected, &selection, true)
+        .await
+        .unwrap();
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    let auth = authenticate(&f).await;
+    let services = load_all_services_for_meta_tools(&f.state, &auth)
+        .await
+        .unwrap();
+    let visible = services.iter().find(|s| s.service_id == selected).unwrap();
+    assert_eq!(visible.endpoints.len(), 1);
+    assert_eq!(visible.endpoints[0].endpoint_id, read.id);
+
+    let photo = json!({
+        "data":{"id":"42","author_id":"7","text":"Caption","attachments":{"media_keys":["3_9"]}},
+        "includes":{"media":[{"media_key":"3_9","type":"photo"}]}
+    });
+    let expected = nyxid_service_adapters::image_publication::ExpectedXPhotoPost {
+        post_id: "42",
+        author_id: "7",
+        text: "Caption",
+        media_key: "3_9",
+    };
+    let text = json!({"data":{"id":"43","author_id":"7","text":"Text only"}});
+    let partial = json!({"data":{"id":"44"},"errors":[{"title":"Unavailable"}]});
+    for (id, body) in [("42", photo), ("43", text), ("44", partial)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/tweets/{id}")))
+            .and(query_param("post.fields", "attachments,text,entities"))
+            .and(query_param(
+                "expansions",
+                "author_id,attachments.media_keys",
+            ))
+            .and(query_param("media.fields", "media_key,type"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let args = json!({
+            "id":id, "post.fields":"attachments,text,entities",
+            "expansions":"author_id,attachments.media_keys", "media.fields":"media_key,type"
+        });
+        let returned = result(call(&f, &auth, "selected__get_tweet", args).await, false).await;
+        assert_eq!(returned, body);
+        assert_eq!(expected.matches(200, &returned), id == "42");
+    }
+    Mock::given(method("GET"))
+        .and(path("/tweets/43"))
+        .and(query_param("tweet.fields", "author_id"))
+        .and(query_param("user.fields", "name"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":{"text":"Text only"}})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    for rollback in [false, true] {
+        if rollback {
+            old_sync().await.unwrap();
+        }
+        let args = json!({"id":"43","tweet.fields":"author_id","user.fields":"name"});
+        let returned = result(call(&f, &auth, "selected__get_tweet", args).await, false).await;
+        assert_eq!(returned["data"]["text"], "Text only");
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

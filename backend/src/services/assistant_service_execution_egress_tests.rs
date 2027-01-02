@@ -228,7 +228,7 @@ async fn actual_http_consent_ignores_correlation_drift_but_binds_account_and_ide
 
 #[tokio::test]
 async fn actual_proxy_and_mcp_delayed_exchange_revocation_prevents_operation_send() {
-    for mcp in [false, true] {
+    for (mcp, personal) in [(false, false), (true, false), (false, true), (true, true)] {
         for drift in ["stop", "replace"] {
             let mut f = orchestrator_fixture("final_send_exchange").await;
             mode(&f, AccessMode::Autopilot).await;
@@ -247,7 +247,12 @@ async fn actual_proxy_and_mcp_delayed_exchange_revocation_prevents_operation_sen
                 Arc::new(crate::billing_integration_tests::FakeLago::default()),
                 10,
             ));
-            let owner = org(&f).await;
+            // Exercise the direct-owner projection as well as organization access.
+            let owner = if personal {
+                f.owner.clone()
+            } else {
+                org(&f).await
+            };
             let catalog = catalog(&f).await;
             f.state
                 .db
@@ -406,7 +411,10 @@ async fn actual_proxy_and_mcp_delayed_exchange_revocation_prevents_operation_sen
             let result = tokio::time::timeout(std::time::Duration::from_secs(10), request)
                 .await
                 .unwrap();
-            assert!(result.is_err(), "mcp={mcp},drift={drift}: {result:?}");
+            assert!(
+                result.is_err(),
+                "mcp={mcp},personal={personal},drift={drift}: {result:?}"
+            );
             assert_eq!(effects.load(Ordering::SeqCst), 0);
             let failed = f
                 .state

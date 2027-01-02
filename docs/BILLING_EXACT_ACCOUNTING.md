@@ -42,6 +42,9 @@ an invalid metric cannot fall back to a free default.
 
 ## D2. Funding conservation and recovery
 
+The Billing page and charges use the application clock to select the current
+allowance period. Grant balances and expiry use database time.
+
 Reservation applies allowance quantities, computes the remaining exact cost,
 reserves grants in expiry order, then derives the wallet hold by subtraction.
 A fully grant-funded reservation passes with a prepaid wallet at zero.
@@ -62,6 +65,12 @@ historical rate is unavailable. Unreleased quantities that exhaust settlement
 retries are retried in a slow lane (at most 25 rows and five seconds per
 reconcile pass, one hour between attempts); the final quantity is preserved.
 Provider-delivery dead letters whose money settlement has completed are separate.
+[Raw Sandbox refusals](CMA_BILLING.md#ledger-and-provider-recovery) retain
+the original finalized meter and signed delivery. A full provider refresh
+replaces pending with the exact signed sum of unacknowledged raw wallet
+charges and refunds known to be local, including tax. Open or uncertain
+sends block publication. Recovery never repeats the grant split or usage
+settlement.
 
 Ordinary forwarding records the API process generation in its existing write.
 Fresh ordinary proxy, LLM gateway/provider, MCP and SSH-exec requests carry a
@@ -235,6 +244,12 @@ False means the included meters have finished funding, independent of Lago
 acknowledgement. It does not guarantee all turn activity has arrived or
 make historical rate estimates exact. An absent flag gives no settlement signal.
 
+The personal usage page includes signed Sandbox corrections on their posting
+day and sums them with earlier charges for the selected period. A negative
+funding source is shown as an amount without a percentage or bar width.
+An unpriced return makes the total unavailable because the known subtotal
+could exceed the eventual charge.
+
 Owner usage groups sum the same exact credit values as the billing rows.
 `credits` is the known subtotal and `unpriced_rows` counts detail rows with an
 unknown price. Model requests, input, cached input, output and tool calls use
@@ -253,6 +268,24 @@ An allocation remains one `CreditGrant` and one journal account. Optional disjoi
 Ordinary and durable public/pool/managed admission commit total/rule holds, allowance/wallet holds and all meter rows in the same transaction. Machine windows use their existing caller-owned lifecycle transaction. Reservation excludes an active resource operation; relevant operations are helped before admission, and contention fails closed rather than silently changing funding order. Existing frozen rates, public/managed dispatch gates, pool leases, machine finite/no-overdraft/evidence/reserved-only settlement and carry transactions remain authoritative.
 
 `revoke_requested_at` immediately fences new holds and unreserved extra usage. Existing holds and acquired durable locks finish. Finalization requires zero reservations and no resource lock, atomically captures exact remaining value as `terminal_amount`, and confirms the existing balanced `grant-revoked:{id}` journal movement once. Release, settlement and reconciliation retry it. Reclaim never debits another allocation or wallet. Expiry uses its own terminal movement and remains distinct from reclaim. Effective `held` includes unapplied extra lock commitments; raw `reserved` fields remain unchanged, including per-rule responses.
+
+The reclaim audit covers the allocation and all its transferred children.
+The first request for a consumed grant records a reclaim request when it sets
+the reclaim revision. A retry that finalizes a child also counts as a change.
+Only a successful call with no changes anywhere in the tree records
+`billing.credit_grant.reclaim_unchanged`. Immediate reclaim requires at least
+one active allocation in the tree and rejects a repeat once none remain.
+
+Sandbox corrections reverse the original consumption. A return that the original allocation can no longer accept goes to the corresponding write-off account. Its wallet share is calculated separately.
+
+The grant response reports exact net consumption in `used`. A return to an
+open allocation increases `remaining`. A return to a closed allocation adds
+to `written_off_returns` in the same transaction as the write-off. This
+counter defaults to zero and leaves the original `terminal_amount` intact
+for recovery. Net consumption is the issued amount less remaining credit,
+transfers out, the original terminal movement and returns sent to write-off.
+The table uses the previous balance calculation only for older responses
+without `used`.
 
 Resource lock acquisition checks durable operation history and writes the usage row under its immutable invocation claim in the same transaction. Takeover drains locks for the usage, including exhausted resources, before recomputing coverage. Allowance and grant coverage comes from recorded histories, so a competing consumer reducing an extra operation cannot reduce wallet funding incorrectly. New admissions cannot create a hold without recoverable usage intent. Dropping the last request owner before forwarding releases its hold immediately;
 the abandonment sweep remains the backstop. Never-forwarded cancellation and abandonment commit the terminal meter transition and exact tax-inclusive wallet hold release in one transaction; benefit release then resumes through its existing operation locks and history. Old binaries retain the separate-write release gap during rollout or rollback. The account runner also compares reservation counters with live meter holds; it returns a persistent, unlocked wallet excess after two unchanged scheduled observations as described below.
@@ -275,6 +308,37 @@ recovery waits do not consume settlement attempts or cause dead-letter status; e
 admission contention retains its existing retryable 409 response.
 
 Optional actor-scoped UUID submission keys freeze exact payloads and recipient/policy snapshots. Deterministic per-recipient IDs resume partial/concurrent retries without resetting spent, held or reclaimed state; a changed payload conflicts. Schedule periods preserve their existing deterministic identities, recipient cutoffs and frozen policies; every issuance gets fresh counters. Sparse pause/note edits do not re-resolve unchanged rules after catalog retirement.
+
+### Credit offers
+
+The offer and person determine one permanent claim ID, also the grant ID.
+A transaction fences the active personal account against erasure, verifies
+email and eligibility, stores the claim, restricted or unrestricted grant
+and audit intent, then increments the offer count only if the active version,
+time window and available places still match. A conflict retries the whole
+transaction with fresh time. Receipt lookups and the accompanying offer reads
+use majority read concern on the primary, including after an uncertain commit.
+If the first receipt lookup misses, the signed-in detail route checks again
+after it reads the offer. If the second lookup finds a receipt, the route
+reads the published offer again so the response shows the amount granted
+even if an edit preceded the claim.
+
+The database clock governs offer views, activation, edits, claims and
+automatic closure. Claims open at `starts_at` and close at `ends_at`.
+The transaction uses the database time from the offer read for `claimed_at`,
+grant creation and any expiry measured in days. The counter update checks
+the window again at write time. Grant balances, new grant reservations and
+unreserved grant charges at settlement use MongoDB time. Each expiry sweep reads
+the database clock once for all its batches. Existing holds can settle
+after expiry. Expiry and revocation never return places.
+Amount and expiry edits require a zero count at write time. Reducing
+capacity checks the current count.
+
+The offer ID identifies the grant batch. The grant carries no schedule
+origin or organization transfer permission. After commit, issuance uses the
+normal deduplicated grant journal event. A missing ledger marker leaves
+the grant pending and unavailable to holds until journal recovery. Disabling
+claims leaves existing receipts, balances and grant recovery intact.
 
 ### Recipient credit schedules
 
@@ -353,8 +417,10 @@ Dedupe keys, charge IDs and v1 canonical bytes remain unchanged.
 
 The admin Grant credits report reads immutable issuance and consumption in the
 same bounded UTC window. Exact v2 `grant_issued` takes the credit posting to
-`platform:promotions`; `grant_consumed` takes the credit posting to
-`grant:{reference_id}`. Summing both balanced legs doubles the movement. Legacy
+`platform:promotions`. For `grant_consumed`, count credits to
+`grant:{reference_id}` as usage and subtract debits to that account as returns.
+Totals and account, service and UTC day breakdowns include each return on
+its posting date and can be negative. Count only the grant leg. Legacy
 events use micros when present, otherwise whole credits. Period consumption can
 exceed period issuance because older grants remain spendable. Financial owner
 IDs separate person and organization accounts; service slugs exist on consumption
@@ -555,8 +621,20 @@ for diagnosis. Cohorts persist so later usage at the same rate can spend residue
 Only wallet-funded quantities go to Lago or drift comparison.
 
 Provider JSON decimal tokens are preserved before floating-point conversion.
-Webhook, reconciliation and expiry share one effective-balance calculation:
-settled balance less exact accrued, uninvoiced usage. Invalid accrued usage fails
+Webhook, reconciliation and expiry subtract exact accrued, uninvoiced usage
+from the provider balance. Prefer `credits_balance` on an active wallet with
+the requested external customer ID and a nonempty Lago ID matching the local
+binding when present. Only that same wallet can supply `consumed_credits`
+for a Sandbox confirmation pair.
+
+If the strict read fails, ordinary billing uses its existing balance reader
+on the same response. It skips terminated wallets and accepts the existing
+balance aliases. A fallback balance or missing consumption supplies no pair.
+Positive credit in good standing can release a restriction without a pair.
+On wallets with raw Sandbox history, an explicit provider wallet or external
+customer mismatch prevents both publication and release. Missing identity
+or consumption alone supplies no evidence of a mismatch.
+An unreadable balance or invalid accrued usage fails
 closed. A refresh blocked by a money lock creates a durable request and returns
 `wallet_refresh_deferred`, never `ignored`. A one-second worker fetches a fresh
 provider snapshot, commits it and deletes only the request token it serviced.
@@ -565,12 +643,39 @@ so the newer request can run on the next tick; a successor's lease is preserved.
 
 Wallet `snapshot_generation` orders provider balance reads against local publication
 and invalidation. It advances on publication, a balance webhook before its provider
-read, and the first wallet-backed usage acknowledgement. A rejected read changes
-no balance or ledger entry: webhook/reconcile callers request a fresh read, the
-deferred worker retains its existing request, and expiry retries from its stored
+read, and the first wallet-backed usage acknowledgement. Raw Sandbox booking,
+the start of each send and definite refusal also advance the generation in
+their respective transactions. Raw acknowledgement sets the wallet mark
+`raw_ack_pending_refresh` atomically. While set, partial reads cannot publish
+signed pending that still includes an acknowledged charge or refund.
+A full provider refresh replaces pending and clears the mark. Transfers and
+expiry leave the mark alone, even if they move `balance_synced_at`.
+
+A refund already counted by Lago can offset a local charge or reservation
+in signed pending. Before starting a purchased-credit expiry or dispatching
+a Stripe credit reversal, wallets with raw history queue a refresh and
+defer the void while the mark is set or a raw send is open or uncertain.
+On these wallets both claims compare the generation used for the decision.
+For a reversal, reservations must be zero and pending must equal the signed
+total of [local raw rows](CMA_BILLING.md#ledger-and-provider-recovery).
+Protect current provider usage plus the positive local charges, rounding
+up once to cents. Every void dispatch, including a retry, compares pending
+and advances the generation in the transaction that marks the order.
+The pending decision and payment hold allow a full balance refresh.
+A purchased-credit expiry protects the same positive local charges, next
+to other pending usage, reservations and outgoing transfers. A local refund
+doesn't lower that amount until the provider has counted it.
+For wallets without raw history, reversal dispatch still requires zero
+pending and updates only the order. Already claimed expiry, reversal
+recovery and cancellation keep their original operation identities.
+
+A rejected read changes no balance or ledger entry. Webhook and reconcile
+callers request a fresh read, the deferred worker retains its existing request,
+and expiry retries from its stored
 operation/receipt without creating a refresh request. Old binaries ignore the
 field; their balance writes and acknowledgements are not fenced. Ordering is
-complete only once every replica runs this release; rollback needs no data change.
+complete only once every replica runs this release. For raw Sandbox wallets,
+follow the [rollback preflight](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Purchased credits expire independently after 365 days. The Lago void boundary
 floors at five decimal places. Residue remains spendable in the provider purchase
@@ -786,7 +891,11 @@ promise a dedicated first-party quota or more than 60 observations per owner
 per hour.
 
 An observation that reaches entitlement validation makes an uncached Lago
-entitlement GET, as the real reservation gate does. No provider mutation is
+entitlement GET. Reservation admission can share a concurrent provider read
+for the same owner and subscription on one Lago client only when both
+arrive before the read starts. Arrivals during a read wait for the next one. Later admissions
+require a live response, including a matching ETag on a conditional 304.
+Provider errors never authorize spending. No provider mutation is
 performed. Provider failures and the ten-second observation timeout return
 `temporarily_unverifiable`. The shared limiter has a separate two-second
 timeout and fails closed before funding reads.
@@ -1079,7 +1188,11 @@ model-report DTO.
 `UsageFunding.wallet_funded` and `total_charge` remain exact **pre-tax** funding
 amounts. Newly admitted rows set `tax_accounting` and retain an optional applied
 Lago rate snapshot. Only a nonzero wallet share requires a fresh tax profile;
-benefits remain untaxed. A benefit-only estimate that spills into wallet funding
+benefits remain untaxed. Ordinary layers lazily share the profile within one
+funding transaction attempt. Each layer still checks freshness and selects its
+own metric and rounding. Each Sandbox component uses a separate profile read.
+Retries reload the profile and country certification
+retains its per-layer checks. A benefit-only estimate that spills into wallet funding
 at settlement uses the latest verified stored profile regardless of age, since
 upstream work is complete; no verified profile leaves settlement retryable.
 This snapshot read occurs before the Lago carry transaction, which persists it

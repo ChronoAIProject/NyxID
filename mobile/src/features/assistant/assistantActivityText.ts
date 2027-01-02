@@ -113,6 +113,7 @@ const META: Readonly<Record<string, Forms>> = {
     "finish the connection",
   ],
   nyx__call_tool: ["Calling a tool", "Called a tool", "call a tool"],
+  nyx__run_code: ["Running a program", "Ran a program", "run a program"],
   nyx__ssh_exec: [
     "Running an SSH command",
     "Ran an SSH command",

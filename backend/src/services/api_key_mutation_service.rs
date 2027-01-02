@@ -171,6 +171,16 @@ pub async fn fence_child_consent_in_session(
     parent: &ApiKey,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    fence_issuance(db, parent, false, session).await
+}
+
+/// Renewal also accepts an expired source within the renewal window.
+pub(super) async fn fence_issuance(
+    db: &Database,
+    parent: &ApiKey,
+    allow_expired: bool,
+    session: &mut ClientSession,
+) -> AppResult<()> {
     if parent.state_version < 0 {
         return Err(AppError::Conflict("API key approval source changed".into()));
     }
@@ -183,6 +193,9 @@ pub async fn fence_child_consent_in_session(
             {"expires_at": {"$gt": bson::DateTime::now()}},
         ]}],
     };
+    if allow_expired {
+        filter.remove("$and");
+    }
     if parent.state_version == 0 {
         filter.insert(
             "$or",

@@ -828,6 +828,7 @@ pub(super) async fn read(
         let description_limit = if departments.is_some() { 2000 } else { 200 };
         let mut candidates = agents
             .iter()
+            .filter(|a| !assignment::runs_commands(&a.supports))
             .filter_map(|v| {
                 let reason = match view {
                     View::Agent(a) if v.id == a.creator => Some("This is the assigning agent."),
@@ -1395,7 +1396,7 @@ async fn describe(
     if items.iter().any(|w| {
         matches!(
             w.review,
-            ReviewPolicy::Reviewer { .. } | ReviewPolicy::Leader
+            ReviewPolicy::Reviewer { .. } | ReviewPolicy::Leader { .. }
         )
     }) {
         let recent = AskQuery {
@@ -1686,7 +1687,7 @@ pub(in crate::services::guild) fn work_rows(
     for w in items {
         let assigned = match &w.assignee {
             Some(Assignee::Agent(id)) => agent(team, id, owner, partial),
-            Some(Assignee::Department(id)) => {
+            Some(Assignee::Department { id, .. }) => {
                 let dept = team.and_then(|t| t.departments.iter().find(|d| d.id == *id));
                 *partial |= dept.is_none();
                 json!({"department":dept.map(|d|label(&d.name,80,partial))})

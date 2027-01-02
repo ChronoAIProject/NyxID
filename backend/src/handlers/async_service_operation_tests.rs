@@ -5098,6 +5098,24 @@ async fn async_capacity_and_stop_are_checked_before_submission() {
         watches::reserve(&a.f.state.db, &a.f.chat, service, endpoint).await,
         Err(crate::errors::AppError::Conflict(_))
     ));
+    // The direct call keeps its ordinary fallback. A program knows the
+    // watch reservation failed before submission and releases its change.
+    use crate::handlers::mcp_transport::service_tool_outcome_tests::programs_tests;
+    programs_tests::enable(&a.f).await;
+    set_access_mode(
+        &a.f,
+        crate::models::assistant_settings::AccessMode::Autopilot,
+    )
+    .await;
+    let key = programs_tests::chat_key(&a.f).await;
+    Box::pin(programs_tests::check_refusal(
+        &a.f,
+        &key,
+        "sandbox__submit_execution_handler",
+        json!({"Idempotency-Key":"request-1","script":"print('hello')","language":"python"}),
+        Some(("invalid_request", "conflict")),
+    ))
+    .await;
     engine::request_stop(&a.f.state.db, &a.f.owner, &a.f.row.id)
         .await
         .unwrap();

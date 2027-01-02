@@ -1,3 +1,4 @@
+import { workspaceRead } from "@/hooks/workspace-read";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
@@ -67,10 +68,11 @@ export function guard(scope: Session, listing = false) {
 async function request(scope: Session, path: string, signal?: AbortSignal, body?: unknown) {
   const listing = !body && path.startsWith("?conversation_id=");
   try {
-    return await assistantJson<unknown>(base + path, {
+    const send = () => assistantJson<unknown>(base + path, {
       signal, authorityGuard: () => guard(scope, listing), reportErrors: false,
       ...(body ? { method: "POST", body } : {}),
     });
+    return await (body ? send() : workspaceRead(send, signal));
   } catch (error) {
     // Keep untrusted response text and request data out of UI and diagnostics.
     guard(scope, listing);
@@ -185,7 +187,10 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
       const action = remove ? "remove" : stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
       const fields = resume ? { key_prefix: change.key_prefix }
-        : stop ? scope.review ? { draft_only: true } : {} : change;
+        : stop ? scope.review ? { draft_only: true } : {}
+        : "plan" in change && hire ? { ...change, plan: { ...change.plan, agents: change.plan.agents.map(a =>
+          a.kind === "workspace_agent" ? { ref: a.ref, kind: a.kind, id: a.id, job: a.job } : a) } }
+        : change;
       const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...fields });
       const next = parseCard(raw, card);
       const revised = action === "edit" || (resume && change.key_prefix !== undefined);

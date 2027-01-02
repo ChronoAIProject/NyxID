@@ -3,7 +3,8 @@ use crate::models::async_service_operation::AsyncServiceOperation;
 
 enum Projection<'a> {
     Execution,
-    ModelComparison(&'a acks::ChatAuthority),
+    Action(&'a acks::ChatAuthority),
+    ModelComparison(Option<&'a acks::ChatAuthority>),
     Workspace(Workspace<'a>),
 }
 
@@ -21,47 +22,108 @@ fn connection_projection<'a>(
     purpose: Projection<'a>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
-        let service =
-            crate::services::service_history::collection::<UserService>(db, "user_services")
-                .find_one(doc! {"_id": id, "is_active": true})
-                .await?
-                .ok_or_else(|| AppError::NotFound("Service connection unavailable".into()))?;
-        projection_for_service(db, service, api_key_id, purpose).await
+        let chat = match &purpose {
+            Projection::ModelComparison(Some(chat)) if chat.api_key_id == api_key_id => Some(*chat),
+            _ => None,
+        };
+        let (service, inputs) = current_connection(db, id, chat)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Service connection unavailable".into()))?;
+        projection_for_service(db, service, api_key_id, purpose, inputs).await
     })
 }
 
-/// Read only the inputs of one platform projection. The credential override,
-/// key expiry and chat checks still run afterwards against current rows.
+/// Catalog inputs for one projection. The platform comparison also reads
+/// the current key and thread in the same command. An override credential,
+/// when present, is still loaded separately.
 #[derive(serde::Deserialize)]
-struct ModelInputs {
+struct CatalogInputs {
     endpoint: UserEndpoint,
     catalog: Document,
     binding: Option<Document>,
     nodes: Vec<crate::models::node_service_binding::NodeServiceBinding>,
 }
 
-async fn model_inputs(
+pub(super) struct ComparisonInputs {
+    catalog: CatalogInputs,
+    actor: (ApiKey, Box<acks::BoundThread>),
+}
+
+#[derive(serde::Deserialize)]
+struct JoinedComparison {
+    service: UserService,
+    inputs: CatalogInputs,
+    actor: acks::ModelThread,
+}
+
+/// The result belongs only to this comparison. Join from the active connection
+/// and validate the exact thread as in the standalone reader. A missing join,
+/// oversized document or non-personal route falls back to the full readers.
+pub(super) async fn current_connection(
     db: &Database,
-    service: &UserService,
-    catalog: &str,
-    key: &str,
-) -> AppResult<Option<ModelInputs>> {
-    // Use indexed constant predicates. Keep the catalog isolated from the
-    // temporary fields, and never join a retained, inactive BYOK credential.
-    let pipeline = [
-        doc! {"$match":{"_id":catalog,"is_active":true}},
+    id: &str,
+    chat: Option<&acks::ChatAuthority>,
+) -> AppResult<Option<(UserService, Option<Box<ComparisonInputs>>)>> {
+    if let Some(chat) = chat.filter(|c| personal_reader(c)) {
+        let user = &chat.user_id;
+        let key = &chat.api_key_id;
+        let pipeline = [
+            doc! {"$match":{"_id":id,"is_active":true,"user_id":user,
+            "catalog_service_id":{"$type":"string"},"endpoint_id":{"$type":"string"},
+            "$or":[{"credential_binding":"platform"},{"credential_binding":null,"api_key_id":null,
+              "source":crate::models::user_service::AUTO_PROVISION_SOURCE}]}},
+            doc! {"$replaceWith":{"service":"$$ROOT"}},
+            doc! {"$lookup":{"from":"downstream_services","localField":"service.catalog_service_id",
+            "foreignField":"_id","let":{"ep":"$service.endpoint_id","cat":"$service.catalog_service_id"},
+            "pipeline":catalog_pipeline(user,id,key),"as":"inputs"}},
+            doc! {"$unwind":"$inputs"},
+            doc! {"$lookup":{"from":"assistant_agent_credentials",
+            "pipeline":acks::binding_pipeline(user,key),"as":"actor"}},
+            doc! {"$unwind":"$actor"},
+            doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16*1024*1024]}}},
+        ];
+        if let Some(row) = db
+            .collection::<Document>("user_services")
+            .aggregate(pipeline)
+            .with_type::<JoinedComparison>()
+            .await?
+            .try_next()
+            .await?
+            && row.service.user_id == *user
+            && crate::services::platform_key_service::binding(&row.service) == "platform"
+            && let Some(actor) = acks::validate_binding(db, user, key, row.actor).await?
+        {
+            return Ok(Some((
+                row.service,
+                Some(Box::new(ComparisonInputs {
+                    catalog: row.inputs,
+                    actor,
+                })),
+            )));
+        }
+    }
+    Ok(
+        crate::services::user_service_service::find_user_service_by_id(db, id)
+            .await?
+            .map(|s| (s, None)),
+    )
+}
+
+fn catalog_pipeline(user: &str, id: &str, key: &str) -> Vec<Document> {
+    vec![
+        doc! {"$match":{"is_active":true}},
         doc! {"$project":{"execution_dispatch_fence":0}},
         doc! {"$replaceWith":{"catalog":"$$ROOT"}},
         doc! {"$lookup":{"from":"user_endpoints","pipeline":[
-            {"$match":{"_id":&service.endpoint_id,"user_id":&service.user_id}}
+            {"$match":{"user_id":user,"$expr":{"$eq":["$_id","$$ep"]}}}
         ],"as":"endpoint"}},
         doc! {"$unwind":"$endpoint"},
         doc! {"$lookup":{"from":"agent_service_bindings","pipeline":[
-            {"$match":{"api_key_id":key,"user_service_id":&service.id}},
+            {"$match":{"api_key_id":key,"user_service_id":id}},
             {"$limit":1},{"$project":{"execution_dispatch_fence":0}}
         ],"as":"bindings"}},
         doc! {"$lookup":{"from":"node_service_bindings","pipeline":[
-            {"$match":{"user_id":&service.user_id,"service_id":catalog,"is_active":true}},
+            {"$match":{"user_id":user,"$expr":{"$eq":["$service_id","$$cat"]},"is_active":true}},
             {"$sort":{"priority":1}},{"$limit":65}
         ],"as":"nodes"}},
         doc! {"$project":{"catalog":1,"endpoint":1,"nodes":1,
@@ -70,11 +132,22 @@ async fn model_inputs(
         // Never hash a truncated route or return a document above BSON's limit.
         doc! {"$match":{"nodes.64":{"$exists":false},
         "$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16 * 1024 * 1024]}}},
-    ];
+    ]
+}
+
+async fn catalog_inputs(
+    db: &Database,
+    service: &UserService,
+    catalog: &str,
+    key: &str,
+) -> AppResult<Option<CatalogInputs>> {
+    let mut pipeline = catalog_pipeline(&service.user_id, &service.id, key);
+    pipeline[0] = doc! {"$match":{"_id":catalog,"is_active":true}};
     Ok(db
         .collection::<Document>("downstream_services")
         .aggregate(pipeline)
-        .with_type::<ModelInputs>()
+        .let_vars(doc! {"ep":{"$literal":&service.endpoint_id},"cat":{"$literal":catalog}})
+        .with_type::<CatalogInputs>()
         .await?
         .try_next()
         .await?)
@@ -85,8 +158,12 @@ fn projection_for_service<'a>(
     service: UserService,
     api_key_id: &'a str,
     purpose: Projection<'a>,
+    comparison: Option<Box<ComparisonInputs>>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
+        let (joined, actor_inputs) = comparison
+            .map(|v| (Some(v.catalog), Some(v.actor)))
+            .unwrap_or_default();
         let id = service.id.as_str();
         let endpoint = async {
             crate::services::service_history::collection::<UserEndpoint>(db, "user_endpoints")
@@ -99,21 +176,17 @@ fn projection_for_service<'a>(
         // platform route when it is subsequently deleted or rotated.
         let platform = crate::services::platform_key_service::binding(&service) == "platform";
         let credential = async {
-            Ok::<_, AppError>(
-                if let Some(key) = service.api_key_id.as_ref().filter(|_| !platform) {
-                    let key = db
-                        .collection::<UserApiKey>("user_api_keys")
-                        .find_one(doc! {"_id": key, "user_id": &service.user_id})
-                        .await?
-                        .ok_or_else(|| {
-                            AppError::NotFound("Service credential unavailable".into())
-                        })?;
-                    json!({"id": key.id, "owner": key.user_id, "epoch": key.credential_epoch,
+            Ok::<_, AppError>(if let Some(key) = active_user_key(&service) {
+                let key = db
+                    .collection::<UserApiKey>("user_api_keys")
+                    .find_one(doc! {"_id": key, "user_id": &service.user_id})
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Service credential unavailable".into()))?;
+                json!({"id": key.id, "owner": key.user_id, "epoch": key.credential_epoch,
             "provider": key.provider_config_id, "connection": key.connection_id, "source": key.credential_source})
-                } else {
-                    Value::Null
-                },
-            )
+            } else {
+                Value::Null
+            })
         };
         // Catalog updates, including destination/policy/publication/credential changes,
         // invalidate pending consent. Lazy OAuth refresh is intentionally absent.
@@ -151,32 +224,30 @@ fn projection_for_service<'a>(
                     .await
             }
         };
-        // Rebuild every binding from live rows. Only the override depends on
-        // another read here. Check the chat key and expiry after these reads.
-        let joined = if matches!(purpose, Projection::ModelComparison(_))
-            && platform
-            && let Some(catalog_id) = service.catalog_service_id.as_deref()
-        {
-            Box::pin(model_inputs(db, &service, catalog_id, api_key_id)).await?
-        } else {
-            None
+        // Read the active credential once, concurrently with the inputs
+        // that can be joined. An oversized route falls back to complete
+        // readers without reloading the credential or truncating the digest.
+        let inputs = async {
+            if !matches!(purpose, Projection::Workspace(_))
+                && let Some(catalog_id) = service.catalog_service_id.as_deref()
+                && let Some(rows) = match joined {
+                    Some(rows) => Some(rows),
+                    None => Box::pin(catalog_inputs(db, &service, catalog_id, api_key_id)).await?,
+                }
+            {
+                return Ok((
+                    rows.endpoint,
+                    rows.catalog,
+                    rows.binding,
+                    crate::services::node_routing_service::collect_ordered_node_ids(
+                        None, rows.nodes,
+                    ),
+                ));
+            }
+            tokio::try_join!(endpoint, catalog, agent_binding, configured_nodes)
         };
-        let (endpoint, credential, catalog, agent_binding, configured_nodes) = match joined {
-            Some(rows) => (
-                rows.endpoint,
-                Value::Null,
-                rows.catalog,
-                rows.binding,
-                crate::services::node_routing_service::collect_ordered_node_ids(None, rows.nodes),
-            ),
-            None => tokio::try_join!(
-                endpoint,
-                credential,
-                catalog,
-                agent_binding,
-                configured_nodes
-            )?,
-        };
+        let (credential, (endpoint, catalog, agent_binding, configured_nodes)) =
+            tokio::try_join!(credential, Box::pin(inputs))?;
         let override_key = if let Some(key) = agent_binding
             .as_ref()
             .and_then(|row| row.get_str("user_api_key_id").ok())
@@ -190,9 +261,16 @@ fn projection_for_service<'a>(
         // Select the reader before doing any speculative credential work.
         // The authenticated chat is only a hint. The join independently
         // checks ownership, key class, active state and thread identity.
-        let personal = if platform
-            && let Projection::ModelComparison(chat) = &purpose
+        let actor = match &purpose {
+            Projection::Action(chat) => Some(*chat),
+            Projection::ModelComparison(chat) if platform => *chat,
+            _ => None,
+        };
+        let personal = if actor_inputs.is_some() {
+            actor_inputs
+        } else if let Some(chat) = actor
             && personal_reader(chat)
+            && chat.api_key_id == api_key_id
             && service.user_id == chat.user_id
         {
             Box::pin(acks::model_binding_inputs(db, &service.user_id, api_key_id)).await?
@@ -209,6 +287,7 @@ fn projection_for_service<'a>(
                 None,
             ),
         };
+        crate::services::key_service::client_keys::require_current(db, &key).await?;
         if key.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }
@@ -332,6 +411,18 @@ pub(crate) async fn checkpoint_binding_matches(
     Ok(&digest(projection) == binding)
 }
 
+/// Both sides of credential resolution and the final direct-owner check
+/// use a new live key/thread snapshot. Action digests always include mode.
+pub(super) async fn action_binding(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+) -> AppResult<String> {
+    Ok(digest(
+        connection_projection(db, id, &chat.api_key_id, Projection::Action(chat)).await?,
+    ))
+}
+
 /// Preserve the persisted action/consent digest for rolling compatibility.
 pub fn connection_binding<'a>(
     db: &'a Database,
@@ -345,24 +436,96 @@ pub fn connection_binding<'a>(
     })
 }
 
+/// Bind the decision and validate any stored consent before asking for
+/// approval or recording a selection. No grant can supply its own authority.
+pub(super) async fn admission_bindings(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+    consent: &ModelConsent,
+    instruction_covered: bool,
+) -> AppResult<(String, String)> {
+    admission_projection(
+        db,
+        chat,
+        id,
+        consent,
+        instruction_covered,
+        Projection::Execution,
+    )
+    .await
+}
+
+/// The first model grant needs the confirmation mode. The action reader
+/// joins key and thread but, unlike comparison, preserves that mode.
+pub(super) async fn model_admission_bindings(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+    consent: &ModelConsent,
+) -> AppResult<(String, String)> {
+    admission_projection(db, chat, id, consent, false, Projection::Action(chat)).await
+}
+
+async fn admission_projection(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    id: &str,
+    consent: &ModelConsent,
+    instruction_covered: bool,
+    purpose: Projection<'_>,
+) -> AppResult<(String, String)> {
+    let workspace = chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some());
+    let projection = connection_projection(db, id, &chat.api_key_id, purpose).await?;
+    let binding = if let ModelConsent::Stored(expected) = consent {
+        let current = digest(projection.clone());
+        if current != *expected
+            && (is_shared_chat(chat) || !model_projection_matches(projection, &[expected]))
+        {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
+        // Raw inference never uses an organization instruction card.
+        current
+    } else if instruction_covered && !workspace {
+        return Ok((digest(projection.clone()), org_card_digest(projection)));
+    } else {
+        digest(projection)
+    };
+    let approval = if workspace {
+        workspace_connection(db, &chat.user_id, id)
+            .await?
+            .ok_or(AppError::AssistantTurnRequired)?
+    } else {
+        binding.clone()
+    };
+    Ok((binding, approval))
+}
+
+/// A resumed selection accepts either persisted card format. Both
+/// comparisons must use the same current credential generation.
+pub(super) async fn card_binding_matches(
+    db: &Database,
+    id: &str,
+    key: &str,
+    stored: &str,
+) -> AppResult<bool> {
+    let projection = connection_projection(db, id, key, Projection::Execution).await?;
+    Ok(stored == digest(projection.clone()) || stored == org_card_digest(projection))
+}
+
 /// Identity of an organization-instruction card. It omits only the access-mode
 /// preference, so a pending org card stays redeemable across a mode switch.
 /// Execution admissions keep the mode-sensitive `connection_binding`, so a
 /// mode change after admission still fences the action before egress.
-pub fn org_card_binding<'a>(
-    db: &'a Database,
-    id: &'a str,
-    api_key_id: &'a str,
-) -> futures::future::BoxFuture<'a, AppResult<String>> {
-    Box::pin(async move {
-        let mut projection =
-            connection_projection(db, id, api_key_id, Projection::Execution).await?;
-        if let Some(authority) = projection["authority"].as_object_mut() {
-            authority.remove("mode");
-            authority.insert("binding_version".into(), json!(2));
-        }
-        Ok(digest(projection))
-    })
+fn org_card_digest(mut projection: Value) -> String {
+    if let Some(authority) = projection["authority"].as_object_mut() {
+        authority.remove("mode");
+        authority.insert("binding_version".into(), json!(2));
+    }
+    digest(projection)
 }
 
 pub(super) fn personal_reader(chat: &acks::ChatAuthority) -> bool {
@@ -382,14 +545,23 @@ pub(super) async fn model_resolution_digest(
     db: &Database,
     id: &str,
     chat: &acks::ChatAuthority,
+    platform: bool,
 ) -> AppResult<String> {
-    let mut projection =
-        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
-    projection["authority"]["mode"] = json!("nyxmode");
+    // The resolved target only selects a reader. Both paths load the live binding.
+    let mut projection = connection_projection(
+        db,
+        id,
+        &chat.api_key_id,
+        Projection::ModelComparison(platform.then_some(chat)),
+    )
+    .await?;
+    if !is_shared_chat(chat) && projection.get("shared_policy").is_none() {
+        projection["authority"]["mode"] = json!("nyxmode");
+    }
     Ok(digest(projection))
 }
 
-/// Model consent is independent of the owner's action-confirmation mode. Compare
+/// Non-shared model consent is independent of confirmation mode. Compare
 /// legacy digests against the same live projection under the three known modes;
 /// every other authority field must still match. No approval or tool path uses this.
 pub(super) async fn model_bindings_match(
@@ -399,27 +571,40 @@ pub(super) async fn model_bindings_match(
     bindings: &[&str],
 ) -> AppResult<bool> {
     let projection =
-        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
+        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(None)).await?;
     Ok(model_projection_matches(projection, bindings))
 }
 
-pub(super) async fn personal_model_bindings_match(
+/// Direct owner access is local. The active row just loaded is also the
+/// first input of this revalidation's live projection.
+pub(super) async fn direct_binding_matches(
     db: &Database,
     service: UserService,
     chat: &acks::ChatAuthority,
+    model: bool,
+    inputs: Option<Box<ComparisonInputs>>,
     bindings: &[&str],
 ) -> AppResult<bool> {
-    let projection = projection_for_service(
-        db,
-        service,
-        &chat.api_key_id,
-        Projection::ModelComparison(chat),
-    )
-    .await?;
-    Ok(model_projection_matches(projection, bindings))
+    let purpose = if model {
+        Projection::ModelComparison(Some(chat))
+    } else {
+        Projection::Action(chat)
+    };
+    let projection = projection_for_service(db, service, &chat.api_key_id, purpose, inputs).await?;
+    Ok(if model {
+        model_projection_matches(projection, bindings)
+    } else {
+        bindings == [digest(projection).as_str()]
+    })
 }
 
 fn model_projection_matches(mut projection: Value, bindings: &[&str]) -> bool {
+    // The live policy is present only for shared credentials. Never accept
+    // a different confirmation mode for them, even on a later comparison.
+    if projection.get("shared_policy").is_some() {
+        let exact = digest(projection);
+        return bindings.iter().all(|binding| *binding == exact);
+    }
     let mut accepted = Vec::new();
     for mode in ["nyxmode", "autopilot", "ask_every_time"] {
         projection["authority"]["mode"] = json!(mode);

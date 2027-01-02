@@ -3,6 +3,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { SandboxBillingSettings } from "@/components/services/sandbox-billing-settings";
+import { SandboxUsagePolicies } from "@/components/services/sandbox-usage-policies";
 import { TokenPricePreview } from "@/components/admin-billing/token-price-preview";
 import { ToolManagerEditor } from "@/components/services/tool-manager-editor";
 import { canManageCatalog, canWriteTool } from "@/types/api";
@@ -1118,6 +1119,7 @@ function ServiceEditForm({ source }: { readonly source: DownstreamService }) {
           </form>
         </Form>
         {user?.is_admin && service.slug === "cma" && <SandboxBillingSettings key={serviceId} serviceId={serviceId} />}
+        {user?.is_admin && service.slug === "cma" && <SandboxUsagePolicies key={`policies-${serviceId}`} serviceId={serviceId} />}
         {user?.is_admin && <ServiceConcurrency key={serviceId} serviceId={serviceId} />}
       </div>
     </div>

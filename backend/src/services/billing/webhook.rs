@@ -1,4 +1,4 @@
-use super::lago_client::LagoApi;
+use super::lago_client::{LagoApi, WalletReading};
 use crate::errors::{AppError, AppResult};
 use crate::models::billing_wallet::{BillingWallet, COLLECTION_NAME as BILLING_WALLET};
 use crate::models::credits::Credits;
@@ -103,7 +103,7 @@ pub async fn handle_lago_webhook_event(
         } else {
             None
         };
-        let balance_credits = match provider_effective_balance(lago, &wallet).await {
+        let balance_credits = match provider_snapshot(lago, &wallet).await {
             Ok(balance) => balance,
             Err(error) => {
                 queue_refresh(db, &wallet.id, invoice_dedupe_key).await?;
@@ -213,15 +213,15 @@ fn is_lago_entitlement_event(event_type: &str) -> bool {
 pub async fn refresh_wallet_balance(
     db: &mongodb::Database,
     snapshot: &BillingWallet,
-    balance_credits: Credits,
+    balance_credits: impl Into<WalletReading>,
 ) -> AppResult<Option<WalletRefreshOutcome>> {
-    refresh_wallet_balance_with_receipt(db, snapshot, balance_credits, None).await
+    refresh_wallet_balance_with_receipt(db, snapshot, balance_credits.into(), None).await
 }
 
 async fn refresh_wallet_balance_with_receipt(
     db: &mongodb::Database,
     snapshot: &BillingWallet,
-    balance_credits: Credits,
+    balance_credits: WalletReading,
     invoice_dedupe_key: Option<String>,
 ) -> AppResult<Option<WalletRefreshOutcome>> {
     super::exact_migration::require_ready(db).await?;
@@ -232,15 +232,34 @@ async fn refresh_wallet_balance_with_receipt(
     Ok(outcome)
 }
 
-async fn queue_refresh(
+/// A periodic check must not move a queued top-up to the back of the queue
+/// or invalidate a refresh already in progress.
+pub(super) async fn ensure_refresh(db: &mongodb::Database, wallet_id: &str) -> AppResult<()> {
+    db.collection::<bson::Document>("billing_wallet_refresh_requests")
+        .update_one(
+            doc! {"_id":wallet_id},
+            doc! {"$setOnInsert":{
+                "requested_at":bson::DateTime::now(), "token":uuid::Uuid::new_v4().to_string(),
+            }},
+        )
+        .upsert(true)
+        .await?;
+    Ok(())
+}
+
+pub(super) fn refresh_request() -> bson::Document {
+    doc! { "$set": {
+        "requested_at": bson::DateTime::from_chrono(Utc::now()),
+        "token": uuid::Uuid::new_v4().to_string(),
+    } }
+}
+
+pub(super) async fn queue_refresh(
     db: &mongodb::Database,
     wallet_id: &str,
     invoice_dedupe_key: Option<String>,
 ) -> AppResult<()> {
-    let mut update = doc! { "$set": {
-        "requested_at": bson::DateTime::from_chrono(Utc::now()),
-        "token": uuid::Uuid::new_v4().to_string(),
-    } };
+    let mut update = refresh_request();
     if let Some(key) = invoice_dedupe_key {
         update.insert("$addToSet", doc! { "invoice_dedupe_keys": key });
     }
@@ -256,7 +275,16 @@ pub async fn provider_effective_balance(
     lago: &dyn LagoApi,
     wallet: &BillingWallet,
 ) -> AppResult<Credits> {
-    let balance = lago.wallet_balance_exact(&wallet.lago_customer_id).await?;
+    Ok(provider_snapshot(lago, wallet).await?.balance)
+}
+
+pub(super) async fn provider_snapshot(
+    lago: &dyn LagoApi,
+    wallet: &BillingWallet,
+) -> AppResult<WalletReading> {
+    let mut reading = lago
+        .wallet_reading(&wallet.lago_customer_id, wallet.lago_wallet_id.as_deref())
+        .await?;
     let accrued = match wallet.lago_subscription_id.as_deref() {
         Some(subscription) => {
             let usage = lago
@@ -266,7 +294,8 @@ pub async fn provider_effective_balance(
         }
         None => Credits::ZERO,
     };
-    Ok(balance.checked_sub(accrued)?)
+    reading.balance = reading.balance.checked_sub(accrued)?;
+    Ok(reading)
 }
 
 /// Durable deferred refreshes run every second, independently of the ordinary
@@ -355,7 +384,7 @@ pub(super) async fn service_refresh_requests(
             continue;
         };
         let result = async {
-            let balance = provider_effective_balance(lago, &wallet).await?;
+            let balance = provider_snapshot(lago, &wallet).await?;
             apply_balance(db, &wallet, balance, None).await
         }
         .await;
@@ -416,13 +445,15 @@ pub(super) async fn service_refresh_requests(
 pub(super) async fn apply_balance(
     db: &mongodb::Database,
     snapshot: &BillingWallet,
-    balance: Credits,
+    reading: impl Into<WalletReading>,
     expiry: Option<&crate::models::billing_wallet::PurchasedCreditExpiryOperation>,
 ) -> AppResult<Option<WalletRefreshOutcome>> {
+    let reading = reading.into();
     for attempt in 0..16 {
         let mut session = db.client().start_session().await?;
         let database = db.clone();
         let starting_snapshot = snapshot.clone();
+        let reading = reading.clone();
         let expiry_operation = expiry.cloned();
         let result = session
             .start_transaction()
@@ -436,7 +467,8 @@ pub(super) async fn apply_balance(
                 let db = &database;
                 let expiry = expiry_operation.as_ref();
                 let operation =
-                    apply_provider_snapshot(db, &starting_snapshot, balance, expiry, session).await;
+                    apply_provider_snapshot(db, &starting_snapshot, &reading, expiry, session)
+                        .await;
                 crate::services::api_key_mutation_service::transaction_result(operation)
             })
             .await;
@@ -566,10 +598,11 @@ fn find_string_by_keys(value: &Value, keys: &[&str]) -> Option<String> {
 async fn apply_provider_snapshot(
     db: &mongodb::Database,
     snapshot: &BillingWallet,
-    balance: Credits,
+    reading: &WalletReading,
     expiry: Option<&crate::models::billing_wallet::PurchasedCreditExpiryOperation>,
     session: &mut mongodb::ClientSession,
 ) -> AppResult<Option<WalletRefreshOutcome>> {
+    let balance = reading.balance;
     let wallet_id = &snapshot.id;
     let wallets = db.collection::<bson::Document>(BILLING_WALLET);
     let Some(wallet_document) = wallets
@@ -579,8 +612,14 @@ async fn apply_provider_snapshot(
     else {
         return Ok(None);
     };
+    use super::sandbox_usage::delivery;
+    let raw_ack = wallet_document.get_bool(delivery::ACK_PENDING_REFRESH) == Ok(true);
     let has_sandbox_application =
         wallet_document.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
+    if has_sandbox_application && reading.binding_mismatch {
+        return Ok(None);
+    }
+    let cma = super::sandbox_standing::Refresh::read(&wallet_document, has_sandbox_application);
     let wallet: BillingWallet = bson::from_document(wallet_document)
         .map_err(|_| AppError::Internal("Unable to decode wallet for refresh".into()))?;
     // Reservation/settlement counters may advance while Lago is read. Use the
@@ -592,6 +631,7 @@ async fn apply_provider_snapshot(
         || wallet.balance_synced_at.timestamp_millis()
             != snapshot.balance_synced_at.timestamp_millis()
         || wallet.lago_customer_id != snapshot.lago_customer_id
+        || wallet.lago_wallet_id != snapshot.lago_wallet_id
         || wallet.lago_subscription_id != snapshot.lago_subscription_id
         || wallet.pending_lago_debits < snapshot.pending_lago_debits
     {
@@ -608,34 +648,48 @@ async fn apply_provider_snapshot(
     } else if wallet.active_topup_expiry.is_some() {
         return Ok(None);
     }
+    let mut outstanding = doc! {
+        "billing_owner_id": &wallet.owner_id,
+        "status": "finalized",
+        "wallet_id": { "$ne": null },
+        "lago_acked": false,
+    };
+    if has_sandbox_application {
+        outstanding.insert("$nor", vec![delivery::resting(&wallet)]);
+    }
     let clear = db
         .collection::<bson::Document>(USAGE_METER)
-        .count_documents(doc! {
-            "billing_owner_id": &wallet.owner_id,
-            "status": "finalized",
-            "wallet_id": { "$ne": null },
-            "lago_acked": false,
-        })
+        .count_documents(outstanding)
         .session(&mut *session)
         .await?
         == 0;
-    // Provider current usage may already include one delivery while another
-    // is pending. Publishing that snapshot with the full local exposure would
-    // count the acknowledged debit twice. The ack and application transactions
-    // both bump snapshot_generation, so the next read starts after the drain.
-    if has_sandbox_application
-        && !super::sandbox_usage::delivery::can_publish_provider_balance(
-            db, session, &wallet, clear,
-        )
-        .await?
-    {
+    // A transfer can advance balance_synced_at without reconciling pending.
+    // Only a full provider snapshot settles an acknowledged raw row.
+    if !clear && raw_ack {
         return Ok(None);
     }
-    let pending = if clear {
+    let pending = if has_sandbox_application {
+        let Some(pending) = delivery::publishable_pending(db, session, &wallet, clear).await?
+        else {
+            return Ok(None);
+        };
+        pending
+    } else if clear {
         Credits::ZERO
     } else {
         wallet.pending_lago_debits
     };
+    let mut pair = reading.pair.as_ref().filter(|_| clear && expiry.is_none());
+    // Delivery already checked marked wallets. Ordinary refreshes can
+    // discard old evidence even when the fleet cannot install a new pair.
+    if !has_sandbox_application && cma.is_some() && pair.is_some() {
+        match super::sandbox_usage::fleet::require_raw_financial_fleet_in_session(db, session).await
+        {
+            Ok(()) => {}
+            Err(AppError::SecurityReadinessUnavailable) => pair = None,
+            Err(error) => return Err(error),
+        }
+    }
     let before = wallet
         .balance_credits
         .checked_sub(wallet.pending_lago_debits)?;
@@ -693,22 +747,36 @@ async fn apply_provider_snapshot(
         "balance_synced_at": now,
         "updated_at": now,
     };
+    if raw_ack && clear && expiry.is_none() {
+        set.insert(delivery::ACK_PENDING_REFRESH, false);
+    }
     if expiry.is_some() {
         set.insert("pending_topup_expiry_credits", Credits::ZERO);
         set.insert("active_topup_expiry.wallet_balance_applied", true);
         set.insert("active_topup_expiry.updated_at", now);
     }
+    let mut update = doc! { "$set": set, "$inc": { "snapshot_generation": 1_i64 } };
+    if let Some(cma) = cma {
+        let mut refreshed = wallet.clone();
+        refreshed.balance_credits = balance;
+        refreshed.balance_synced_at = now.to_chrono();
+        refreshed.pending_lago_debits = pending;
+        if expiry.is_some() {
+            refreshed.pending_topup_expiry_credits = Credits::ZERO;
+        }
+        cma.apply(db, session, &refreshed, pair, &mut update)
+            .await?;
+    }
     wallets
-        .update_one(
-            doc! { "_id": wallet_id },
-            doc! { "$set": set, "$inc": { "snapshot_generation": 1_i64 } },
-        )
+        .update_one(doc! { "_id": wallet_id }, update)
         .session(&mut *session)
         .await?;
     Ok(Some(WalletRefreshOutcome {
         owner_id: wallet.owner_id,
         balance_credits: balance,
-        pending_debits_cleared: clear && wallet.pending_lago_debits != Credits::ZERO,
+        pending_debits_cleared: clear
+            && pending == Credits::ZERO
+            && wallet.pending_lago_debits != Credits::ZERO,
     }))
 }
 
@@ -2242,7 +2310,7 @@ mod tests {
             super::refresh_wallet_balance_with_receipt(
                 &db,
                 &wallet,
-                Credits::from_whole(balance),
+                Credits::from_whole(balance).into(),
                 Some(format!("lago-invoice:{invoice}")),
             )
         };

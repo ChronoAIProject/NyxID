@@ -971,6 +971,30 @@ async fn next_sandbox(f: &Fixture) {
 }
 
 #[tokio::test]
+async fn repeated_proxy_refusals_still_audit_each_slot_release() {
+    let f = Fixture::new().await;
+    mount_problem(&f, 422, "invalid_json", "invalid_json").await;
+    for count in 1..=2 {
+        let (status, _) = proxy_create(&f, "original-key", UNCONFIRMED, true)
+            .await
+            .unwrap();
+        assert_eq!(status, 422);
+        let audits =
+            f.db.collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+        assert_eq!(
+            audits
+                .count_documents(
+                    doc! {"user_id":&f.owner,"event_type":"cma_sandbox_creation_refused"}
+                )
+                .await
+                .unwrap(),
+            count
+        );
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn cma_refusal_on_original_proxy_create_releases_before_next_request() {
     for &(status, slug, code) in KEYED_SANDBOX_REFUSALS.iter().chain(ATTEMPT_REFUSALS) {
         let f = Fixture::new().await;

@@ -127,6 +127,15 @@ or country policy in NyxID configuration.
 
 Reconciliation sweeps tax profiles before recovery and again after price
 synchronization. Each sweep selects up to 100 due wallets, oldest first.
+The second sweep uses spare capacity to refresh profiles up to one reconcile
+interval before expiry, capped at one third of the TTL. Failed early reads
+leave the verified value and inline retry policy intact. Admission still
+refreshes missing or expired data on demand and enforces the original TTL.
+Customer and subscription reads run concurrently and must agree on ownership.
+Within each sweep, verified billing entities are reused by code for at most
+20 seconds or one third of the TTL, whichever is shorter. A new plan epoch
+clears the batch. The client checks age again after both parallel reads and
+refetches expired entities within the existing deadline. Reuse preserves the original entity read time.
 After selection, it starts refreshes for up to 20 seconds and lets the current
 refresh finish. Allow for selection, the 20-second budget, and one final
 refresh with up to five seconds of Lago time plus its MongoDB work. The sweep
@@ -398,13 +407,13 @@ not copy meter documents, request/response bodies, error text, actor/key ids,
 names or email addresses. Runtime receipts retain the customer and subscription
 from existing verification; ordinary receipts retain the memoized wallet target.
 
-A prepared receipt has no expiry while
-it is unresolved; acknowledgement or rejection sets `resolved_at` and an
-`expires_at` exactly 100 days later, and the `expires_at` TTL index removes it.
-Repeated rejection preserves its original deadline; a later accepted delivery
-resolves as acknowledged with a new 100-day deadline.
+Prepared receipts and [unresolved raw Sandbox refusals](#raw-sandbox-delivery-recovery)
+have no expiry. Acknowledgement or ordinary rejection sets `resolved_at` and
+an `expires_at` exactly 100 days later. The TTL index removes expired receipts.
+Repeated ordinary rejection preserves its original deadline. A later accepted
+delivery resolves as acknowledged with a new 100-day deadline.
 At a steady rate of N acknowledged events per 30-day month, this retains about
-100N/30 (3.33N) acknowledged receipts, plus 100 days of rejected receipts and one
+100N/30 (3.33N) acknowledged receipts, plus 100 days of ordinary rejected receipts and one
 row per unresolved transaction, subject to normal TTL-monitor delay. Capture
 state has one document per distinct owner/customer/subscription, independent of
 event count. Owner erasure and org deletion retain both collections just as they
@@ -590,6 +599,43 @@ replaces the old reason and resumes the ordinary schedule; existing coverage
 waits still apply. Both versions read the unchanged observation schema and string
 reasons.
 
+### Raw Sandbox delivery recovery
+
+Admin → Integrity shows an Action for each unresolved category, with an
+example transaction ID and reason. Check again after resolving each example.
+The [delivery and wallet rules](CMA_BILLING.md#ledger-and-provider-recovery)
+apply to both regular queues and the separate retry step.
+
+1. Match the transaction ID to the frozen receipt and original subscription,
+   metric, signed quantity and usage second. Check the provider's event and
+   actual charge for that period. Record the evidence in the billing case.
+2. For `sandbox_delivery_unsent`, the meter is at least 15 minutes old and
+   has never been sent. Check that a worker is picking up rows, then verify
+   the original wallet, subscription, metric and pinned price. The age is
+   measured from creation, even on repeated pre-send failures.
+3. For `sandbox_delivery_retry`, restore the original provider configuration.
+   Check both raw switches, credentials, rate limits and fleet readiness.
+   HTTP 401, 403 and 429 close a raw attempt as refused. A row becomes due
+   after five minutes. The separate `sandbox_delivery_retry` step selects up
+   to ten due rows per minute, oldest first, across lease holders. Watch the
+   receipt and the next wallet refresh. A timeout or HTTP 408 keeps the send
+   open and on the transient schedule.
+4. For `sandbox_delivery_uncertain`, an earlier send lacked a definite answer
+   or a duplicate lacked transaction-specific proof, even on the first send.
+   Publication waits to prevent double counting. Check the exact event and
+   charge with Finance. A subsequent confirmed delivery resolves the alert.
+   Escalate conflicting evidence and any closed period for manual review.
+5. For `sandbox_delivery_closed` or any `closed_period` reason, automatic
+   delivery stops. Have Finance verify the invoice, credit notes and any
+   late posting. Record its decision on correcting or writing off the amount
+   and refer it to Billing. A definite refusal keeps the signed amount
+   pending locally. If an unanswered send preceded `closed_period`, Finance
+   checks the original transaction ID at the provider. Balance publication,
+   top-ups, purchased-credit expiry and Stripe reversals wait indefinitely.
+   There is no supported action to resolve this case yet. Nobody edits the
+   database by hand. Never force an acknowledgement, change the event date
+   or resubmit under a new ID.
+
 ## Billing inventories on Integrity
 
 `billing_hold_backlog` and `billing_stuck_requests` are read-only inventories.
@@ -688,7 +734,10 @@ error code and the pass continues with independent later steps. The caller still
 receives one failed-pass result listing failed steps. Integrity's
 `billing_reconcile_steps` diagnostic shows each step's consecutive failed passes
 and database-time first/last failure; a successful attempt clears that step,
-while a drain/configuration skip preserves it. Status publication uses the existing
+while a drain/configuration skip preserves it. The `credit_offers` step keeps
+its last failure while offers are disabled, readiness is missing or accounting
+cutover is pending. A successful expiry update clears it even if no offers
+are due. Status publication uses the existing
 fenced release of the `billing:reconcile` lease and adds no database commands.
 Holders that predate reconcile status retain the checkpoint and keep their earlier
 stop-on-error behavior. Counts cover passes observed by holders that publish status.
@@ -751,15 +800,61 @@ debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
 For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
 diagnostic and the provider error logs. Check active
 settlement, transfer or expiry operations and outstanding deliveries. For raw
-Sandbox wallets, also check `billing:sandbox-raw-finance-v2` in
+Sandbox wallets, also check `billing:sandbox-raw-finance-v5` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
 
+Wait for the [v5 fleet check](SECURITY_ROLLOUT_READINESS.md#reading-the-report)
+before selecting the first payer or publishing the first priced epoch. A fleet
+without any declaration needs `serving_ready=true` and separate server names.
+Once one server declares a roster or a drain, `ready=true` and `activated=true`
+are required. A server that sets only `SECURITY_ROLLOUT_DRAINED=true` keeps
+finance closed even with separate names, so check both
+`SECURITY_ROLLOUT_REPLICAS` and `SECURITY_ROLLOUT_DRAINED` on every server.
+The effective time must be at least ten minutes after v5 `active_since`. Keep
+debit off until then, and until the deployment shows v5 on every server. A v4
+activation cannot satisfy this check. Each delivery to the provider repeats it. Run the rollback preflight
+for every candidate without v5, including v4.
+
+Set the standing receiver only after raw debit is active on every server
+for the selected person, and clear it before the first server disables debit.
+Without an active debit a restriction would skip the wallet confirmation.
+No crossing is saved until the receiver is set. Clearing it automatically
+removes pending crossings and preserves restriction history.
+
+A v3 standing record alone passes the rollback preflight.
+After activation, even with debit off, the next observation can store
+a period for an existing restriction and block downgrade. Check the
+[CMA rollout and rollback rules](CMA_BILLING.md#rollout-and-remaining-launch-work).
+
+With raw debit enabled, the one-second pass shares the maintenance lease.
+It checks for a new crossing after settlement and sends up to 100 regular
+raw rows. Check `sandbox_application`, `sandbox_delivery` and the separate
+[refused delivery step](#raw-sandbox-delivery-recovery).
+A wallet with `raw_ack_pending_refresh` waits for a full provider refresh
+before another partial publication. Never clear this mark manually. On a
+wallet with raw history, the mark and open or uncertain sends also defer
+new purchased-credit expiry and Stripe reversal voids, including retries.
+The selected payer's 60-second recheck can wait for ordinary delivery on
+the next maintenance pass (300 seconds by default). Check the original
+provider wallet and external customer if refresh keeps deferring after
+delivery resolves. A pending `cma_crossing` means the producer gets 503
+until verification succeeds.
+Check the refresh queue, pending deliveries and the last full wallet sync.
+A partial refresh drops `cma_wallet_pair`. Never set it or clear a crossing
+by hand. See [confirmation and paused disk](CMA_BILLING.md#confirming-a-crossing).
+
 Raw Sandbox settlement attempts one unfinished fact per call, with up to 32
-calls per application pass. A large event or many persistent holds can consume
-this budget. Failed attempts still count and a partial event keeps its rotation
-hint across passes. A failure at the highest unfinished index backs off for
-five seconds. Requeued events yield to older due events as time advances.
+calls per application pass. First attempts have 16 reserved calls. Either queue
+can use spare capacity, with up to 16 retries each per producer namespace and
+per owner. Failed attempts count and a partial event keeps its rotation hint
+across passes. Retry waits start at five seconds and double up to five minutes.
+Progress or a different reason resets the wait. A temporary reservation or
+settlement lock follows this schedule without an alarm.
+Requeued events yield to older due events in their queue.
+If a selected receipt cannot be decoded, its attempt counts toward the pass
+and the worker reports a failure. The pass continues with other receipts.
+The next pass can select that receipt again.
 Each attempt rereads the event's application summaries, so larger events
 increase database reads. [Investigating held settlement](CMA_BILLING.md#investigating-held-settlement)
 

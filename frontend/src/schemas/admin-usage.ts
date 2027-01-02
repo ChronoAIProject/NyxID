@@ -2,12 +2,46 @@ import { creditsSchema } from "./credits";
 import { z } from "zod";
 import { BILLING_METRICS } from "./billing-metrics";
 
+export const ANALYTICS_MEASURES = [
+  "cost",
+  "requests",
+  "events",
+  "exact_cost_events",
+  "legacy_cost_events",
+  "unknown_cost_events",
+  "total_tokens",
+  "prompt_tokens",
+  "completion_tokens",
+  "cached_tokens",
+  "cache_creation_tokens",
+  "audio_input_tokens",
+  "audio_output_tokens",
+  "quantity",
+  "wallet_cost",
+  "grant_cost",
+  "allowance_cost",
+] as const;
+
+const countUnits = new Set<string>([
+  ...BILLING_METRICS.filter((metric) => !metric.startsWith("sandbox_")),
+  ...ANALYTICS_MEASURES.filter(
+    (measure) => measure !== "quantity" && !measure.endsWith("cost"),
+  ),
+]);
+export function isCountUnit(unit: string): boolean {
+  return countUnits.has(unit);
+}
+
 const count = z.number().int().nonnegative();
 export const usageStatsSchema = z.object({
   requests: count,
   events: count,
   // Keep future metrics: labels fall back to the raw metric string.
-  quantities: z.record(z.string(), count),
+  quantities: z.record(z.string(), z.number().int()).refine((quantities) =>
+    Object.entries(quantities).every(
+      ([unit, value]) => value >= 0 || !isCountUnit(unit),
+    ),
+  ),
   prompt_tokens: count,
   completion_tokens: count,
   cached_tokens: count,
@@ -20,11 +54,11 @@ export const usageStatsSchema = z.object({
   image_output_tokens: count.default(0),
   total_tokens: count,
   gross_cost: creditsSchema.nullable().optional(),
-  gross_cost_micros: count.nullable(),
+  gross_cost_micros: z.number().int().nullable(),
   wallet_cost: creditsSchema.nullable().optional(),
-  wallet_cost_micros: count.nullable(),
+  wallet_cost_micros: z.number().int().nullable(),
   grant_cost: creditsSchema.nullable().optional(),
-  grant_cost_micros: count.nullable(),
+  grant_cost_micros: z.number().int().nullable(),
   allowance_cost: creditsSchema.nullable().optional(),
   allowance_cost_micros: count.nullable(),
   exact_cost_events: count,

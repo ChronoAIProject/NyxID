@@ -17,8 +17,11 @@ pub mod admin_platform_credentials;
 pub mod admin_roles;
 pub mod admin_sa_connections;
 pub mod admin_sa_providers;
+pub(crate) mod admin_sandbox_policies;
 pub mod admin_sandbox_rates;
 pub mod admin_sandbox_settings;
+#[cfg(test)]
+mod admin_sandbox_usage_tests;
 pub mod admin_service_accounts;
 pub mod admin_upload_retention;
 pub mod admin_usage;
@@ -48,6 +51,9 @@ pub mod billing;
 pub mod billing_credit_schedules;
 pub mod billing_credits;
 pub mod billing_funding_links;
+pub mod billing_offers;
+#[cfg(test)]
+mod billing_offers_tests;
 pub mod billing_transfers;
 pub(crate) mod body_limit;
 pub mod brand_icons;

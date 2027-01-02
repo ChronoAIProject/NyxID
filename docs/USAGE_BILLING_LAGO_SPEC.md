@@ -496,7 +496,7 @@ gate(ctx):
   wallet = owner_resolver.resolve(actor, owner)                            # §6
   if wallet.suspended: return Deny(11307 WalletSuspended)
   # 1. ENTITLEMENT — always fail-closed (runs on metadata; no credential decryption needed)
-  ent = entitlements.is_entitled(wallet, ctx.service)        # Lago entitlements API, cached + webhook-invalidated
+  ent = entitlements.is_entitled(wallet, ctx.service)        # Lago entitlements API, always provider-validated
   if ent == Unknown (cold cache / Lago down) or NotEntitled: return Deny(11303 PlanEntitlementRequired)
   # 2. FUNDING — reserve-then-true-up
   est = rate_cache.estimate(ctx)                            # pessimistic; per-model max for tokens
@@ -505,6 +505,15 @@ gate(ctx):
   if wallet.has_payment_instrument and reservation.try_reserve_overdraft(wallet, est): return Allow
   return Deny(11300)
 ```
+
+The reservation gate batches waiting entitlement reads per Lago client,
+owner and subscription before sending a GET. Later arrivals wait for a new GET.
+Each caller has a single Lago HTTP timeout covering the queue and the provider
+response. A timeout fails that caller without blocking later callers or publishing
+an incomplete response. Up to 256 entries can retain a response of at most
+16 KiB with an ETag for conditional validation for 30 seconds. A 304 with exactly one valid matching ETag or a new successful response is required for each later read. Errors,
+empty results and no-store responses provide no reusable entry. Eligibility
+observations and sandbox authorization continue to use independent live GETs.
 
 Lago **unreachable**: entitlement fails closed; prepaid funding fails closed; card-backed funding
 fails open up to the cap (D4). `BillingProviderUnavailable` (11302) only when an operator forces
@@ -654,6 +663,14 @@ a crash after local commit is ready even if setup cleanup is still pending.
   NOT dead-letter).
 - `billable_metric_not_found` / subscription / closed-period (422) → `DeadLetter` + alert.
 - `429` → backoff + retry. `5xx`/timeout → retry; row stays `lago_acked=false`.
+
+[Raw Sandbox delivery recovery](CMA_BILLING.md#ledger-and-provider-recovery)
+treats HTTP 4xx responses other than 408 and duplicates as definite refusals,
+independently of ordinary retry classification. A 408 leaves the attempt open.
+Every raw duplicate requires transaction-specific evidence, including on
+the first send. Closed periods await review. Other refused rows leave both
+normal queues and become eligible for a separate ten-row batch every minute
+after five minutes.
 
 **Reconcile sweep** (`reconcile.rs`, spawned like the OAuth sweep `main.rs:732`):
 

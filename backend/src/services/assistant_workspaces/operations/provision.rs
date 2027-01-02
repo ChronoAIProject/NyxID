@@ -164,8 +164,15 @@ async fn collect(
         } else {
             answer?
         };
-        let page: Page<Value> = parse(&bytes)?;
-        if page.items.len() > PAGE_SIZE {
+        #[derive(Deserialize)]
+        struct ReadPage {
+            #[serde(default)]
+            partial: bool,
+            #[serde(flatten)]
+            page: Page<Value>,
+        }
+        let ReadPage { partial, page } = parse(&bytes)?;
+        if partial || page.items.len() > PAGE_SIZE {
             return Err(Error::Unavailable);
         }
         rows.extend(page.items);
@@ -286,6 +293,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
         return Err(Error::Unavailable);
     }
     let mut input = CreateWorkspace {
+        questions_to_people: None,
         external_id: external,
         owner: owner(w),
         name: w.plan.name.clone(),
@@ -601,7 +609,11 @@ fn limits(w: &Work<'_>, place: &Value) -> Result<()> {
     )
 }
 
-fn cma_registration<'a>(rows: &'a [Value], member: &MemberId, share: &str) -> Result<&'a Value> {
+pub(super) fn cma_registration<'a>(
+    rows: &'a [Value],
+    member: &MemberId,
+    share: &str,
+) -> Result<&'a Value> {
     let owner = json!(AgentOwner::Member(member.clone()));
     let mut matches = rows
         .iter()
@@ -644,22 +656,33 @@ async fn workers(
             .iter()
             .find(|v| v["id"] == agent)
             .ok_or(Error::Changed)?;
-        require(
-            row["state"] == "active"
-                && row["enabled"] == true
-                && (if w.payload["resolved"]["agents"][i]["organization"].is_object() {
-                    row["access"] == w.payload["resolved"]["agents"][i]["access"]
-                        && row["owner"] == json!(AgentOwner::Workspace)
-                } else {
-                    row["access"] == json!(w.plan.agents[i].access.unwrap_or_default())
-                        && row["owner"] == json!(AgentOwner::Member(member.clone()))
-                }),
-        )?;
+        let workspace_agent = result(w.run, "workspace_agent", index).is_some();
+        if workspace_agent {
+            require(
+                hire::agent_pin(row, agent)?
+                    == w.payload["resolved"]["membership"]["workspace_agent"],
+            )?;
+        } else {
+            require(
+                row["state"] == "active"
+                    && row["enabled"] == true
+                    && (if w.payload["resolved"]["agents"][i]["organization"].is_object() {
+                        row["access"] == w.payload["resolved"]["agents"][i]["access"]
+                            && row["owner"] == json!(AgentOwner::Workspace)
+                    } else {
+                        row["access"] == json!(w.plan.agents[i].access.unwrap_or_default())
+                            && row["owner"] == json!(AgentOwner::Member(member.clone()))
+                    }),
+            )?;
+        }
         if check_start {
             let start: MayStart = id(&row["may_start"]).map_err(|_| Error::Conflict)?;
             if !crate::services::guild::assignment::allows_start(&start) {
                 return Err(Error::Conflict);
             }
+        }
+        if workspace_agent {
+            continue;
         }
         if let Some(share) = result(w.run, "cma_permission", index) {
             require(cma_registration(&rows, member, share)?["id"] == agent)?;
@@ -759,6 +782,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         Box::pin(workers(w, &ws, &member, &required, false)).await?;
     }
     match s.kind.as_str() {
+        "workspace_agent" => Ok(id::<AgentId>(&place["workspace_agent"]["id"])?.to_string()),
         "department_membership" => hire::join(w, ticket, &ws, s).await,
         "connection" | "connect_runtime" => {
             let private = if s.kind == "connect_runtime" {
@@ -790,18 +814,18 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         "department" => Box::pin(department(w, ticket, &ws, s)).await,
         "coordinator" => {
             let target = agent(w, &w.plan.coordinator)?;
-            // A live match still needs the reviewed registration, but only
-            // a new appointment needs permission to start work.
             let appointed = place["coordinator"] == target.as_str();
-            let required = super::super::setup::apply::dependencies(w.plan, s);
-            Box::pin(workers(
-                w,
-                &ws,
-                &member,
-                &required,
-                !appointed && w.plan.appoints(),
-            ))
-            .await?;
+            if !appointed || w.plan.workspace_agent().is_none() {
+                let required = super::super::setup::apply::dependencies(w.plan, s);
+                Box::pin(workers(
+                    w,
+                    &ws,
+                    &member,
+                    &required,
+                    !appointed && w.plan.appoints(),
+                ))
+                .await?;
+            }
             if appointed {
                 crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
                 return Ok(target.to_string());

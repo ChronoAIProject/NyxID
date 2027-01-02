@@ -1367,6 +1367,19 @@ async fn binding_repair_deferred(
     Ok(BindingRepairOutcome::Deferred(reason))
 }
 
+async fn binding_repair_key(db: &Database, owner: &str, id: &str) -> AppResult<Option<ApiKey>> {
+    let key = db
+        .collection::<ApiKey>(KEYS)
+        .find_one(doc! {"_id":id,"user_id":owner,"is_active":true})
+        .await?;
+    if let Some(key) = key
+        && crate::services::key_service::client_keys::allowed(db, &key, None).await?
+    {
+        return Ok(Some(key));
+    }
+    Ok(None)
+}
+
 async fn prove_and_repair_binding(
     state: AppState,
     row: NyxbotChannel,
@@ -1435,11 +1448,7 @@ async fn prove_and_repair_binding(
         .await;
     };
     let owner = row.user_id.as_str();
-    let keys = state.db.collection::<ApiKey>(KEYS);
-    let Some(agent_key) = keys
-        .find_one(doc! {"_id":agent_key_id,"user_id":owner,"is_active":true})
-        .await?
-    else {
+    let Some(agent_key) = binding_repair_key(&state.db, owner, agent_key_id).await? else {
         return binding_repair_refused(
             state.clone(),
             row.clone(),
@@ -1462,10 +1471,7 @@ async fn prove_and_repair_binding(
         )
         .await;
     }
-    let Some(route_key) = keys
-        .find_one(doc! {"_id":&row.route_api_key_id,"user_id":owner,"is_active":true})
-        .await?
-    else {
+    let Some(route_key) = binding_repair_key(&state.db, owner, &row.route_api_key_id).await? else {
         return binding_repair_refused(
             state.clone(),
             row.clone(),
@@ -1701,12 +1707,12 @@ async fn apply_binding_repair(
                 .find_one(doc! {"_id":&row.channel_bot_id,"user_id":&row.user_id,"is_active":true})
                 .session(&mut *session).await?.is_none() { return Err(conflict()); }
             for key in [row.agent_api_key_id.clone().unwrap_or_default(), row.route_api_key_id.clone()] {
-                let live = db.collection::<Document>(KEYS).update_one(
+                let live = crate::services::key_service::client_keys::fence_current(&db,session,
                     doc! {"_id":key,"user_id":&row.user_id,"is_active":true,
                         "$or":[{"expires_at":bson::Bson::Null},{"expires_at":{"$gt":bson::DateTime::now()}}]},
                     doc! {"$inc":{"route_binding_revision":1_i64}},
-                ).session(&mut *session).await?;
-                if live.matched_count != 1 { return Err(conflict()); }
+                ).await?;
+                if !live { return Err(conflict()); }
             }
             let owner = db.collection::<Document>(crate::models::user::COLLECTION_NAME).update_one(
                 doc! {"_id":&row.user_id,"is_active":true},

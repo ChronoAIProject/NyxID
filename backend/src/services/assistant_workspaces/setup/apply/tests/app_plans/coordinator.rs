@@ -557,6 +557,17 @@ async fn review_expires_on_replacement_revision_or_demotion_and_is_unavailable_t
         send(&f, &auth, "appoint", &appoint()).await,
         Err(Error::Plan { .. })
     ));
+    for (field, value) in [("access", "workspace"), ("tools", "off")] {
+        let mut plan = appoint();
+        plan["plan"]["agents"][0][field] = json!(value);
+        assert_eq!(
+            Box::pin(propose(&f.state, &f.chat, "draft_workspace", &plan)).await,
+            Err(schema::issue(
+                format!("agents[0].{field}"),
+                "unexpected_field"
+            ))
+        );
+    }
     let card = review(&f, person, &appoint()).await;
     let id = proposal_id(&card);
     for key in ["coordinator", "revision"] {
@@ -1291,4 +1302,41 @@ async fn stop_after_an_older_worker_retries_a_refused_appointment_is_uncertain()
         progress_step(&stopped, "coordinator", None)["reason"],
         "unknown"
     );
+}
+
+mod workspace_agent;
+
+#[tokio::test]
+async fn disabled_personal_coordinators_cannot_resume_even_when_start_is_denied() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    studio(&f, &records);
+    let mut input = appoint();
+    for kind in ["new_specialist", "specialist"] {
+        let card = review(&f, person, &input).await;
+        let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+        {
+            let mut r = records.lock().unwrap();
+            r.agents[0]["enabled"] = json!(false);
+            r.start_decision = Some(json!({"allowed":false,"obstacles":[]}));
+        }
+        Box::pin(drive(&f.state, &head)).await.unwrap();
+        let paused = signed(&f, person, &head.id, Request::Read(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            progress_step(&paused, "coordinator", None)["reason"],
+            "changed",
+            "{kind}"
+        );
+        assert_eq!(
+            signed(&f, person, &head.id, Request::Resume(decision(&card))).await,
+            Err(Error::Conflict)
+        );
+        let mut r = records.lock().unwrap();
+        r.agents[0]["enabled"] = json!(true);
+        input["plan"]["agents"][0] = json!({"kind":"specialist","id":r.agents[0]["external_id"],
+            "ref":"chief","job":"Coordinate the team"});
+    }
 }

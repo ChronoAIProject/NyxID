@@ -106,6 +106,7 @@ const TAB_SECTIONS: Readonly<Record<string, TabSection>> = {
     grants: "Credit grants",
     allowances: "Free allowances",
     schedules: "Schedules",
+    offers: "Offers",
   }),
   "/admin/billing": tabSection(ADMIN_BILLING_TABS, ADMIN_BILLING_TAB_DEFAULT, {
     overview: "Services",

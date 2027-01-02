@@ -406,6 +406,12 @@ on refusal or uncertainty. Proactive tool results include `text_delivery` counts
 for sent, uncertain, refused and unattempted parts. A fully delivered status
 requires a confirmed receipt for every text part.
 
+A [private workspace reminder](chat/14-guild.md#answering-workspace-asks)
+uses one immutable plan per attempt. A confirmed non-send of the first
+part dissolves the group. Each open question can join a fresh attempt
+after its own delay. The original key and payload stay bound even after
+the delay expires. Any sent or possibly sent part ends the group.
+
 Saved manager replies (personal, public and FAQ) and scheduled chat results keep
 text parts `pending` while preparing. An additive preparation holds an exact
 attempt and a 180-second MongoDB-time lease. Immediately before the first provider

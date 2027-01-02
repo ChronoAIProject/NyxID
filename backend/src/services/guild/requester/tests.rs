@@ -350,9 +350,9 @@ async fn localized_questions_and_failures_keep_external_text_and_model_input() {
             assert!(notice.text.contains("“Keep #1?”"));
             assert!(notice.text.contains(pause));
             assert_eq!(notice.labels.len(), 1);
-            notice.reply_instructions(language, Some("QABC"), "https://example.test");
+            notice.reply_instructions(language, Some("QABC"), false, "https://example.test");
             assert!(notice.text.contains(instructions));
-            notice.reply_instructions(language, None, "https://example.test");
+            notice.reply_instructions(language, None, false, "https://example.test");
             assert!(notice.text.contains(fallback));
             for (message, expected) in [
                 ("This work reached its time limit.", timeout),

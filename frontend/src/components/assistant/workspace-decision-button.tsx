@@ -95,12 +95,12 @@ function position(button: HTMLButtonElement) {
   return [window.screenX, window.screenY, window.innerWidth, window.innerHeight, end.x, end.y, end.width, end.height, rect.x, rect.y, rect.width, rect.height].join(",");
 }
 
-export function PopupDone() {
+export function PopupDone({ message }: { message?: string }) {
   const attempted = useRef(false);
   useEffect(() => {
     if (attempted.current) return;
     attempted.current = true;
     try { window.close(); } catch { return; }
   }, []);
-  return <p role="status">{t("Done. You can close this window.")}</p>;
+  return <p role="status">{message ?? t("Done. You can close this window.")}</p>;
 }

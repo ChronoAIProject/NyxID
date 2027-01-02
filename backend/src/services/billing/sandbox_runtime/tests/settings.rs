@@ -52,6 +52,7 @@ async fn set_producer(
         &f.producer.service_id,
         producer,
         revision,
+        Default::default(),
         &AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&f.owner)),
         super::super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY.as_slice(),
     )
@@ -297,6 +298,9 @@ async fn catalog_resolution_rejects_missing_inactive_or_ambiguous_cma() {
     f.db.collection::<crate::models::sandbox_billing_settings::SandboxBillingSettings>(SETTINGS)
         .insert_one(
             crate::models::sandbox_billing_settings::SandboxBillingSettings {
+                standing_receiver_client_id: None,
+                standing_low_limit_credits: None,
+                selected_policy_id: None,
                 service_id: Uuid::new_v4().to_string(),
                 authorized_producer_service_account_id: Some(f.producer.id.clone()),
                 revision: 1,
@@ -353,4 +357,75 @@ async fn producer_setting_change_and_window_admission_cannot_both_commit() {
         assert_eq!(windows, 0);
         assert_eq!(wallet(&f).await.reserved_credits, Credits::ZERO);
     }
+}
+
+#[tokio::test]
+async fn standing_settings_require_active_receiver_preserve_omissions_and_allow_disable() {
+    let f = fixture("sandbox_standing_settings").await;
+    let id = Uuid::new_v4().to_string();
+    let clients = f.db.collection::<Document>("oauth_clients");
+    clients
+        .insert_one(doc! {"_id":&id,"is_active":false,"identity_event_generation":"current"})
+        .await
+        .unwrap();
+    f.db.collection::<Document>("service_accounts")
+        .update_one(doc!{"_id":f.producer.id()},doc!{"$set":{"allowed_scopes":"billing:sandbox-usage:read billing:sandbox-usage:write"}}).await.unwrap();
+    let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&f.owner));
+    let save = |receiver, limit, revision| {
+        sandbox_settings::update(
+            &f.db,
+            &f.service.id,
+            Some(f.producer.id()),
+            revision,
+            sandbox_settings::StandingUpdate { receiver, limit },
+            &actor,
+            super::super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY.as_slice(),
+        )
+    };
+    let receiver = Some(Some(id.clone()));
+    let limit = Some(Credits::from_pico(123).unwrap());
+    assert!(save(receiver.clone(), Some(limit), 1).await.is_err());
+    clients
+        .update_one(doc! {"_id":&id}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    assert!(save(receiver.clone(), None, 1).await.is_err());
+    assert!(
+        save(receiver.clone(), Some(Some(Credits::ZERO)), 1)
+            .await
+            .is_err()
+    );
+    let saved = save(receiver, Some(limit), 1).await.unwrap();
+    assert_eq!(saved.revision, 2);
+    let unchanged = save(None, None, 2).await.unwrap();
+    assert_eq!(unchanged.revision, 2);
+    assert_eq!(unchanged.standing_receiver_client_id, Some(id));
+    assert_eq!(unchanged.standing_low_limit_credits, limit);
+    let wallets = f.db.collection::<Document>(WALLETS);
+    let periods = vec![doc! {"start_ms":1_i64,"end_ms":2_i64}];
+    wallets
+        .update_one(
+            doc! {"owner_id":&f.owner},
+            doc! {"$set":{
+                "cma_crossing":{"at_ms":3_i64,"token":Uuid::new_v4().to_string()},
+                "cma_restrictions":periods.clone(),
+            }},
+        )
+        .await
+        .unwrap();
+    let disabled = save(Some(None), Some(None), 2).await.unwrap();
+    let saved = wallets
+        .find_one(doc! {"owner_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.contains_key("cma_crossing"));
+    assert_eq!(
+        saved.get("cma_restrictions"),
+        Some(&bson::to_bson(&periods).unwrap())
+    );
+    assert_eq!(disabled.revision, 3);
+    assert_eq!(disabled.standing_receiver_client_id, None);
+    assert_eq!(disabled.standing_low_limit_credits, None);
+    f.db.drop().await.unwrap();
 }

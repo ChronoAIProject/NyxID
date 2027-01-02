@@ -152,7 +152,8 @@ pub async fn explain_for_agent_key(
         && key
             .expires_at
             .is_none_or(|expires| expires > chrono::Utc::now())
-        && crate::mw::auth::scope_allows_llm_proxy(&key.scopes);
+        && crate::mw::auth::scope_allows_llm_proxy(&key.scopes)
+        && crate::services::key_service::client_keys::allowed(db, &key, None).await?;
     let effective_ids = if active {
         crate::services::key_service::effective_allowed_service_ids(db, &key).await?
     } else {

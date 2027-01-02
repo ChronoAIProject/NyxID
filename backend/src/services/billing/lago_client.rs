@@ -1,3 +1,4 @@
+mod admission;
 mod country_assignment;
 use crate::models::credits::Credits;
 use std::time::{Duration, Instant, SystemTime};
@@ -163,6 +164,34 @@ impl ProfileSyncError {
     }
 }
 
+/// Both values must come from the same active wallet in one list response.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WalletPair {
+    pub wallet_id: String,
+    #[serde(with = "crate::models::credits::whole")]
+    pub settled: Credits,
+    #[serde(with = "crate::models::credits::whole")]
+    pub consumed: Credits,
+}
+
+#[derive(Clone)]
+pub struct WalletReading {
+    pub balance: Credits,
+    pub pair: Option<WalletPair>,
+    /// The selected balance explicitly names a different wallet or customer.
+    pub binding_mismatch: bool,
+}
+
+impl From<Credits> for WalletReading {
+    fn from(balance: Credits) -> Self {
+        Self {
+            balance,
+            pair: None,
+            binding_mismatch: false,
+        }
+    }
+}
+
 #[async_trait]
 #[allow(
     clippy::double_must_use,
@@ -277,6 +306,14 @@ pub trait LagoApi: Send + Sync {
             "Lago tax configuration is unavailable".into(),
         ))
     }
+    async fn tax_config_in_batch(
+        &self,
+        customer_id: &str,
+        subscription_id: &str,
+        _batch: &mut TaxBatch,
+    ) -> AppResult<LagoTaxConfig> {
+        self.tax_config(customer_id, subscription_id).await
+    }
     /// Returns a distinct tax-guard outcome; never writes tax assignments.
     async fn sync_customer_profile(
         &self,
@@ -340,10 +377,24 @@ pub trait LagoApi: Send + Sync {
     async fn wallet_balance_exact(&self, customer_id: &str) -> AppResult<Credits> {
         self.wallet_balance_credits(customer_id).await
     }
+    async fn wallet_reading(
+        &self,
+        customer_id: &str,
+        _wallet_id: Option<&str>,
+    ) -> AppResult<WalletReading> {
+        self.wallet_balance_exact(customer_id).await.map(Into::into)
+    }
     async fn wallet_balance_credits(&self, customer_id: &str) -> AppResult<Credits> {
         self.wallet_balance(customer_id)
             .await
             .map(Credits::from_whole)
+    }
+    async fn admission_entitlements(
+        &self,
+        _owner: &str,
+        subscription_id: &str,
+    ) -> AppResult<Vec<Entitlement>> {
+        self.entitlements(subscription_id).await
     }
     async fn entitlements(&self, subscription_id: &str) -> AppResult<Vec<Entitlement>>;
     /// Strict live subscription identity for paid Machine admission. Older
@@ -469,6 +520,28 @@ pub trait LagoApi: Send + Sync {
     }
 }
 
+/// Owned by a single sequential sweep on one provider. Never shared with
+/// admission, webhooks, another plan epoch or the next sweep.
+#[derive(Default)]
+pub struct TaxBatch {
+    epoch: Option<i64>,
+    max_age: chrono::Duration,
+    entities: std::collections::HashMap<String, (chrono::DateTime<chrono::Utc>, Value)>,
+    pub(super) entity_read_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl TaxBatch {
+    pub(super) fn prepare(&mut self, epoch: i64, ttl: u64) {
+        self.entity_read_at = None;
+        if self.epoch.replace(epoch) != Some(epoch) {
+            self.entities.clear();
+        }
+        self.max_age = chrono::Duration::seconds((ttl / 3).min(20) as i64);
+        let cutoff = chrono::Utc::now() - self.max_age;
+        self.entities.retain(|_, (at, _)| *at > cutoff);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LagoTaxConfig {
     pub customer: Value,
@@ -535,6 +608,7 @@ pub struct ServicePriceSync {
 
 #[derive(Clone)]
 pub struct LagoClient {
+    admissions: std::sync::Arc<admission::Admissions>,
     wallet_transfer_v1: bool,
     base_url: String,
     api_key: String,
@@ -803,6 +877,7 @@ impl LagoClient {
             })?;
 
         Ok(Self {
+            admissions: Default::default(),
             wallet_transfer_v1: false,
             base_url,
             api_key,
@@ -892,6 +967,7 @@ impl LagoClient {
         body: Option<Value>,
         window: Option<&DispatchWindow>,
     ) -> Result<Value, LagoError> {
+        let is_read = method == reqwest::Method::GET;
         let mut builder = self.request(method, path);
         if let Some(body) = body {
             builder = builder.json(&body);
@@ -903,8 +979,22 @@ impl LagoClient {
         }
         let response = builder.send().await.map_err(LagoError::from_reqwest)?;
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let json = parse_lago_json(&text).unwrap_or(Value::Null);
+        let text = match response.text().await {
+            Ok(text) => text,
+            // An answer to a read that did not arrive whole says nothing. A write
+            // was accepted by its status, so its caller decides what is missing.
+            Err(error) if is_read && status.is_success() => {
+                return Err(LagoError::from_reqwest(error));
+            }
+            Err(_) => String::new(),
+        };
+        let json = match parse_lago_json(&text) {
+            Ok(json) => json,
+            Err(_) if is_read && status.is_success() => {
+                return Err(LagoError::retry("Lago answered a read without valid JSON"));
+            }
+            Err(_) => Value::Null,
+        };
 
         if status.is_success() {
             Ok(json)
@@ -1527,6 +1617,14 @@ impl LagoApi for LagoClient {
     }
 
     async fn wallet_balance_exact(&self, customer_id: &str) -> AppResult<Credits> {
+        Ok(self.wallet_reading(customer_id, None).await?.balance)
+    }
+
+    async fn wallet_reading(
+        &self,
+        customer_id: &str,
+        wallet_id: Option<&str>,
+    ) -> AppResult<WalletReading> {
         let value = self
             .json_request(
                 reqwest::Method::GET,
@@ -1538,11 +1636,30 @@ impl LagoApi for LagoClient {
             )
             .await
             .map_err(lago_error_to_app)?;
-        extract_active_wallet_balance_credits(&value).ok_or_else(|| {
-            AppError::BillingProviderUnavailable(
-                "Lago wallet balance response did not include a balance".to_string(),
-            )
-        })
+        parse_wallet_reading(&value, customer_id, wallet_id)
+            .or_else(|| {
+                let balance = extract_active_wallet_balance_credits(&value)?;
+                let wallet = find_wallet_object(active_wallet_value(&value).unwrap_or(&value))?;
+                let differs = |keys: &[&str], bound: &str| {
+                    !bound.trim().is_empty()
+                        && value_string(wallet, keys)
+                            .is_some_and(|id| !id.trim().is_empty() && id != bound)
+                };
+                let binding_mismatch = differs(&["external_customer_id"], customer_id)
+                    || wallet_id.is_some_and(|id| {
+                        differs(&["lago_id", "id", "wallet_id", "lago_wallet_id"], id)
+                    });
+                Some(WalletReading {
+                    balance,
+                    pair: None,
+                    binding_mismatch,
+                })
+            })
+            .ok_or_else(|| {
+                AppError::BillingProviderUnavailable(
+                    "Lago wallet balance response did not include a balance".to_string(),
+                )
+            })
     }
 
     async fn entitlements(&self, subscription_id: &str) -> AppResult<Vec<Entitlement>> {
@@ -1554,21 +1671,25 @@ impl LagoApi for LagoClient {
             .json_request(reqwest::Method::GET, &path, None)
             .await
             .map_err(lago_error_to_app)?;
-        Ok(value
-            .get("entitlements")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        value_string(item, &["code", "feature_code"]).map(|code| Entitlement {
-                            code,
-                            raw: item.clone(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(parse_entitlements(&value))
+    }
+
+    async fn admission_entitlements(
+        &self,
+        owner: &str,
+        subscription_id: &str,
+    ) -> AppResult<Vec<Entitlement>> {
+        // Queueing, the provider GET and reading its body share the caller's
+        // original HTTP budget. Dropping this future also releases its place
+        // or the flight lock without publishing a partial answer.
+        tokio::time::timeout(
+            Duration::from_secs(HTTP_TIMEOUT_SECS),
+            self.admission_read(owner, subscription_id),
+        )
+        .await
+        .map_err(|_| {
+            AppError::BillingProviderUnavailable("Lago entitlement lookup timed out".into())
+        })?
     }
 
     async fn runtime_subscription(&self, subscription_id: &str) -> AppResult<RuntimeSubscription> {
@@ -1764,22 +1885,7 @@ impl LagoApi for LagoClient {
     }
 
     async fn wallet_balance_credits(&self, customer_id: &str) -> AppResult<Credits> {
-        let value = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!(
-                    "wallets?external_customer_id={}",
-                    urlencoding::encode(customer_id)
-                ),
-                None,
-            )
-            .await
-            .map_err(lago_error_to_app)?;
-        extract_active_wallet_balance_exact(&value).ok_or_else(|| {
-            AppError::BillingProviderUnavailable(
-                "Lago wallet response did not include a balance".to_string(),
-            )
-        })
+        self.wallet_balance_exact(customer_id).await
     }
 
     async fn tax_config(
@@ -1787,22 +1893,23 @@ impl LagoApi for LagoClient {
         customer_id: &str,
         subscription_id: &str,
     ) -> AppResult<LagoTaxConfig> {
-        let customer = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!("customers/{}", urlencoding::encode(customer_id)),
-                None,
-            )
+        self.tax_config_in_batch(customer_id, subscription_id, &mut TaxBatch::default())
             .await
-            .map_err(lago_error_to_app)?;
-        let subscription = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!("subscriptions/{}", urlencoding::encode(subscription_id)),
-                None,
-            )
-            .await
-            .map_err(lago_error_to_app)?;
+    }
+
+    async fn tax_config_in_batch(
+        &self,
+        customer_id: &str,
+        subscription_id: &str,
+        batch: &mut TaxBatch,
+    ) -> AppResult<LagoTaxConfig> {
+        let customer_path = format!("customers/{}", urlencoding::encode(customer_id));
+        let subscription_path = format!("subscriptions/{}", urlencoding::encode(subscription_id));
+        let (customer, subscription) = tokio::try_join!(
+            self.json_request(reqwest::Method::GET, &customer_path, None),
+            self.json_request(reqwest::Method::GET, &subscription_path, None),
+        )
+        .map_err(lago_error_to_app)?;
         if customer
             .pointer("/customer/external_id")
             .and_then(Value::as_str)
@@ -1836,18 +1943,46 @@ impl LagoApi for LagoClient {
             .ok_or_else(|| {
                 AppError::BillingProviderUnavailable("Lago subscription plan is missing".into())
             })?;
-        let entity = self
-            .json_request(
-                reqwest::Method::GET,
-                &format!("billing_entities/{}", urlencoding::encode(entity_code)),
-                None,
-            )
-            .await
-            .map_err(lago_error_to_app)?;
+        let (read_at, billing_entity) = if let Some(hit) = batch
+            .entities
+            .get(entity_code)
+            .filter(|(at, _)| *at > chrono::Utc::now() - batch.max_age)
+        {
+            hit.clone()
+        } else {
+            let entity = self
+                .json_request(
+                    reqwest::Method::GET,
+                    &format!("billing_entities/{}", urlencoding::encode(entity_code)),
+                    None,
+                )
+                .await
+                .map_err(lago_error_to_app)?;
+            let value = &entity["billing_entity"];
+            if batch.epoch.is_some() && value.get("code").is_some_and(|code| code != entity_code) {
+                return Err(AppError::BillingProviderUnavailable(
+                    "Lago billing entity mismatch".into(),
+                ));
+            }
+            let at = chrono::Utc::now();
+            // A missing identity is never reusable. Bound retained data even
+            // when a provider returns unexpectedly large entity metadata.
+            if value["code"] == entity_code
+                && batch.epoch.is_some()
+                && super::taxes::parse_taxes(value).is_ok()
+                && value.to_string().len() <= 64 * 1024
+            {
+                batch
+                    .entities
+                    .insert(entity_code.to_owned(), (at, value.clone()));
+            }
+            (at, value.clone())
+        };
+        batch.entity_read_at = Some(read_at);
         Ok(LagoTaxConfig {
             customer: customer["customer"].clone(),
             plan,
-            billing_entity: entity["billing_entity"].clone(),
+            billing_entity,
         })
     }
 
@@ -2447,6 +2582,9 @@ impl LagoEvent {
             .as_ref()
             .and_then(|funding| funding.lago_billable_quantity_micros)
         {
+            Some(micros) if super::sandbox_usage::delivery::is_raw_origin(row) => {
+                decimal_quantity_value(micros)
+            }
             Some(micros) => decimal_quantity_value(micros.max(0)),
             None if super::sandbox_usage::delivery::is_raw_origin(row) => {
                 serde_json::Value::from(quantity)
@@ -2495,9 +2633,10 @@ fn decimal_quantity_value(micros: i64) -> serde_json::Value {
     // https://getlago.com/docs/api-reference/events/create
     // Keep whole quantities as JSON numbers for backward compatibility, but
     // use a string for fractional units so no precision passes through f64.
-    let whole = micros / 1_000_000;
-    let fractional = micros % 1_000_000;
-    serde_json::Value::String(format!("{whole}.{fractional:06}"))
+    let sign = if micros < 0 { "-" } else { "" };
+    let whole = micros.unsigned_abs() / 1_000_000;
+    let fractional = micros.unsigned_abs() % 1_000_000;
+    serde_json::Value::String(format!("{sign}{whole}.{fractional:06}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2510,6 +2649,24 @@ pub struct LagoUsage {
     pub customer_id: String,
     pub subscription_id: String,
     pub raw: Value,
+}
+
+fn parse_entitlements(value: &Value) -> Vec<Entitlement> {
+    value
+        .get("entitlements")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    value_string(item, &["code", "feature_code"]).map(|code| Entitlement {
+                        code,
+                        raw: item.clone(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2531,6 +2688,9 @@ pub struct LagoError {
     pub status: Option<StatusCode>,
     pub code: Option<String>,
     pub code_conflict: bool,
+    // Additional evidence from a single-event POST. Keep general classification unchanged.
+    pub(super) transaction_id_conflict: bool,
+    pub(super) closed_period: bool,
     pub message: String,
     pub kind: LagoErrorKind,
 }
@@ -2541,6 +2701,8 @@ impl LagoError {
             status: None,
             code: None,
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: message.into(),
             kind: LagoErrorKind::Retry,
         }
@@ -2551,6 +2713,8 @@ impl LagoError {
             status: Some(StatusCode::UNPROCESSABLE_ENTITY),
             code: Some(code.into()),
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: message.into(),
             kind: LagoErrorKind::DeadLetter,
         }
@@ -2561,6 +2725,8 @@ impl LagoError {
             status: Some(StatusCode::UNPROCESSABLE_ENTITY),
             code: Some("transaction_id_taken".to_string()),
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: message.into(),
             kind: LagoErrorKind::Duplicate,
         }
@@ -2571,6 +2737,8 @@ impl LagoError {
             status: error.status(),
             code: None,
             code_conflict: false,
+            transaction_id_conflict: false,
+            closed_period: false,
             message: error.to_string(),
             kind: LagoErrorKind::Unavailable,
         }
@@ -2599,6 +2767,12 @@ impl LagoError {
             status: Some(status),
             code,
             code_conflict,
+            transaction_id_conflict: status == StatusCode::UNPROCESSABLE_ENTITY
+                && json
+                    .pointer("/error_details/transaction_id")
+                    .and_then(Value::as_array)
+                    .is_some_and(|codes| codes.len() == 1 && codes[0] == "value_already_exist"),
+            closed_period: status.is_client_error() && body_contains(&json, "closed_period"),
             message,
             kind,
         }
@@ -2630,7 +2804,16 @@ pub fn classify_lago_failure(
     code: Option<&str>,
     body: &Value,
 ) -> LagoErrorKind {
-    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    // These say nothing about the event itself: our access, a timeout or load.
+    if status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
         return LagoErrorKind::Retry;
     }
 
@@ -2816,6 +2999,39 @@ fn active_wallet_value(value: &Value) -> Option<&Value> {
     }
 }
 
+// Only a bound active wallet with exact settled credit can supply a pair.
+fn parse_wallet_reading(
+    value: &Value,
+    customer: &str,
+    expected: Option<&str>,
+) -> Option<WalletReading> {
+    let wallet = active_wallet_value(value)?;
+    let id = wallet.get("lago_id")?.as_str()?;
+    if id.trim().is_empty()
+        || expected.is_some_and(|bound| bound != id)
+        || customer.trim().is_empty()
+        || wallet.get("status")?.as_str()? != "active"
+        || wallet.get("external_customer_id")?.as_str()? != customer
+    {
+        return None;
+    }
+    let amount = |key: &str| match wallet.get(key)? {
+        Value::String(s) => decimal_credits(s),
+        Value::Number(n) => decimal_credits(&n.to_string()),
+        _ => None,
+    };
+    let balance = amount("credits_balance")?;
+    Some(WalletReading {
+        balance,
+        binding_mismatch: false,
+        pair: amount("consumed_credits").map(|consumed| WalletPair {
+            wallet_id: id.to_owned(),
+            settled: balance,
+            consumed,
+        }),
+    })
+}
+
 /// Extract a wallet from a Lago wallets list, skipping terminated entries.
 pub fn extract_active_wallet(value: &Value) -> Option<LagoWallet> {
     if matches!(value.get("wallets"), Some(Value::Array(_))) {
@@ -2830,10 +3046,6 @@ pub fn extract_active_wallet_balance_credits(value: &Value) -> Option<Credits> {
         return active_wallet_value(value).and_then(extract_wallet_balance_credits);
     }
     extract_wallet_balance_credits(value)
-}
-
-fn extract_active_wallet_balance_exact(value: &Value) -> Option<Credits> {
-    extract_active_wallet_balance_credits(value)
 }
 
 pub fn extract_wallet(value: &Value) -> Option<LagoWallet> {
@@ -3199,6 +3411,54 @@ mod tests {
         format!("http://{addr}")
     }
 
+    #[tokio::test]
+    async fn a_read_without_valid_json_is_unknown_and_not_empty() {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route("/api/v1/broken", get(|| async { "{\"customer_usage\":{" }))
+            .route("/api/v1/empty", get(|| async { "" }).post(|| async { "" }))
+            .route(
+                "/api/v1/short",
+                get(|| async {
+                    let chunks = [
+                        Ok(axum::body::Bytes::from_static(b"{\"customer_usage\":{}}")),
+                        Err(std::io::Error::other("connection lost")),
+                    ];
+                    axum::body::Body::from_stream(futures::stream::iter(chunks))
+                }),
+            )
+            .route("/api/v1/new", get(|| async { "{\"customer_usage\":{}}" }));
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        for path in ["broken", "empty", "short"] {
+            let error = client
+                .json_request(reqwest::Method::GET, path, None)
+                .await
+                .expect_err(path);
+            assert!(
+                matches!(
+                    error.kind,
+                    LagoErrorKind::Retry | LagoErrorKind::Unavailable
+                ),
+                "{path}: {error:?}"
+            );
+        }
+        // A customer without usage has an object without an amount, and that is zero.
+        let usage = client
+            .json_request(reqwest::Method::GET, "new", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            super::extract_current_usage_credits(&usage).unwrap(),
+            Credits::ZERO
+        );
+        // The status alone accepts a write, as before.
+        let accepted = client
+            .json_request(reqwest::Method::POST, "empty", Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(accepted, Value::Null);
+    }
+
     fn service_price_sync() -> ServicePriceSync {
         ServicePriceSync {
             metric_code: "platform_svc_llm-openai".to_string(),
@@ -3206,6 +3466,236 @@ mod tests {
             metric_description: "NyxID-managed platform usage price".to_string(),
             credits_per_unit: "0.125".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn tax_sweep_overlaps_independent_gets_and_reuses_only_verified_entities() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let customer = barrier.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new()
+            .route("/api/v1/customers/{owner}",axum::routing::get(move |axum::extract::Path(owner):axum::extract::Path<String>| {
+                let barrier = customer.clone();
+                async move {
+                    barrier.wait().await;
+                    if owner=="slow" {tokio::time::sleep(std::time::Duration::from_millis(80)).await;}
+                    axum::Json(json!({"customer":{"external_id":owner,"billing_entity_code":if owner=="c"{"other"}else{"one"},"taxes":[]}}))
+                }
+            }))
+            .route("/api/v1/subscriptions/{sub}",axum::routing::get(move |axum::extract::Path(sub):axum::extract::Path<String>| {
+                let barrier = barrier.clone();
+                async move {
+                    barrier.wait().await;
+                    axum::Json(json!({"subscription":{"external_id":sub,"external_customer_id":sub,"plan":{"code":"custom","taxes":[],"charges":[]}}}))
+                }
+            }))
+            .route("/api/v1/billing_entities/{code}",axum::routing::get(move |axum::extract::Path(code):axum::extract::Path<String>| {
+                seen.fetch_add(1,Ordering::SeqCst);
+                async move {axum::Json(json!({"billing_entity":{"code":code,"taxes":[]}}))}
+            }));
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let mut batch = super::TaxBatch::default();
+        for (owner, epoch, expected) in [("a", 1, 1), ("b", 1, 1), ("c", 1, 2), ("b", 2, 3)] {
+            batch.prepare(epoch, 900);
+            let config = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                client.tax_config_in_batch(owner, owner, &mut batch),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(config.customer["external_id"], owner);
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+        }
+        assert!(
+            client
+                .tax_config_in_batch("a", "b", &mut batch)
+                .await
+                .is_err()
+        );
+        batch.prepare(2, 900);
+        // Still valid at selection, expired by the time the customer arrives.
+        batch.entities.get_mut("one").unwrap().0 =
+            chrono::Utc::now() - chrono::Duration::milliseconds(19_960);
+        client
+            .tax_config_in_batch("slow", "slow", &mut batch)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        client.tax_config("a", "a").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn reservation_entitlements_coalesce_and_require_provider_validation() {
+        use axum::response::IntoResponse;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/subscriptions/{sub}/entitlements",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        headers.contains_key("if-none-match"),
+                        matches!(n, 1 | 4 | 6 | 9)
+                    );
+                    match n {
+                        1 => (StatusCode::NOT_MODIFIED, [("etag", "\"v1\"")]).into_response(),
+                        4 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        9 => {
+                            let mut response =
+                                (StatusCode::NOT_MODIFIED, [("etag", "\"v1\"")]).into_response();
+                            response
+                                .headers_mut()
+                                .append("etag", "\"v2\"".parse().unwrap());
+                            response
+                        }
+                        6 => axum::Json(json!({"entitlements":[]})).into_response(),
+                        _ => (
+                            [("etag", "\"v1\"")],
+                            axum::Json(json!({"entitlements":[{"code":"model"}]})),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let first = || client.admission_entitlements("owner", "sub");
+        let (one, two) = tokio::join!(first(), first());
+        assert_eq!(one.unwrap(), two.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first().await.unwrap()[0].code, "model");
+        client.admission_entitlements("other", "sub").await.unwrap();
+        client
+            .admission_entitlements("owner", "other")
+            .await
+            .unwrap();
+        assert!(first().await.is_err());
+        assert_eq!(first().await.unwrap()[0].code, "model");
+        assert!(first().await.unwrap().is_empty());
+        client.entitlements("sub").await.unwrap();
+        first().await.unwrap();
+        assert!(first().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test]
+    async fn late_admissions_wait_for_a_new_entitlement_read() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let server_gate = gate.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/subscriptions/sub/entitlements",
+            axum::routing::get(move || {
+                let gate = server_gate.clone();
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        gate.0.notify_one();
+                        gate.1.notified().await;
+                        axum::Json(json!({"entitlements":[{"code":"model"}]}))
+                    } else {
+                        axum::Json(json!({"entitlements":[]}))
+                    }
+                }
+            }),
+        );
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let read = || client.admission_entitlements("owner", "sub");
+        let (first, (second, third)) = tokio::join!(read(), async {
+            gate.0.notified().await;
+            let mut late = Box::pin(async { tokio::join!(read(), read()) });
+            assert!(futures::poll!(&mut late).is_pending());
+            gate.1.notify_one();
+            late.await
+        });
+        assert_eq!(first.unwrap()[0].code, "model");
+        assert!(second.unwrap().is_empty() && third.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn entitlement_timeout_includes_queue_and_releases_other_callers() {
+        use crate::errors::AppError;
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use tokio::sync::Notify;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let gate = Arc::new((Notify::new(), Notify::new()));
+        let server_gate = gate.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/subscriptions/sub/entitlements",
+            axum::routing::get(move || {
+                let gate = server_gate.clone();
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        gate.0.notify_one();
+                        gate.1.notified().await;
+                    }
+                    axum::Json(json!({"entitlements":[{"code":"model"}]}))
+                }
+            }),
+        );
+        let client = LagoClient::new(spawn_lago_mock(app).await, "test-key".into()).unwrap();
+        let read = || client.admission_entitlements("owner", "sub");
+        let half = Duration::from_secs(super::HTTP_TIMEOUT_SECS) / 2;
+        let mut first = Box::pin(read());
+        tokio::select! {
+            _=&mut first=>panic!("first GET did not wait"),
+            ()=gate.0.notified()=>{}
+        }
+        let mut late = Box::pin(read());
+        assert!(futures::poll!(&mut late).is_pending());
+        // Freeze only between network events to avoid automatic time jumps
+        // while the loopback server is waiting for I/O.
+        tokio::time::pause();
+        tokio::time::advance(half).await;
+        tokio::time::resume();
+        gate.1.notify_one();
+        assert_eq!(first.await.unwrap()[0].code, "model");
+        tokio::select! {
+            _=&mut late=>panic!("second GET did not wait"),
+            ()=gate.0.notified()=>{}
+        }
+        let mut next = Box::pin(read());
+        assert!(futures::poll!(&mut next).is_pending());
+        tokio::time::pause();
+        tokio::time::advance(half + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let expired = tokio::time::timeout(Duration::from_secs(2), late)
+            .await
+            .expect("queue time must count against the same deadline");
+        assert!(matches!(
+            expired,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        assert_eq!(next.await.unwrap()[0].code, "model");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        gate.1.notify_one();
     }
 
     #[tokio::test]
@@ -3667,6 +4157,56 @@ mod tests {
     }
 
     #[test]
+    fn every_raw_attempt_requires_single_event_transaction_evidence() {
+        use crate::services::billing::sandbox_usage::delivery::{Failure, failure};
+        for (details, expected) in [
+            (
+                json!({"transaction_id":["value_already_exist"]}),
+                Failure::Duplicate,
+            ),
+            (
+                json!({"external_id":["value_already_exist"]}),
+                Failure::Refused("duplicate_unconfirmed"),
+            ),
+            (
+                json!({"0":{"transaction_id":["value_already_exist"]}}),
+                Failure::Refused("duplicate_unconfirmed"),
+            ),
+        ] {
+            let body = json!({"code":"validation_errors","error_details":details});
+            let error =
+                LagoError::from_response(StatusCode::UNPROCESSABLE_ENTITY, body, String::new());
+            assert_eq!(error.kind, LagoErrorKind::Duplicate);
+            assert_eq!(failure(&error), expected);
+        }
+        let body =
+            json!({"code":"validation_errors","error_details":{"timestamp":["closed_period"]}});
+        let error = LagoError::from_response(StatusCode::UNPROCESSABLE_ENTITY, body, String::new());
+        assert_eq!(failure(&error), Failure::Refused("closed_period"));
+    }
+
+    #[test]
+    fn raw_http_evidence_survives_changes_to_ordinary_retry_policy() {
+        use crate::services::billing::sandbox_usage::delivery::{Failure, failure};
+        for status in [401, 403, 408, 429, 500, 503] {
+            let mut error = LagoError::from_response(
+                StatusCode::from_u16(status).unwrap(),
+                json!({}),
+                String::new(),
+            );
+            for kind in [LagoErrorKind::DeadLetter, LagoErrorKind::Retry] {
+                error.kind = kind;
+                let expected = if matches!(status, 401 | 403 | 429) {
+                    Failure::Refused("provider_refused")
+                } else {
+                    Failure::Unanswered
+                };
+                assert_eq!(failure(&error), expected);
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_transaction_is_success_class() {
         let body = json!({
             "status": 422,
@@ -3859,6 +4399,45 @@ mod tests {
     }
 
     #[test]
+    fn only_exact_settled_and_consumed_credits_prove_a_wallet_pair() {
+        let mut body = json!({"wallets":[{"status":"terminated"},{"status":"active","lago_id":"w",
+            "external_customer_id":"c","credits_balance":"1.000000000001",
+            "consumed_credits":2,"credits_ongoing_balance":"9"}]});
+        let pair = super::parse_wallet_reading(&body, "c", Some("w"))
+            .unwrap()
+            .pair
+            .unwrap();
+        assert_eq!(pair.wallet_id, "w");
+        assert_eq!(pair.settled.pico(), 1_000_000_000_001);
+        assert_eq!(pair.consumed, Credits::from_whole(2));
+        assert!(super::parse_wallet_reading(&body, "another", None).is_none());
+        assert!(super::parse_wallet_reading(&body, "c", Some("other")).is_none());
+        for key in [
+            "status",
+            "lago_id",
+            "external_customer_id",
+            "credits_balance",
+        ] {
+            let value = body["wallets"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            assert!(
+                super::parse_wallet_reading(&body, "c", None).is_none(),
+                "{key}"
+            );
+            body["wallets"][1][key] = value;
+        }
+        body["wallets"][1]["consumed_credits"] = serde_json::Value::Null;
+        let unpaired = super::parse_wallet_reading(&body, "c", Some("w")).unwrap();
+        assert!(unpaired.pair.is_none());
+        assert_eq!(unpaired.balance, pair.settled);
+        body["wallets"][1]["status"] = json!("pending");
+        assert!(super::parse_wallet_reading(&body, "c", Some("w")).is_none());
+    }
+
+    #[test]
     fn decimal_credits_parse_to_micros_without_float_drift() {
         assert_eq!(decimal_credits("0.000005"), Some(Credits::from_micros(5)));
         assert_eq!(decimal_credits("0.01"), Some(Credits::from_micros(10_000)));
@@ -4019,10 +4598,18 @@ mod tests {
 
     #[test]
     fn rate_limit_and_server_errors_retry() {
-        assert_eq!(
-            classify_lago_failure(StatusCode::TOO_MANY_REQUESTS, None, &json!({})),
-            LagoErrorKind::Retry
-        );
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(
+                classify_lago_failure(status, None, &json!({})),
+                LagoErrorKind::Retry,
+                "{status}"
+            );
+        }
         assert_eq!(
             classify_lago_failure(StatusCode::BAD_GATEWAY, None, &json!({})),
             LagoErrorKind::Retry
@@ -4462,6 +5049,51 @@ mod tests {
             .expect("wallet balance");
 
         assert_eq!(balance, 77);
+    }
+
+    #[tokio::test]
+    async fn wallet_reading_preserves_ordinary_balances_without_confirmation_evidence() {
+        for (wallet, mismatch) in [
+            (
+                json!({"status":"active","external_customer_id":"owner-1","lago_id":"other",
+                   "credits_balance":"12.75","consumed_credits":"2"}),
+                true,
+            ),
+            (
+                json!({"status":"active","external_customer_id":"other","lago_id":"expected",
+                   "credits_balance":"12.75"}),
+                true,
+            ),
+            (
+                json!({"status":"active","external_customer_id":"owner-1","lago_id":"expected",
+                   "credits_ongoing_balance":"12.75","consumed_credits":"2"}),
+                false,
+            ),
+            (json!({"credits_balance":"12.75"}), false),
+            (
+                json!({"status":"active","external_customer_id":"owner-1","lago_id":"expected",
+                   "credits_balance":"12.75"}),
+                false,
+            ),
+        ] {
+            let app = axum::Router::new().route(
+                "/api/v1/wallets",
+                axum::routing::get(move || async move {
+                    axum::Json(json!({"wallets":[
+                        {"status":"terminated","credits_balance":"99"}, wallet
+                    ]}))
+                }),
+            );
+            let client =
+                LagoClient::new(spawn_lago_mock(app).await, "test-key".to_string()).unwrap();
+            let reading = client
+                .wallet_reading("owner-1", Some("expected"))
+                .await
+                .unwrap();
+            assert_eq!(reading.balance, Credits::from_micros(12_750_000));
+            assert_eq!(reading.binding_mismatch, mismatch);
+            assert!(reading.pair.is_none());
+        }
     }
 
     #[tokio::test]

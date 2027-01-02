@@ -1,4 +1,5 @@
 mod guidance;
+mod workflows;
 
 use super::*;
 use crate::{
@@ -604,6 +605,39 @@ async fn changes_use_only_declared_paths_and_keep_the_action_key() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_read_after_503_returns_the_second_answer_to_the_page() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    for reply in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_json(json!({
+            "subject":auth.user_id,
+            "memberships":[{"workspace_id":WS,"member_id":MEMBER,"role":"member"}]
+        })),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/v1/me"))
+            .respond_with(reply)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let response = crate::handlers::assistant_workspaces::read(
+        axum::extract::State(state.clone()),
+        auth,
+        Ok(axum::extract::Query(
+            serde_json::from_value(json!({"view":"identity","workspace":WS})).unwrap(),
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, json!(MEMBER));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -2308,14 +2342,18 @@ async fn activity_filters_newest_and_only_links_visible_items() {
 
 #[tokio::test]
 async fn credit_costs_only_identify_agent_rows_and_never_join_totals() {
+    use operations::cma::tests::RUNTIME;
     use wiremock::matchers::query_param;
     let server = MockServer::start().await;
     let (mut state, auth) = fixture(&server.uri()).await;
     let config = crate::services::guild::configured();
     let local = config.runtime_id.clone();
     state.guild = Some(std::sync::Arc::new(config));
+    state.workspaces.as_mut().unwrap().cma_runtime =
+        Some(RuntimeId::try_from(RUNTIME.to_owned()).unwrap());
     let person = Person::authenticated(&auth).unwrap();
     let second = "agt_00000000000000000000000001";
+    let cma = "agt_00000000000000000000000002";
     let remote = "rtm_00000000000000000000000000";
     let base = format!("/v1/workspaces/{WS}");
     let row = |id: &str, n: u64, spend: u64| {
@@ -2352,7 +2390,7 @@ async fn credit_costs_only_identify_agent_rows_and_never_join_totals() {
     Mock::given(path(format!("{base}/usage")))
         .and(query_param("by", "agent"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items":[row(AGENT,2,0),row(second,1,257000)],"counted_since":"2026-11-01T00:00:00Z"
+            "items":[row(AGENT,2,0),row(second,1,257000),row(cma,1,0)],"counted_since":"2026-11-01T00:00:00Z"
         })))
         .expect(3)
         .mount(&server)
@@ -2371,7 +2409,8 @@ async fn credit_costs_only_identify_agent_rows_and_never_join_totals() {
         let _agents = Mock::given(path(format!("{base}/agents")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
                 {"id":AGENT,"runtime_id":remote,"name":"NyxID"},
-                {"id":second,"runtime_id":local,"name":"Own AI plan"}
+                {"id":second,"runtime_id":local,"name":"Own AI plan"},
+                {"id":cma,"runtime_id":RUNTIME,"name":"Same name"}
             ]})))
             .expect(u64::from(unit == "credit"))
             .mount_as_scoped(&server)
@@ -2386,8 +2425,20 @@ async fn credit_costs_only_identify_agent_rows_and_never_join_totals() {
             assert_eq!(rows[0]["tokens"], "1200000");
             assert_eq!(rows[1]["credit_source"], "pending");
             assert!(rows[1].get("tokens").is_none());
+            assert!(rows[1].get("amount_unreported").is_none());
+            let expected: Value = serde_json::from_str(include_str!(
+                "../../../../frontend/src/schemas/fixtures/workspace-cma-cost.json"
+            ))
+            .unwrap();
+            assert_eq!(rows[2], expected);
+            assert_eq!(
+                operations::cost::monthly(&rows[2], "credit"),
+                json!({"status":"unknown","spend_micros":"0","runs_of_unknown_cost":"1",
+                    "credit_source":"pending","amount_unreported":true})
+            );
         } else {
             assert!(rows[0].get("credit_source").is_none() && rows[0].get("tokens").is_none());
+            assert!(rows[2].get("amount_unreported").is_none());
         }
         assert!(!page.to_string().contains("rtm_"));
     }

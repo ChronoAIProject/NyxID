@@ -73,6 +73,7 @@ export const creditGrantSchema = z.object({
   target_group_ids: z.array(z.string()).optional(),
   reclaimed: creditsSchema.optional(),
   terminal_amount: creditsSchema.optional(),
+  used: creditsSchema.optional(),
   held: creditsSchema.optional(),
   available: creditsSchema.optional(),
   revoke_requested_at: z.string().nullable().optional(),
@@ -458,16 +459,18 @@ export const allowanceBundleResponseSchema = z.object({
 });
 export type AllowanceBundleForm = z.infer<typeof allowanceBundleFormSchema>;
 
+export const allocationAmountSchema = creditsSchema.refine(
+  (v) =>
+    creditsSchema.safeParse(v).success &&
+    parseCredits(v) > 0n &&
+    parseCredits(v) <= 1_000_000n * CREDIT_SCALE,
+  "Enter more than zero and at most 1,000,000 credits",
+);
+
 export const allocationFormSchema = z
   .object({
     allow_org_transfer: z.boolean().optional(),
-    amount: creditsSchema.refine(
-      (v) =>
-        creditsSchema.safeParse(v).success &&
-        parseCredits(v) > 0n &&
-        parseCredits(v) <= 1_000_000n * CREDIT_SCALE,
-      "Enter more than zero and at most 1,000,000 credits",
-    ),
+    amount: allocationAmountSchema,
     recurrence: z.enum(["one_time", "daily", "weekly", "monthly"]),
     timing: scheduleTimingSchema.optional(),
     expires_at: z.string(),
@@ -516,7 +519,7 @@ export const allocationFormSchema = z
   });
 export type AllocationForm = z.infer<typeof allocationFormSchema>;
 
-function refineServiceLimits(
+export function refineServiceLimits(
   value: {
     amount: string;
     all_services: boolean;

@@ -18,6 +18,7 @@ pub(super) struct LagoPurchaseFixture {
     reversals: Mutex<std::collections::HashMap<String, i64>>,
     reversal_failure: AtomicUsize,
     cancellation_calls: AtomicUsize,
+    pub(super) bump_generation_on_usage: Mutex<Option<mongodb::Database>>,
 }
 
 impl LagoPurchaseFixture {
@@ -1026,19 +1027,91 @@ async fn exercise_stripe_purchase_route(
         .find(|r| r["provider_id"].as_str().unwrap().starts_with("re_"))
         .unwrap();
     assert_eq!(refund["decision"]["state"], "refused");
+    use crate::services::billing::sandbox_standing::pair_fixture;
     let corrected = json!({"decision_id":Uuid::new_v4(), "action":"reverse_credits", "credits":20,"reason":"fixture verified unused amount"});
+    if !buyer_details {
+        // Even zero net pending can hide a refund already counted by Lago.
+        let wallets = db.collection::<BillingWallet>(BILLING_WALLET);
+        let wallet = wallets
+            .find_one(doc! {"owner_id":&owner})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wallet.pending_lago_debits, Credits::ZERO);
+        wallets
+            .update_one(
+                doc! {"_id":&wallet.id},
+                doc! {"$set":{"sandbox_financial_revision":1_i64,"raw_ack_pending_refresh":true},
+                "$inc":{"snapshot_generation":1_i64}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&app, &admin_token, Method::POST, &route, corrected.clone())
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(lago.external_purchases.as_ref().unwrap().balance(), 100);
+        let decision = corrected["decision_id"].as_str().unwrap();
+        let pending = doc! {
+            "_id": &order,
+            "stripe_purchase.reversals": {"$elemMatch": {
+                "decision.decision_id": decision,
+                "decision.state": "pending",
+                "decision.dispatch_started": false,
+            }},
+        };
+        let orders =
+            db.collection::<bson::Document>(crate::models::billing_topup_session::COLLECTION_NAME);
+        assert_eq!(orders.count_documents(pending).await.unwrap(), 1);
+        assert_eq!(
+            db.collection::<bson::Document>("billing_wallet_refresh_requests")
+                .count_documents(doc! {"_id":&wallet.id})
+                .await
+                .unwrap(),
+            1
+        );
+        crate::services::security_readiness_service::ready_test_replica(&db).await;
+        let current = wallets
+            .find_one(doc! {"_id":&wallet.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::services::billing::webhook::refresh_wallet_balance(
+                &db,
+                &current,
+                current.balance_credits
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+    } else {
+        // Move the ordinary wallet generation between the funding check and dispatch.
+        let fixture = lago.external_purchases.as_ref().unwrap();
+        *fixture.bump_generation_on_usage.lock().unwrap() = Some(db.clone());
+    }
+    pair_fixture::seed(&db, &[&owner]).await;
     assert_eq!(
         call(&app, &admin_token, Method::POST, &route, corrected.clone())
             .await
             .0,
         StatusCode::NO_CONTENT
     );
+    if buyer_details {
+        let fixture = lago.external_purchases.as_ref().unwrap();
+        assert!(fixture.bump_generation_on_usage.lock().unwrap().is_none());
+        assert_eq!(fixture.balance(), 80);
+    }
     assert_eq!(
         call(&app, &admin_token, Method::POST, &route, corrected)
             .await
             .0,
         StatusCode::NO_CONTENT
     );
+    pair_fixture::assert_removed(&db, &[&owner]).await;
     assert_eq!(wallet_balance(&db, &owner).await, Credits::from_whole(80));
     let (_, history) = call(
         &app,

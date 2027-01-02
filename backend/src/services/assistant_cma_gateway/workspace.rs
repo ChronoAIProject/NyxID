@@ -1,6 +1,7 @@
 //! Signed owner-only requests. The generic proxy and the chat gateway have no
 //! route to the share API. Keep the fixed paths and response projections here.
 use super::*;
+use crate::services::assistant_workspaces::setup::{apply::Ticket, cma::create};
 use crate::{
     mw::auth::AuthUser,
     services::{
@@ -19,7 +20,7 @@ const SHARES: &str = "guild-shares";
 pub(crate) struct Links<'a> {
     state: &'a AppState,
     person: Person,
-    gateway: CatalogCmaGateway,
+    pub(crate) gateway: CatalogCmaGateway,
     owner: String,
     caller: PrincipalClaims,
     pub deployment: String,
@@ -118,6 +119,8 @@ pub(crate) struct Grant {
 struct Page<T> {
     items: Vec<T>,
     next: Option<String>,
+    #[serde(default)]
+    partial: bool,
 }
 
 fn valid(s: &str) -> bool {
@@ -160,6 +163,16 @@ impl Grant {
         self.state == Status::Unknown
             || self.access == Access::Unknown
             || self.end.as_ref().is_some_and(|e| e.phase == Phase::Unknown)
+    }
+    pub fn ended_for(&self, share: &Share) -> bool {
+        self.ended()
+            && !self.unavailable()
+            && self.mapping_version == share.mapping_version
+            && self.agent_id == share.current_agent_id
+            && self
+                .end
+                .as_ref()
+                .is_some_and(|end| end.phase == Phase::Done)
     }
     pub fn ended(&self) -> bool {
         self.state == Status::Ended
@@ -230,6 +243,205 @@ impl<'a> Links<'a> {
         })
     }
 
+    pub(crate) async fn setup(state: &'a AppState, session: &create::Session) -> Result<Self> {
+        let (person, owner) = session.person();
+        let mut gateway = CatalogCmaGateway::new(state);
+        let deployment = deployment(&gateway, &owner).await?;
+        gateway.setup_session = Some((state.clone(), person));
+        Ok(Self {
+            state,
+            person,
+            gateway,
+            owner,
+            caller: PrincipalClaims::Person,
+            deployment,
+        })
+    }
+
+    pub(crate) async fn manage_url(&self) -> Result<String> {
+        Ok(self
+            .gateway
+            .resolve(&self.owner)
+            .await
+            .map_err(gateway_error)?
+            .2
+            .to_string())
+    }
+
+    pub(crate) async fn quota(&self) -> Result<Value> {
+        Ok(self
+            .send(
+                Method::GET,
+                &["api", "v1", "account", "quota"],
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await?
+            .1["sandboxes"]
+            .take())
+    }
+
+    pub(crate) async fn sandboxes(&self, cursor: Option<&str>) -> Result<Value> {
+        let (_, body) = self
+            .send(
+                Method::GET,
+                &["api", "v1", "sandboxes"],
+                cursor,
+                &[("exclude_retired", "true")],
+                None,
+                None,
+            )
+            .await?;
+        let mut rows = vec![];
+        for value in page_items(&body, "sandboxes").map_err(gateway_error)? {
+            if let Ok(s) = parse_sandbox(value, &self.owner)
+                && s.retired_at.is_none()
+                && matches!(
+                    s.state,
+                    SandboxObservationState::Paused | SandboxObservationState::Ready
+                )
+            {
+                rows.push(json!({"id":s.id,"name":s.name,"status":s.resource_state}));
+            }
+        }
+        Ok(json!({"items":rows,"next_cursor":next_cursor(&body).map_err(gateway_error)?}))
+    }
+
+    pub(crate) async fn places(&self, id: &str) -> Result<(u64, Vec<Value>)> {
+        let (_, body) = self
+            .send(
+                Method::GET,
+                &["api", "v1", "sandboxes", id],
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await?;
+        let s = parse_exact_sandbox_body(&body, &self.owner, id).map_err(gateway_error)?;
+        if s.retired_at.is_some()
+            || !matches!(
+                s.state,
+                SandboxObservationState::Ready | SandboxObservationState::Paused
+            )
+        {
+            return Err(Error::Changed);
+        }
+        let max = body.get("sandbox").unwrap_or(&body)["limits"]["max_agents_per_workspace"]
+            .as_u64()
+            .ok_or(Error::Unavailable)?;
+        let (_, body) = self
+            .send(
+                Method::GET,
+                &["api", "v1", "sandboxes", id, "workspaces"],
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await?;
+        if next_cursor(&body).map_err(gateway_error)?.is_some() {
+            return Err(Error::Unavailable);
+        }
+        Ok((
+            max,
+            page_items(&body, "workspaces")
+                .map_err(gateway_error)?
+                .clone(),
+        ))
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        key: &str,
+        wire: &str,
+        ticket: &Ticket,
+    ) -> Result<(u16, Value)> {
+        use crate::services::{proxy_service, service_dispatch_registry as registry};
+        let owner = &self.owner;
+        let (service, _, _) = self.gateway.resolve(owner).await.map_err(gateway_error)?;
+        let config = &self.gateway.config;
+        let db = &self.state.db;
+        let keys = &self.state.encryption_keys;
+        let policy = crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
+            config.platform_service_rate_limit_per_second,
+            config.platform_service_rate_limit_burst,
+        );
+        let target =
+            proxy_service::resolve_proxy_target(db, keys, owner, &service.id, policy).await?;
+        let caller = registry::DispatchCaller {
+            actor_user_id: owner,
+            resource_owner_id: owner,
+            user_service_id: None,
+        };
+        let path = "/api/v1/agents";
+        let headers = || {
+            Ok(crate::models::default_request_header::SecretHeaders::from(
+                vec![
+                    ("Idempotency-Key".into(), key.into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ],
+            ))
+        };
+        let personal = registry::Personal::Setup(&self.gateway, ticket);
+        let admission = registry::admit(
+            db,
+            keys,
+            &self.gateway.jwt_keys,
+            config,
+            &caller,
+            personal,
+            &target,
+            "POST",
+            path,
+            None,
+            wire.as_bytes(),
+            headers,
+            false,
+        )
+        .await
+        .map_err(|e| match e {
+            AppError::CmaSandboxSlotOccupied { details, .. } => {
+                let reason = match details["holding"].as_str() {
+                    Some("creation_unknown" | "creation_in_progress") => create::HELD,
+                    _ => create::SLOT,
+                };
+                Error::Reason(StatusCode::CONFLICT, reason)
+            }
+            other => other.into(),
+        })?;
+        let guard = registry::verify(Some(&admission), &target, Some(&caller))?.ok_or(NOT_READY)?;
+        let (client, mut request, _, _) = self
+            .gateway
+            .prepare(
+                owner,
+                Method::POST,
+                &["api", "v1", "agents"],
+                None,
+                &[],
+                Some(key),
+                Some(wire.as_bytes().to_vec()),
+                &self.caller,
+            )
+            .await
+            .map_err(gateway_error)?;
+        // The inventory helper adds a default page size to the agents route.
+        request.url_mut().set_query(None);
+        create::gate(self.state, self.person).await?;
+        guard.prepare_request(&mut request).await?;
+        let response = client
+            .execute(request)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let response = guard.observe_response(response).await?;
+        Ok((
+            response.status().as_u16(),
+            bounded_body(response).await.map_err(gateway_error)?,
+        ))
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -239,7 +451,7 @@ impl<'a> Links<'a> {
         key: Option<&str>,
         body: Option<Value>,
     ) -> Result<(u16, Value)> {
-        // Only this foreground session can authorize a call, including
+        // Revalidate the originating session for every call, including
         // later pages, read-back and compensation.
         self.person.revalidate(self.state).await?;
         let (response, _) = self
@@ -263,7 +475,7 @@ impl<'a> Links<'a> {
             (200 | 201, _) => Ok((status, body.map_err(gateway_error)?)),
             (404, _) | (403, Some("guild_share_owner_session_required")) => Err(NOT_READY),
             (409, _) => Err(Error::Changed),
-            (400 | 401 | 403 | 422 | 503, _) => Err(REFUSED),
+            (400 | 401 | 403 | 422, _) => Err(REFUSED),
             _ => Err(Error::Unavailable),
         }
     }
@@ -319,7 +531,7 @@ impl<'a> Links<'a> {
                 )
                 .await?;
             let page: Page<Share> = decode(body)?;
-            if page.items.len() > 100 {
+            if page.partial || page.items.len() > 100 {
                 return Err(Error::Unavailable);
             }
             for share in page.items {
@@ -419,7 +631,7 @@ impl<'a> Links<'a> {
             )
             .await?;
         let mut page: Page<Grant> = decode(body)?;
-        if page.items.len() > 1 || (page.items.is_empty() && page.next.is_some()) {
+        if page.partial || page.items.len() > 1 || (page.items.is_empty() && page.next.is_some()) {
             return Err(Error::Unavailable);
         }
         page.items.pop().map(|g| g.checked(share)).transpose()

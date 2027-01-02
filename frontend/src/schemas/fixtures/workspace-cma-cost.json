@@ -1,0 +1,10 @@
+{
+  "id": "agt_00000000000000000000000002",
+  "name": "Same name",
+  "key": null,
+  "spend_micros": "0",
+  "runs": "1",
+  "runs_of_unknown_cost": "1",
+  "credit_source": "pending",
+  "amount_unreported": true
+}

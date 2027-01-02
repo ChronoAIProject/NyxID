@@ -735,6 +735,7 @@ fn grants_for_recipients(
         .map(|recipient_user_id| CreditGrant {
             id: grant_id(&schedule.id, period.period_start, &recipient_user_id),
             batch_id: batch_id.clone(),
+            offer_id: None,
             schedule_origin: Some(CreditGrantScheduleOrigin {
                 schedule_id: schedule.id.clone(),
                 period_start: period.period_start,
@@ -758,6 +759,7 @@ fn grants_for_recipients(
             allow_org_transfer: period.allow_org_transfer,
             transfer_origin: None,
             transferred_out: crate::models::credits::Credits::ZERO,
+            written_off_returns: crate::models::credits::Credits::ZERO,
             terminal_amount: Credits::ZERO,
             active_settlement: None,
             created_at: now,

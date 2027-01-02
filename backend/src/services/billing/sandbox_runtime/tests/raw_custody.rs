@@ -301,13 +301,24 @@ async fn raw_custody_repairs_out_of_order_delivery_and_fences_live_token_writes(
     f.db.drop().await.unwrap();
 }
 
-async fn call_raw(
+pub(super) async fn call_raw(
     router: &Router,
     token: Option<&str>,
     method: &str,
     path: &str,
     bytes: Vec<u8>,
 ) -> (StatusCode, Value) {
+    let (status, body) = call_raw_bytes(router, token, method, path, bytes).await;
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+pub(super) async fn call_raw_bytes(
+    router: &Router,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    bytes: Vec<u8>,
+) -> (StatusCode, axum::body::Bytes) {
     let mut request = Request::builder()
         .method(method)
         .uri(format!("/api/v1/billing/sandboxes{path}"));
@@ -331,7 +342,7 @@ async fn call_raw(
     let body = to_bytes(response.into_body(), sandbox_usage::contract::MAX_BODY)
         .await
         .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    (status, body)
 }
 
 #[tokio::test]

@@ -786,7 +786,15 @@ impl AssistantEgressGuard<'_> {
             && self.admission.async_continuation.is_none()
             && self.admission.job_id.is_none()
             && crate::services::proxy_service::uses_server_held_master(self.target);
-        if server_model
+        // An explicit server route can use the same final projection for
+        // exact actions. Absent routing information is not proof of a
+        // server route. Node routes retain the dedicated verifier below.
+        let direct_action = matches!(self.route, Some(None))
+            && self.admission.operation_identity["kind"] != "raw_inference"
+            && self.admission.job_id.is_none()
+            && self.admission.async_continuation.is_none()
+            && self.admission.api_key_id == self.admission.chat.api_key_id;
+        if (server_model || direct_action)
             && self.route.flatten().is_none()
             && super::authority::personal_reader(&self.admission.chat)
             && !self.admission.bound_skill_read
@@ -805,7 +813,7 @@ impl AssistantEgressGuard<'_> {
                 &self.path,
                 self.projection.unwrap_or(&projection),
                 true,
-                true,
+                server_model,
                 None,
                 Some(self.admission),
             ))

@@ -237,6 +237,19 @@ permissions are never spliced. Marked in-flight work rechecks enrollment and bot
 readiness capabilities before dispatch, including a gap independently allowed by
 the legacy gates. Disabling cannot downgrade already admitted coverage to Full.
 
+Outside a transaction, live enrollment reads the active person and bounded
+memberships through one cursor. Each membership travels as a separate row.
+Personal overrides retain precedence when the membership limit is exceeded.
+Candidate selection, the legacy gap dispatch check and covered permit
+revalidation each share fresh fleet evidence across the enforcement and reader
+checks. Each capability requires its own activation and live support. Proposal
+decisions still check these capabilities separately.
+
+Authority snapshots batch selectors by dependency at admission, after the
+transaction and during proposal decisions. They preserve empty sets, membership
+limits and row order. The transaction compares and fences each selector
+independently. Dispatch always checks live authority again.
+
 ### Adapter boundary
 
 | Adapter | Dispatch behavior |
@@ -722,8 +735,14 @@ outcomes do not establish continuation eligibility. HTTP 202 records
 receipt, immediate reply and recovered reply use the literal notice: “The provider
 accepted the operation (HTTP 202); completion is pending and unverified. It will
 not be sent again.” It cannot launch completion-dependent model work or readback,
-and recovery preserves the classification without resending the effect. The
-separately bound assigned-specialist observational read follows the
+and recovery preserves the classification without resending the effect. For a
+[program](NYX_PROGRAMS.md#5-dispatch-interruption-and-recovery), a fully
+received 202 can separately answer the calling program. Only the bound
+private audience can receive the body. The pending notice and wake rules
+stay in force. A supervisor write always requires a receipt confirming
+the exact update. A rejected or unconfirmed update keeps the program
+claim blocked even on a successful HTTP status. The separately bound
+assigned-specialist observational read follows the
 [personal supervisor contract](chat/09-nyxbot-orchestrator.md#personal-supervisor-ledger-write-review-2605)
 and cannot establish completion or attribute observed state to that attempt. Other
 readable successful synchronous HTTP responses retain their normal success path.
@@ -1287,6 +1306,19 @@ The encrypted retained adapter input, including overhead, remains capped at
 translating AI-chat pools, source-bearer forwarding and submissions needing automatic watch registration) fall through
 before a proposal write, with a metadata-only reason code. Results/payloads have
 24-hour retention, and partial or unavailable results are reported explicitly.
+For [programs](NYX_PROGRAMS.md#4-schedule-calls-and-wait-for-decisions), the
+proposal records the HTTP status with completion. The encrypted v2
+result retains verified images when the encoded receipt fits within
+256 KiB minus 2,048 bytes. A larger image leaves the status and the line
+“The image was too large to keep.” For large text or JSON responses an
+encrypted program answer in the same record supports bodies up to 1 MiB.
+An assistant proposal keeps this answer beside its existing human receipt
+for private program calls. The program uses normal tool content conversion
+after the original audience and authority checks. External text readback
+keeps its partial indicator for binary data. Neither a status of
+`completed` nor the text of a human receipt establishes a change's outcome.
+Older successful activities establish completion but cannot supply missing
+business values. The optional program field expires with the result.
 Permissions outlive credentials only according to their reviewed validity;
 permission does not prolong an expired key, admission deadline or stopped task.
 
