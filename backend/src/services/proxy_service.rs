@@ -4883,7 +4883,14 @@ async fn resolve_gateway_url_override(
         .await?;
 
     match user_token.and_then(|t| t.gateway_url) {
-        Some(url) if !url.is_empty() => Ok(Some(url)),
+        Some(url) if !url.is_empty() => {
+            // A personal gateway is not the destination the administrator chose.
+            if !same_header_destination(&service.base_url, &url) {
+                service.identity_include_principal = false;
+                service.identity_include_client = false;
+            }
+            Ok(Some(url))
+        }
         _ => Err(AppError::BadRequest(format!(
             "Connect your {} instance first (provide your gateway URL in Providers)",
             provider.name
@@ -5956,6 +5963,53 @@ mod tests {
         },
     };
     use tokio::{net::TcpListener, sync::mpsc};
+
+    #[tokio::test]
+    async fn caller_identifiers_stay_with_the_catalog_destination() {
+        let db = connect_test_database("gateway_caller_identity")
+            .await
+            .unwrap();
+        let (owner, now) = (uuid::Uuid::new_v4().to_string(), bson::DateTime::now());
+        db.collection::<bson::Document>(PROVIDER_CONFIGS)
+            .insert_one(doc! {
+                "_id": "gateway", "slug": "gateway", "name": "Gateway", "provider_type": "api_key",
+                "is_active": true, "requires_gateway_url": true,
+                "created_by": &owner, "created_at": now, "updated_at": now,
+            })
+            .await
+            .unwrap();
+        let mut catalog = dummy_service();
+        catalog.provider_config_id = Some("gateway".into());
+        catalog.base_url = "https://service.example.com".into();
+        catalog.identity_include_principal = true;
+        catalog.identity_include_client = true;
+        for (gateway, same) in [
+            ("https://service.example.com/", true),
+            ("https://personal.example.net", false),
+        ] {
+            let tokens = db.collection::<bson::Document>(USER_PROVIDER_TOKENS);
+            tokens
+                .replace_one(
+                    doc! {"_id": "token"},
+                    doc! {
+                        "_id": "token", "user_id": &owner, "provider_config_id": "gateway",
+                        "token_type": "api_key", "status": "active", "gateway_url": gateway,
+                        "created_at": now, "updated_at": now,
+                    },
+                )
+                .upsert(true)
+                .await
+                .unwrap();
+            let mut service = catalog.clone();
+            let url = resolve_gateway_url_override(&db, &owner, &mut service)
+                .await
+                .unwrap();
+            assert_eq!(url.as_deref(), Some(gateway));
+            assert_eq!(service.identity_include_principal, same, "{gateway}");
+            assert_eq!(service.identity_include_client, same, "{gateway}");
+        }
+        db.drop().await.unwrap();
+    }
 
     #[tokio::test]
     async fn foreign_explicit_selector_cannot_reveal_slug_or_catalog_mismatch() {
