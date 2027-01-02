@@ -356,22 +356,32 @@ Each service explicitly opts into which claims to include:
 - `identity_include_email` -- Email address
 - `identity_include_name` -- Display name
 - `identity_include_principal` -- [Signed caller kind and verified agent identifiers](#principal-claims)
+- `identity_include_client` -- [OAuth app ID for a person](#principal-claims)
 
 ### Principal claims
 
-A platform administrator can set `identity_include_principal` on an HTTP catalog service. The default is false because a persistent key ID lets receivers correlate requests. This switch applies to signed identity tokens in `jwt` or `both` mode and to [active ordinary key introspection](AGENT_ISOLATION.md#service-bound-agent-key-introspection). It adds no plain headers. User connections cannot set or override it. Changing it takes effect on the next resolution, including for existing connections. A change to the catalog base URL or destination targets clears the switch unless an administrator explicitly enables it for the new destination.
+Only a platform administrator can set `identity_include_principal` and `identity_include_client` on an HTTP catalog service. Both default to false. User connections cannot set or override them. Changes apply on the next resolution, including for existing connections. Changing the catalog base URL or destination targets clears each setting unless an administrator explicitly enables it in the same update.
+
+`identity_include_principal` adds caller information to signed identity tokens in `jwt` or `both` mode and to [active ordinary key introspection](AGENT_ISOLATION.md#service-bound-agent-key-introspection). A persistent key ID lets receivers correlate requests.
+
+`identity_include_client` adds `client_id` only to signed identities for the service's own destination. An administrator can enable it independently. It has no effect on claims while `identity_include_principal` is off. Neither setting adds plain headers.
+
+When the client setting is off, signed claims and approval digests keep their previous form. Enabling it changes the execution authority for that destination. A pending approval for the previous configuration cannot authorize the new disclosure.
 
 | Field | Meaning |
 | --- | --- |
 | `principal_kind` | `person` for a session or ordinary user access token, `service_account` for client credentials, `agent` for key, relay or delegated calls and server operations on behalf of an owner |
+| `client_id` | The ID of the OAuth app to which NyxID issued the person's access token. Only a `person` can carry this claim. Sessions, keys, relays, service accounts and delegated tokens omit it. A missing `client_id` means the app is unknown. |
 | `api_key_id` | Authenticated parent key ID, including login children, scheduled keys and verified relay bindings. Matches ordinary key introspection's `jti`. The assertion's own `jti` stays unique per issuance. |
 | `owner_sub` | The person or organization responsible for a keyed agent. For an ordinary key this equals `sub`. For a shared specialist it identifies the agent owner while `sub` remains the actor. |
 | `org_id` | Organization subject for an organization-owned key or an organization-bound agent. Using an organization connection alone does not establish this binding. |
 | `agent_id` | Durable agent ID from the verified assistant thread. It survives key replacement. Names and credential IDs cannot substitute for it. |
-| `owner_turn` | Exact turn of a private agent conversation started by its owner. |
+| `owner_turn` | Exact running turn of a private agent conversation that belongs to its owner. It does not say who sent the message. |
 | `owner_session` | Opaque keyed reference to the person's own signed-in session, carried as a string. |
 
-The last two fields appear only for a service selected by an active confidential app with client key renewal enabled. A [caller exchange](OIDC.md#acting-for-a-caller) requires one of these references. NyxID verifies the same owner's running turn or live authenticated session and current MFA requirement in the issuance transaction. A person label alone gives no exchange authority. Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling the switch. Older issuers omit these claims.
+NyxID signs `client_id` only for a person using an OAuth app's own access token, or for a machine job started with one, when both service settings are on. It never signs `client_id` and `owner_session` together. A service receives owner references only if it includes principal claims and an active confidential app with client key renewal enabled selects it for [caller exchange](OIDC.md#acting-for-a-caller). NyxID signs `owner_session` only for the person's own sign-in, never through an app. It signs `owner_turn` only for a running turn in the owner's private conversation. The exchange refuses a turn that a connected app started, so the reference alone does not prove that the owner sent the message. To exchange a signed identity, the app needs one of these references. NyxID verifies the same owner's running turn or live session and current MFA requirements in the issuance transaction. A person label alone grants no exchange authority.
+
+Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling either setting. Older issuers omit these claims.
 
 The [new CMA agent form](chat/14-guild.md#personal-cma-agents) has one narrow
 exception for background execution. The sealed workspace job retains only

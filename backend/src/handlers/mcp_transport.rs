@@ -5532,6 +5532,8 @@ fn tool_failure_with_outcome_and_diagnostic(
 /// Build the execution context passed to `mcp_service::execute_tool` from
 /// the authenticated MCP caller -- API key identity + node scope.
 fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext<'a> {
+    use crate::services::identity_service::{PrincipalClaims, RequestToken};
+
     let mut restrictions = jwt::TokenRestrictionClaims::from_authenticated_scope(
         &auth.scope,
         auth.resource_uris.as_deref(),
@@ -5542,21 +5544,22 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     );
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
-        principal: Box::new(
-            crate::services::identity_service::PrincipalClaims::for_request(
-                &auth.auth_method,
-                &auth.user_id,
-                auth.api_key_id.as_deref(),
-                auth.chat.as_ref(),
-                auth.org_agent_access.as_deref(),
-                match auth.program_identity.as_ref() {
+        principal: Box::new(PrincipalClaims::for_request(
+            &auth.auth_method,
+            &auth.user_id,
+            auth.api_key_id.as_deref(),
+            auth.chat.as_ref(),
+            auth.org_agent_access.as_deref(),
+            RequestToken {
+                jti: match auth.program_identity.as_ref() {
                     Some(programs::Identity::Access(claims)) => Some(claims.jti.as_str()),
                     _ => None,
                 },
-                auth.parent_session_id.as_deref(),
-                auth.oauth_client_id.is_some() || auth.acting_client_id.is_some(),
-            ),
-        ),
+                session_id: auth.parent_session_id.as_deref(),
+                oauth_client_id: auth.oauth_client_id.as_deref(),
+                acting_client_id: auth.acting_client_id.as_deref(),
+            },
+        )),
         strict_response_utf8: false,
         execution_permission: auth.execution_permission.as_ref(),
         attachment_owner_key: auth.attachment_chat().is_some(),
@@ -12706,6 +12709,7 @@ mod tests {
         assert!(matches!(
             *mcp_exec_context(&auth).principal,
             PrincipalClaims::Person {
+                client_id: None,
                 owner_session: Some(_)
             }
         ));
@@ -12714,6 +12718,7 @@ mod tests {
         assert!(matches!(
             *mcp_exec_context(&auth).principal,
             PrincipalClaims::Person {
+                client_id: Some(_),
                 owner_session: None
             }
         ));

@@ -850,6 +850,13 @@ fn held_execution_fingerprint_binds_credentials_within_the_process_and_preserves
     assert!(pool == execution_projection_digest(&target, false));
     target.base_url.push_str("/different");
     assert!(pool != execution_projection_digest(&target, false));
+
+    target.service.identity_include_principal = true;
+    let principal = execution_digest(&target);
+    target.service.identity_include_client = true;
+    assert_ne!(execution_digest(&target), principal);
+    target.service.identity_include_client = false;
+    assert_eq!(execution_digest(&target), principal);
 }
 
 #[tokio::test]

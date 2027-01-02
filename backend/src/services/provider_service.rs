@@ -6997,6 +6997,7 @@ pub async fn seed_default_services(
             identity_include_email: false,
             identity_include_name: false,
             identity_include_principal: false,
+            identity_include_client: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,

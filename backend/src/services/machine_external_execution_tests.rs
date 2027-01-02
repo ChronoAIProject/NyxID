@@ -462,6 +462,46 @@ async fn external_real_oauth_jwt_mcp_auth_preserves_consent_and_client_through_d
         .await
         .unwrap();
     assert_eq!(auth.oauth_client_id.as_deref(), Some(client.id.as_str()));
+    use crate::services::identity_service;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let caller = identity_service::PrincipalClaims::from_auth(&auth);
+    let principal = identity_service::Principal::from(&test_user(&f.owner, UserType::Person));
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.identity_propagation_mode = "jwt".into();
+    catalog.identity_include_principal = true;
+    catalog.identity_include_email = false;
+    let audience = catalog.identity_jwt_audience.as_deref().unwrap();
+    for enabled in [true, false] {
+        catalog.identity_include_client = enabled;
+        let token = identity_service::generate_identity_assertion(
+            &f.state.jwt_keys,
+            &f.state.config,
+            &principal,
+            &caller,
+            &catalog,
+            &f.state.db,
+        )
+        .await
+        .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-nyxid-identity-token", token.as_str().parse().unwrap());
+        let claims = identity_service::verified_assertion(&f.state, &headers, audience);
+        assert_eq!(claims["principal_kind"], "person");
+        if enabled {
+            assert_eq!(claims["client_id"], client.id.as_str());
+        } else {
+            let expected = format!(
+                r#"{{"sub":"{}","iss":"{}","aud":"{audience}","exp":{},"iat":{},"jti":{},"nyx_service_id":"{}","roles":[],"groups":[],"permissions":[],"principal_kind":"person"}}"#,
+                f.owner,
+                f.state.config.jwt_issuer,
+                claims["exp"],
+                claims["iat"],
+                claims["jti"],
+                catalog.id,
+            );
+            assert!(token.split('.').nth(1).unwrap() == URL_SAFE_NO_PAD.encode(expected));
+        }
+    }
     assert!(auth.api_key_id.is_none());
     assert!(auth.assistant_chat.is_none());
     // Recovery uses only the persisted binding, so a cache-empty replica or a

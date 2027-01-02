@@ -1784,6 +1784,8 @@ template value follows the rules in [Catalog Endpoint Discovery](API_DISCOVERY.m
       "identity_include_user_id": false,
       "identity_include_email": false,
       "identity_include_name": false,
+      "identity_include_principal": false,
+      "identity_include_client": false,
       "identity_jwt_audience": null,
       "created_by": "550e8400-e29b-41d4-a716-446655440000",
       "created_at": "2025-01-15T10:30:00+00:00",
@@ -1930,6 +1932,8 @@ When `auth_type` (or `auth_method`) is set to `"oidc"`, NyxID automatically prov
   "identity_include_user_id": false,
   "identity_include_email": false,
   "identity_include_name": false,
+  "identity_include_principal": false,
+  "identity_include_client": false,
   "identity_jwt_audience": null,
   "created_by": "550e8400-e29b-41d4-a716-446655440000",
   "created_at": "2025-06-01T10:00:00+00:00",
@@ -1999,6 +2003,8 @@ Get a single downstream service by ID.
   "identity_include_user_id": false,
   "identity_include_email": false,
   "identity_include_name": false,
+  "identity_include_principal": false,
+  "identity_include_client": false,
   "identity_jwt_audience": null,
   "created_by": "550e8400-e29b-41d4-a716-446655440000",
   "created_at": "2025-06-01T10:00:00+00:00",
@@ -2024,6 +2030,11 @@ curl http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890abcdef 
 ---
 
 #### PUT /api/v1/services/{service_id}
+
+Service reads include `identity_include_principal` and `identity_include_client`.
+Both default to false. Only a platform administrator can change them on an
+HTTP catalog service. A change to the base URL or destination targets resets
+each setting unless the same request explicitly enables it.
 
 Service reads include the optional `identity_token_issuer`, `available_issuers`
 (default first) and `recommended_issuer` (`ISSUER_URL` if set). Service creation
@@ -2057,7 +2068,8 @@ Update a downstream service. Only the provided fields are updated (partial updat
 | `identity_include_user_id`  | boolean | No | Include `X-NyxID-User-Id` header when propagating identity |
 | `identity_include_email`    | boolean | No | Include `X-NyxID-User-Email` header when propagating identity |
 | `identity_include_name`     | boolean | No | Include `X-NyxID-User-Name` header when propagating identity |
-| `identity_include_principal` | boolean | No | Admin only, HTTP catalog service. Enable [signed principal claims and ordinary key introspection fields](SECURITY.md#principal-claims). Defaults to false. This setting is read from the catalog and is excluded from connection identity resync. |
+| `identity_include_principal` | boolean | No | Enable [signed caller kind, agent identifiers and ordinary key introspection fields](SECURITY.md#principal-claims). |
+| `identity_include_client` | boolean | No | Include the OAuth app's `client_id` in a person's signed identity at the service's own destination. The setting has no effect on claims while `identity_include_principal` is off. |
 | `identity_jwt_audience`     | string  | No | Custom JWT `aud` claim for identity assertions (defaults to service `base_url`) |
 | `identity_token_issuer` | string or null | No | HTTP catalog service assertion `iss`. Use an exact entry from `available_issuers`. Omit to preserve, send null to restore the default. Same write permissions as `identity_jwt_audience`. |
 
@@ -2141,7 +2153,9 @@ including connections whose settings were customized. The fields are
 `forward_access_token`, `inject_delegation_token` and `delegation_token_scope`.
 The same authority and audit include `identity_token_issuer`. It is always read
 from the live catalog, so no connection copy or resync is needed for an issuer
-change. Connections whose stored values already match are not rewritten, so their
+change. The proxy also reads `identity_include_principal` and
+`identity_include_client` directly from the catalog. Resync excludes both.
+Connections whose stored values already match are not rewritten, so their
 `updated_at` and history are unchanged. It also clears a pending or failed
 identity propagation marker on the service. It does not touch stored
 credentials or anyone's sign-in with the downstream service.
@@ -4826,7 +4840,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 For ordinary HTTP requests by UUID, slug or selected pool, NyxID matches `Idempotency-Key` case-insensitively and forwards one unchanged value on every direct or node attempt, including failover. Identical values collapse to one. Different values, invalid UTF-8 or a conflict with any non-overridable catalog or user default return HTTP 400 (`validation_error`) before dispatch. Overridable defaults yield to the caller. Defaults cannot supply a missing key. The proxy rejects credential injection under this name. Scheduled operations retain their separate server-owned replay policy. The resource-request proof still refuses requests carrying a key.
 
-**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime). A catalog administrator can opt in to [principal kind and agent IDs](SECURITY.md#principal-claims) with `identity_include_principal`.
+**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime). A platform administrator can opt in to [caller kind and agent IDs](SECURITY.md#principal-claims) with `identity_include_principal`. Enabling `identity_include_client` as well adds the OAuth app ID for a person using an app.
 
 **Credential Delegation:** If the service has provider requirements configured, NyxID resolves the user's provider tokens and injects them into the outbound request. Required provider tokens cause the request to fail if missing; optional tokens are silently skipped.
 
