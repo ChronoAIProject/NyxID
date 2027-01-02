@@ -253,9 +253,9 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
     );
     row.error_code = Some("outcome_unknown".into());
     let unknown = ActionOutcomeResponse::from_message(&row).unwrap();
-    assert!(!unknown.complete);
-    assert!(unknown.retry_warning.is_some());
-    assert!(!unknown.summary.contains("No actions"));
+    assert!(unknown.complete);
+    assert!(unknown.retry_warning.is_none());
+    assert_eq!(unknown.summary, "No actions were taken.");
     row.error_code = None;
     row.activity_count = Some(1);
     let incomplete = ActionOutcomeResponse::from_message(&row).unwrap();
@@ -285,4 +285,133 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
     assert!(!ActionOutcomeResponse::from_message(&row).unwrap().complete);
     row.status = "completed".into();
     assert!(ActionOutcomeResponse::from_message(&row).is_none());
+}
+
+fn failed_actions(code: &str, activities: Vec<bson::Document>) -> ActionOutcomeResponse {
+    let row = bson::from_document::<AssistantMessage>(doc! {
+        "_id":"reply", "conversation_id":"c", "user_id":OWNER, "seq":1_i64,
+        "turn_id":"t", "role":"assistant", "text":"", "status":"failed", "error_code":code,
+        "created_at":bson::DateTime::now(), "activity_count":activities.len() as i64,
+        "activities":activities, "attachments":[]
+    })
+    .unwrap();
+    ActionOutcomeResponse::from_message(&row).unwrap()
+}
+
+fn failed_call(label: &str) -> bson::Document {
+    doc! {"id":label, "label":label, "status":"error",
+    "started_at":bson::DateTime::now(), "ended_at":bson::DateTime::now()}
+}
+
+#[test]
+fn failed_reply_distinguishes_local_and_provider_refusals() {
+    for stage in [
+        "policy_refusal",
+        "invalid_request",
+        "connection_unavailable",
+    ] {
+        let mut call = failed_call("send");
+        call.insert("service_outcome", doc! {"stage":stage});
+        let result = failed_actions("turn_lost", vec![call]);
+        assert_eq!(result.actions[0].status, "refused");
+        assert_eq!(result.actions[0].summary, "Refused: send");
+        assert!(result.retry_warning.is_none());
+    }
+    let mut call = failed_call("send");
+    call.insert(
+        "service_outcome",
+        doc! {"stage":"downstream", "downstream_status":403},
+    );
+    let result = failed_actions("turn_lost", vec![call]);
+    assert_eq!(result.actions[0].status, "failed");
+    assert_eq!(result.actions[0].summary, "Failed: send");
+    assert!(result.retry_warning.is_none());
+}
+
+#[test]
+fn failed_reply_only_names_completed_changes_in_the_warning() {
+    let mut read = failed_call("lookup");
+    read.insert("action_class", "read");
+    read.insert("status", "completed");
+    let mut write = failed_call("send");
+    write.insert("action_class", "change");
+    write.insert("status", "completed");
+    let result = failed_actions("model_interrupted", vec![read, write]);
+    assert_eq!(result.actions[0].status, "completed");
+    assert_eq!(
+        result.retry_warning.as_deref(),
+        Some(
+            "This request already did the following: Completed tool call: send. Retrying may repeat it."
+        )
+    );
+}
+
+#[test]
+fn failed_reply_unknown_outcome_depends_on_unfinished_calls() {
+    let mut call = failed_call("lookup");
+    call.insert("action_class", "read");
+    let ended = failed_actions("outcome_unknown", vec![call.clone()]);
+    assert!(ended.complete);
+    assert!(ended.retry_warning.is_none());
+    call.remove("ended_at");
+    call.insert("status", "running");
+    let running = failed_actions("outcome_unknown", vec![call]);
+    assert!(!running.complete);
+    assert!(running.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_legacy_actions_are_never_classified_by_label() {
+    let mut call = failed_call("nyxid__list_schedules");
+    let old = failed_actions("idle_timeout", vec![call.clone()]);
+    assert_eq!(old.actions[0].status, "uncertain");
+    assert_eq!(
+        old.actions[0].summary,
+        "Outcome uncertain: nyxid__list_schedules"
+    );
+    assert_eq!(
+        old.summary,
+        "Some actions may have taken effect. Review their results before trying again."
+    );
+    assert_eq!(
+        old.retry_warning.as_deref(),
+        Some("Some actions may already have taken effect. Retrying may repeat them.")
+    );
+    call.insert("status", "completed");
+    let old = failed_actions("idle_timeout", vec![call]);
+    assert_eq!(
+        old.actions[0].summary,
+        "Completed tool call: nyxid__list_schedules"
+    );
+    assert!(old.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_unconfirmed_change_and_unknown_tool_are_uncertain() {
+    let mut call = failed_call("send");
+    call.insert("action_class", "change");
+    call.insert(
+        "service_outcome",
+        doc! {"stage":"response_body","downstream_status":403},
+    );
+    let result = failed_actions("model_silent", vec![call, failed_call("unknown_tool")]);
+    for item in result.actions {
+        assert_eq!(item.status, "uncertain");
+    }
+    assert!(result.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_model_errors_keep_fixed_public_messages() {
+    for (code, message) in [
+        ("model_silent", "The AI model stopped answering."),
+        (
+            "model_connection_lost",
+            "The connection to the AI model was lost.",
+        ),
+    ] {
+        let error = engine::TurnError::new(code);
+        assert_eq!(error.code, code);
+        assert_eq!(error.message.as_ref(), message);
+    }
 }

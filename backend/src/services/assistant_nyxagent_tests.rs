@@ -4378,6 +4378,10 @@ async fn retry_rejects_unknown_and_incomplete_effect_evidence() {
         .await
         .unwrap();
     let unknown_id = unknown.active_turn.as_ref().unwrap().turn_id.clone();
+    test_activity_started_with_digest(&db, &user, &first.id, "send", Some("digest"))
+        .await
+        .unwrap()
+        .unwrap();
     settle(&db, keys, &user, &unknown, "", Some("outcome_unknown")).await;
     let unknown_reply = db
         .collection::<AssistantMessage>(MESSAGES)

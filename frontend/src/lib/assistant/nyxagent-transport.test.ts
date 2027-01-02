@@ -1106,6 +1106,53 @@ describe("NyxAgent server-backed transport", () => {
     );
   });
 
+  it.each([
+    ["outcome_unknown", "The assistant could not complete this turn.", "may have taken effect"],
+    ["model_interrupted", "The model's response was interrupted.", "check them"],
+    ["turn_lost", "This turn was interrupted.", "check which actions"],
+    ["internal_error", "NyxBot hit an internal error on this turn.", "Check which actions"],
+    ["idle_timeout", "The assistant stopped responding.", "Check what it already did"],
+  ])("only asks for a review when %s has possible changes or incomplete evidence", async (code, reason, warning) => {
+    for (const [complete, changed] of [[true, false], [true, true], [false, false]] as const) {
+      const page = history();
+      page.messages[1] = { ...page.messages[1]!, status: "failed", error_code: code,
+        action_outcome: { complete, summary: "Recorded calls", retry_warning: changed ? "Retrying may repeat it." : null,
+          actions: [{ activity_id: "a", label: "call", status: changed ? "completed" : "failed", summary: "Call" }] } };
+      globalThis.__nyxidAssistantHttpMock = () => json(page);
+      const transport = new NyxAgentTransport();
+      await transport.history(id);
+      const notice = transport.session(id).messages.at(-1)?.error;
+      if (complete && !changed) expect(notice).toBe(reason);
+      else expect(notice).toContain(warning);
+    }
+  });
+
+  it.each([
+    ["en", "The AI model stopped answering.", "The connection to the AI model was lost.", "Nothing was changed. You can try again.", "Failed: lookup", "Refused: send"],
+    ["zh-CN", "AI 模型停止了响应。", "与 AI 模型的连接已中断。", "没有任何更改。你可以重试。", "失败：lookup", "已拒绝：send"],
+    ["zh-TW", "AI 模型停止回應。", "與 AI 模型的連線已中斷。", "沒有任何變更。你可以再試一次。", "失敗：lookup", "已拒絕：send"],
+  ])("shows the model failure and action results in %s", async (locale, silent, lost, summary, failed, refused) => {
+    if (locale !== "en") appI18n.addResourceBundle(locale, "app", locale === "zh-CN" ? cn : tw, true, true);
+    await appI18n.changeLanguage(locale);
+    try {
+      expect(storedError("model_connection_lost")).toBe(lost);
+      const page = history();
+      page.messages[1] = { ...page.messages[1]!, status: "failed", error_code: "model_silent",
+        action_outcome: { complete: true, summary: "Nothing was changed. You can try again.", retry_warning: null, actions: [
+          { activity_id: "a", label: "lookup", status: "failed", summary: "Failed: lookup" },
+          { activity_id: "b", label: "send", status: "refused", summary: "Refused: send" },
+        ] } };
+      globalThis.__nyxidAssistantHttpMock = () => json(page);
+      const transport = new NyxAgentTransport();
+      await transport.history(id);
+      const view = render(createElement(ChatMessageList, { session: transport.session(id), bottomInset: 0 }));
+      for (const text of [silent, summary, failed, refused]) expect(screen.getByText(text)).toBeVisible();
+      view.unmount();
+    } finally {
+      await appI18n.changeLanguage("en");
+    }
+  });
+
   it("keeps the idle-timeout warning uncertainty-aware when restoring a transcript", async () => {
     const page = history();
     page.messages[1] = { ...page.messages[1]!, status: "failed", error_code: "idle_timeout" };
