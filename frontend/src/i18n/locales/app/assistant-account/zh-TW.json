@@ -598,6 +598,7 @@
   "The agent reads this while it works.": "代理程式會在工作時看到這則訊息。",
   "The app can see setup progress and the IDs of the workspace, agents and departments created here.": "應用程式可查看設定進度，以及在這裡建立的工作區、代理程式和部門的 ID。",
   "The app can see the result. Your choice of specialist stays private.": "應用程式可以查看結果。你選擇的專家不會透露給應用程式。",
+  "The app no longer tracks the revised plan, but you can confirm it in <chat>your private chat</chat>.": "應用程式不再追蹤修改後的計畫，你可以在<chat>私人聊天</chat>中確認該計畫。",
   "The app {{name}} is asking for these changes.": "應用程式 {{name}} 請求進行以下變更。",
   "The appointment may have succeeded. Check the coordinator in Workspace settings.": "任命可能已成功。請在工作區設定中查看目前的協調員。",
   "The approval has expired. Nothing was sent. Make a new request.": "這次核准已過期。未傳送任何請求。請重新提出請求。",

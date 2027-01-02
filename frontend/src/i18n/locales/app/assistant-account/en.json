@@ -598,6 +598,7 @@
   "The agent reads this while it works.": "The agent reads this while it works.",
   "The app can see setup progress and the IDs of the workspace, agents and departments created here.": "The app can see setup progress and the IDs of the workspace, agents and departments created here.",
   "The app can see the result. Your choice of specialist stays private.": "The app can see the result. Your choice of specialist stays private.",
+  "The app no longer tracks the revised plan, but you can confirm it in <chat>your private chat</chat>.": "The app no longer tracks the revised plan, but you can confirm it in <chat>your private chat</chat>.",
   "The app {{name}} is asking for these changes.": "The app {{name}} is asking for these changes.",
   "The appointment may have succeeded. Check the coordinator in Workspace settings.": "The appointment may have succeeded. Check the coordinator in Workspace settings.",
   "The approval has expired. Nothing was sent. Make a new request.": "The approval has expired. Nothing was sent. Make a new request.",
