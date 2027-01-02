@@ -288,6 +288,20 @@ async fn destination_and_person_limits_apply_without_undoing_approval() {
     f.app = public.merge(private).with_state(f.state.clone());
     let id = f.hint(ALLOW, decision, StatusCode::NO_CONTENT).await;
     assert!(Uuid::parse_str(&id).is_ok());
+    let audit = f
+        .state
+        .db
+        .collection::<Document>(audit_log::COLLECTION_NAME);
+    for outcome in ["not_configured", "skipped"] {
+        assert_eq!(
+            audit
+                .count_documents(doc! {"event_type":"oauth_app_access_requested",
+                "event_data.result":outcome, "event_data.client_id":&f.client})
+                .await
+                .unwrap(),
+            1
+        );
+    }
     f.state
         .db
         .collection::<Document>(session::COLLECTION_NAME)

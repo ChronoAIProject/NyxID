@@ -233,12 +233,17 @@ function AppConsent({ owner, search }: {
     "ready" | "saving" | "done" | "declined" | "failed" | "unavailable" | "unchanged"
   >("ready");
   const access = useRef<AbortController | null>(null);
+  const returnBy = useRef(0);
   useEffect(() => () => access.current?.abort(), []);
   const [delivered, setDelivered] = useState<boolean>();
   const [back] = useState(() => appConsentReturn(document.referrer));
   useEffect(() => {
-    if (!back || (status !== "declined" && (status !== "done" || delivered === undefined))) return;
-    const timer = window.setTimeout(() => window.location.replace(back), 1500);
+    if (!back || (status !== "declined" && status !== "done")) return;
+    const delay = status === "declined" ? 1500 : delivered ? 0 : Math.max(0, returnBy.current - Date.now());
+    const timer = window.setTimeout(() => {
+      access.current?.abort();
+      window.location.replace(back);
+    }, delay);
     return () => window.clearTimeout(timer);
   }, [back, status, delivered]);
   const app = params.get("app");
@@ -282,12 +287,15 @@ function AppConsent({ owner, search }: {
     setStatus("saving");
     const controller = new AbortController();
     access.current = controller;
+    returnBy.current = Date.now() + 10_000;
     try {
       const response = await apiFetch("/users/me/app-consent/allow", {
         method: "POST", body: { review: review.review, service_ids: choices },
       });
       setStatus("done");
-      void afterPress(response, controller.signal).then(setDelivered);
+      void afterPress(response, controller.signal).then(ready => {
+        if (!controller.signal.aborted) setDelivered(ready);
+      });
     } catch {
       setReview(undefined);
       setChoices([]);

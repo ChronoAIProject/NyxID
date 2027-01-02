@@ -46,6 +46,12 @@ impl Approval {
     }
 }
 
+enum Delivery {
+    Ready,
+    Pending,
+    NotConfigured,
+}
+
 impl Press {
     // Consume before sending. Parallel repeats cannot both sign, a success
     // leaves nothing to replay, and rotating the ID never extends the deadline.
@@ -83,7 +89,7 @@ impl Press {
         Some(id)
     }
 
-    async fn send(&mut self, state: &AppState, auth: &AuthUser) -> AppResult<bool> {
+    async fn send(&mut self, state: &AppState, auth: &AuthUser) -> AppResult<Delivery> {
         let browser = Browser::authenticated(auth)?;
         let owner = browser.user.to_string();
         if self.session != binding(&owner, browser.sid) {
@@ -92,14 +98,16 @@ impl Press {
         let db = &state.db;
         let mut session = db.client().start_session().await?;
         let (_, service) = caller_target(db, &mut session, &self.client).await?;
-        if service.id != self.service
-            || service.service_type != "http"
+        if service.id != self.service {
+            return Err(denied());
+        }
+        if service.service_type != "http"
             || service.requires_user_credential
             || service.auth_method != "none"
             || !service.identity_include_principal
             || !matches!(service.identity_propagation_mode.as_str(), "jwt" | "both")
         {
-            return Err(denied());
+            return Ok(Delivery::NotConfigured);
         }
         catalog_service::enforce_catalog_read_access(db, &owner, &service).await?;
         let grant = consent_service::check_consent(db, &owner, &self.client, caller::SCOPE)
@@ -118,8 +126,9 @@ impl Press {
             return Err(denied());
         }
         self.target = Some(target);
-        let mut url =
-            proxy_destination::signed_service_base(&service.base_url).ok_or_else(denied)?;
+        let Some(mut url) = proxy_destination::signed_service_base(&service.base_url) else {
+            return Ok(Delivery::NotConfigured);
+        };
         url.path_segments_mut()
             .map_err(|_| denied())?
             .pop_if_empty()
@@ -128,9 +137,12 @@ impl Press {
             .approved_private_base_url
             .as_deref()
             .filter(|_| service.owner_user_id.is_none());
-        let client = proxy_destination::http::for_url(approved, &service.base_url, &url, false)
-            .map_err(|_| denied())?
-            .single_attempt()?;
+        let Ok(clients) =
+            proxy_destination::http::for_url(approved, &service.base_url, &url, false)
+        else {
+            return Ok(Delivery::NotConfigured);
+        };
+        let client = clients.single_attempt()?;
         enforce_platform_user_limit(db, state.platform_user_rate_limit, &service.id, &owner)
             .await?;
         let person = browser.check(db, &mut session).await?;
@@ -148,20 +160,26 @@ impl Press {
             return Err(denied());
         }
         // Never read or format a downstream body, request, response or transport error.
-        Ok(client
+        let ready = client
             .post(url)
             .timeout(Duration::from_secs(5))
             .header("X-NyxID-Identity-Token", header)
             .send()
             .await
-            .is_ok_and(|r| r.status() == StatusCode::NO_CONTENT))
+            .is_ok_and(|r| r.status() == StatusCode::NO_CONTENT);
+        Ok(if ready {
+            Delivery::Ready
+        } else {
+            Delivery::Pending
+        })
     }
 
     pub(crate) async fn notify(mut self, state: &AppState, auth: &AuthUser) -> String {
         let result = self.send(state, auth).await;
         let outcome = match result {
-            Ok(true) => "ready",
-            Ok(false) => "pending",
+            Ok(Delivery::Ready) => "ready",
+            Ok(Delivery::Pending) => "pending",
+            Ok(Delivery::NotConfigured) => "not_configured",
             Err(_) => "skipped",
         };
         let _ = audit_service::log_actor_event(
@@ -175,12 +193,12 @@ impl Press {
         )
         .await;
         match result {
-            Ok(true) => "ready".into(),
-            Ok(false) | Err(AppError::RateLimited) => self
+            Ok(Delivery::Ready) => "ready".into(),
+            Ok(Delivery::Pending) | Err(AppError::RateLimited) => self
                 .save(&state.db)
                 .await
                 .map_or_else(|| "pending".into(), |id| id.to_string()),
-            Err(_) => "pending".into(),
+            Ok(Delivery::NotConfigured) | Err(_) => "pending".into(),
         }
     }
 }

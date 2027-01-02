@@ -199,6 +199,44 @@ describe("App consent inside NyxID", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
+  it.each([true, false])("returns on success or ten seconds after the press (answers: %s)", async answers => {
+    vi.spyOn(document, "referrer", "get").mockReturnValue(window.location.origin + "/assistant?c=thread");
+    const replace = vi.spyOn(window.location, "replace").mockImplementation(() => undefined);
+    const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
+    const send = mockDisclosureForApp(false, false, "defaults", false, id);
+    setSearch({ app: "app-id", service: ["one", "two"] });
+    render(<OAuthConsentPage />);
+    const button = await screen.findByRole("button", { name: "Allow access" });
+    vi.useFakeTimers();
+    try {
+      send.mockImplementationOnce(async () => {
+        await new Promise(resolve => window.setTimeout(resolve, 5000));
+        return new Response(null, { status: 204, headers: { "X-NyxID-App-Access": id } });
+      }).mockImplementationOnce(async (_, init) => {
+        if (answers) return new Response(null, { status: 204 });
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("left page")));
+        });
+      });
+      await act(async () => { fireEvent.click(button); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(replace).not.toHaveBeenCalled();
+      if (!answers) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(2999); });
+        expect(replace).not.toHaveBeenCalled();
+      }
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(replace).toHaveBeenCalledExactlyOnceWith("/assistant?c=thread");
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      const repeats = send.mock.calls.filter(([url]) => String(url).endsWith("/retry"));
+      expect(repeats).toHaveLength(1);
+      if (!answers) expect(repeats[0]?.[1]?.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the approval while the open page repeats only the access call", async () => {
     const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
     const send = mockDisclosureForApp(false, false, "defaults", false, id);
