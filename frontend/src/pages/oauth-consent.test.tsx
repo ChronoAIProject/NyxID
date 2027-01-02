@@ -250,7 +250,7 @@ describe("App consent inside NyxID", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it.each([true, false])("returns on success or ten seconds after the press (answers: %s)", async answers => {
+  async function openFromChat() {
     vi.spyOn(document, "referrer", "get").mockReturnValue(window.location.origin + "/assistant?c=thread");
     const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
     const send = mockDisclosureForApp(false, false, "defaults", false, id);
@@ -263,6 +263,38 @@ describe("App consent inside NyxID", () => {
     vi.spyOn(window.location, "replace").mockImplementation(url => history.replace(String(url)));
     render(<RouterProvider router={router} />);
     const button = await screen.findByRole("button", { name: "Allow access" });
+    return { button, history, id, send };
+  }
+
+  it.each(["pending", "absent"])("explains pickup only after returning when the access header is %s", async header => {
+    const { button, history, send } = await openFromChat();
+    vi.useFakeTimers();
+    try {
+      send.mockImplementationOnce(async () => {
+        await new Promise(resolve => window.setTimeout(resolve, 5000));
+        return new Response(null, {
+          status: 204, headers: header === "absent" ? undefined : { "X-NyxID-App-Access": header },
+        });
+      });
+      await act(async () => { fireEvent.click(button); });
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.getByText(/Access granted/)).toBeVisible();
+      expect(screen.queryByText(/on your next call/)).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(4999));
+      expect(history.location.pathname).toBe("/oauth-consent");
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(history.location.href).toBe("/assistant?c=thread");
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      expect(screen.getByText(/Review app will pick up your access/)).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(11_000));
+      expect(screen.queryByText(/on your next call/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])("returns on success or ten seconds after the press (answers: %s)", async answers => {
+    const { button, history, id, send } = await openFromChat();
     vi.useFakeTimers();
     try {
       send.mockImplementationOnce(async () => {

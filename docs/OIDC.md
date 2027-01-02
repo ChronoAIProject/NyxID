@@ -627,9 +627,10 @@ The `oauth_consent_granted` activity records whether this was a replacement.
 Approval returns to the originating NyxID screen when the browser supplies a known
 local referrer. After the approval response, return as soon as the app
 confirms delivery or ten seconds have elapsed since the press, whichever
-comes first. If delivery is still unconfirmed at return, the destination
-explains that the app can pick up access on the person's next call with
-their own NyxID sign-in. Without a known referrer the page shows completion in place. It never
+comes first. If delivery is still unconfirmed at return, show the explanation
+once on the destination screen. The app can pick up access on the person's
+next call with their own NyxID sign-in. Without a known referrer the consent
+page shows completion and any pickup explanation in place. It never
 redirects to the app or issues an authorization code or token.
 
 [Workspace creation](chat/14-guild.md#personal-cma-agents) and the

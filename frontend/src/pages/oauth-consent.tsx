@@ -344,7 +344,7 @@ function AppConsent({ owner, search }: {
       ) : status === "done" ? (
         <div role="status" className="space-y-3">
           <p>{translateUi("Access granted. You can go back to what you were doing.")}</p>
-          {delivered === false && review && (
+          {delivered === false && review && !(back && router) && (
             <p>{translateUi("{{app}} will pick up your access on your next call with your own NyxID sign-in.", { app: review.client_name })}</p>
           )}
         </div>
