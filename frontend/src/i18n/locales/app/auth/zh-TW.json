@@ -483,6 +483,7 @@
   "These services are required to continue. Cancel if you do not want to grant access.": "需要這些服務才能繼續。如果你不想授予存取權限，請取消。",
   "These services requested by the app are not connected or unavailable for your account.": "應用程式要求的下列服務尚未連接，或你的帳號無法使用。",
   "These services stay authorized from an earlier approval. {{services}}": "以下服務保留先前的授權。{{services}}",
+  "This also ends the access you gave {{app}} to your Machines.": "你授予 {{app}} 的機器存取權限也會終止。",
   "This app may receive the account information above and use the services you approve. Continue only if you trust it.": "此應用程式可能會接收上述帳戶資訊，並使用你核准的服務。請只在信任此應用程式時繼續。",
   "This app may receive the account information above and use the services you approve. You can revoke access later from Authorized Applications.": "此應用程式可能會接收上述帳號資訊並使用你核准的服務。你之後可以在「已授權的應用程式」中撤銷存取權限。",
   "This app will be able to use all of your available services through the proxy.": "該應用程式將能夠透過代理使用你所有可用的服務。",

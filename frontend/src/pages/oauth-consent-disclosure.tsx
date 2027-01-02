@@ -181,6 +181,7 @@ export function ConsentServiceSummary({
   provenance,
   retained,
   retainedAll = false,
+  summaryOnly = false,
 }: {
   readonly id: string;
   readonly access: ServiceAccess;
@@ -190,6 +191,7 @@ export function ConsentServiceSummary({
   readonly provenance: (id: string) => readonly ConsentProvenance[];
   readonly retained?: readonly string[];
   readonly retainedAll?: boolean;
+  readonly summaryOnly?: boolean;
 }) {
   useUiTranslation();
   const includedIds = access.allow_all_services
@@ -233,7 +235,7 @@ export function ConsentServiceSummary({
       {access.allow_all_services && inventoryState !== "ready" && (
         <p>{unavailable}</p>
       )}
-      {includedIds.length > 0 && (
+      {!summaryOnly && includedIds.length > 0 && (
         <ul className="space-y-2">
           {includedIds.map((serviceId) => {
             const service = services.get(serviceId);

@@ -483,6 +483,7 @@
   "These services are required to continue. Cancel if you do not want to grant access.": "These services are required to continue. Cancel if you do not want to grant access.",
   "These services requested by the app are not connected or unavailable for your account.": "These services requested by the app are not connected or unavailable for your account.",
   "These services stay authorized from an earlier approval. {{services}}": "These services stay authorized from an earlier approval. {{services}}",
+  "This also ends the access you gave {{app}} to your Machines.": "This also ends the access you gave {{app}} to your Machines.",
   "This app may receive the account information above and use the services you approve. Continue only if you trust it.": "This app may receive the account information above and use the services you approve. Continue only if you trust it.",
   "This app may receive the account information above and use the services you approve. You can revoke access later from Authorized Applications.": "This app may receive the account information above and use the services you approve. You can revoke access later from Authorized Applications.",
   "This app will be able to use all of your available services through the proxy.": "This app will be able to use all of your available services through the proxy.",

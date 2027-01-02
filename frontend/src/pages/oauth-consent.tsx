@@ -209,6 +209,7 @@ export function appConsentReturn(referrer: string) {
 
 type AppReview = {
   readonly replaces_all?: boolean;
+  readonly ends_machine_access?: boolean;
   readonly review: string;
   readonly client_name: string;
   readonly scopes: string;
@@ -224,6 +225,7 @@ function AppConsent({ owner, search }: {
   useUiTranslation();
   useApplyTheme();
   const email = useAuthStore((state) => state.user?.email);
+  const authLoading = useAuthStore((state) => state.isLoading);
   const [params] = useState(search);
   const [review, setReview] = useState<AppReview>();
   const [choices, setChoices] = useState<string[]>([]);
@@ -243,7 +245,14 @@ function AppConsent({ owner, search }: {
     || params.getAll("service").some((id) => !id.trim())
     || [...params.keys()].some((k) => k !== "app" && k !== "service");
   useEffect(() => {
-    if (invalid || !owner) return;
+    if (invalid) return;
+    if (!owner) {
+      if (!authLoading) {
+        const returnTo = window.location.origin + window.location.pathname + window.location.search;
+        window.location.replace("/login?return_to=" + encodeURIComponent(returnTo));
+      }
+      return;
+    }
     const abort = new AbortController();
     void apiClient<AppReview | { unchanged: true }>("/users/me/app-consent/prepare", {
       method: "POST", signal: abort.signal,
@@ -255,6 +264,7 @@ function AppConsent({ owner, search }: {
       } else if (data.services.some((s) => typeof s.preselected !== "boolean")) {
         setStatus("failed");
       } else {
+        setChoices(data.services.filter((s) => s.preselected).map((s) => s.id));
         setReview(data);
       }
     }).catch((error: unknown) => {
@@ -264,11 +274,10 @@ function AppConsent({ owner, search }: {
         && details.service_unavailable === true ? "unavailable" : "failed");
     });
     return () => abort.abort();
-  }, [app, params, owner, invalid, attempt]);
+  }, [app, params, owner, invalid, attempt, authLoading]);
 
   const services = review?.services ?? [];
-  const extras = services.filter((s) => !s.preselected);
-  const selected = services.filter((s) => s.preselected || choices.includes(s.id));
+  const selected = services.filter((s) => choices.includes(s.id));
   const emptyReplacement = Boolean(review?.replaces_all && !selected.length);
   const { data } = useOAuthConsentDisclosure(services.map((s) => s.id), Boolean(review));
   const disclosures = new Map(data?.services.map((s) => [s.service_id, s]));
@@ -333,33 +342,41 @@ function AppConsent({ owner, search }: {
             }]))}
             disclosures={disclosures}
             inventoryState="ready"
-            provenance={(id) => [choices.includes(id) ? "selected" : "preselected"]}
+            provenance={(id) => [services.find((s) => s.id === id)?.preselected ? "preselected" : "selected"]}
+            summaryOnly
           />
-          {extras.length > 0 && (
-            <fieldset className="space-y-3">
-              <Label asChild><legend>{translateUi("This link also asks for:")}</legend></Label>
-              {extras.map((s) => (
-                <div key={s.id} className="flex items-start gap-3 break-words">
-                  <Checkbox id={`extra-${s.id}`} checked={choices.includes(s.id)}
-                    aria-describedby={`source-${s.id}`} disabled={status === "saving"}
-                    onCheckedChange={(checked) => setChoices((ids) => checked === true
-                      ? [...ids, s.id] : ids.filter((id) => id !== s.id))} />
-                  <div className="min-w-0">
-                    <Label htmlFor={`extra-${s.id}`}>{s.name}</Label>
-                    {s.slug !== s.name && <p className="text-13 text-muted-foreground">{s.slug}</p>}
-                    <ServiceConsentDetails id={`source-${s.id}`} orgName={s.org_name ?? null}
-                      disclosure={disclosures.get(s.id)} />
+          {[true, false].map((defaults) => {
+            const group = services.filter((s) => s.preselected === defaults);
+            return group.length > 0 && (
+              <fieldset key={String(defaults)} className="space-y-3">
+                <Label asChild><legend>{defaults ? translateUi("Preselected by app") : translateUi("This link also asks for:")}</legend></Label>
+                {group.map((s) => (
+                  <div key={s.id} className="flex items-start gap-3 break-words">
+                    <Checkbox id={`service-${s.id}`} checked={choices.includes(s.id)}
+                      className="mt-1 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                      aria-describedby={`source-${s.id}`} disabled={status === "saving"}
+                      onCheckedChange={(checked) => setChoices((ids) => checked === true
+                        ? [...ids, s.id] : ids.filter((id) => id !== s.id))} />
+                    <div className="min-w-0">
+                      <Label htmlFor={`service-${s.id}`}>
+                        <bdi>{s.name}</bdi>
+                        {s.slug !== s.name && <span className="text-muted-foreground"> · <bdi>{s.slug}</bdi></span>}
+                      </Label>
+                      {!defaults && choices.includes(s.id) && <Badge variant="secondary"><ConsentSelectionLabel provenance="selected" /></Badge>}
+                      <ServiceConsentDetails id={`source-${s.id}`} orgName={s.org_name ?? null}
+                        disclosure={disclosures.get(s.id)} />
+                    </div>
                   </div>
-                </div>
-              ))}
-            </fieldset>
-          )}
+                ))}
+              </fieldset>
+            );
+          })}
           {emptyReplacement && (
             <p role="status">{translateUi("Select at least one service to replace access to all services.")}</p>
           )}
           <p className="text-14">{translateUi("Your own agents can use this access too.")}</p>
           {review.replaces_all
-            ? <ServiceReplacementNotice app={review.client_name} />
+            ? <ServiceReplacementNotice app={review.client_name} endsMachineAccess={review.ends_machine_access} />
             : <p className="text-14">{translateUi("Earlier authorization stays in effect.")}</p>}
           <ConsentDuration disclosure={data} offline={scopes.includes("offline_access")} broker={scopes.includes("urn:nyxid:scope:broker_binding")} />
           <div className="flex flex-wrap justify-end gap-2">
