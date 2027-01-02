@@ -371,6 +371,7 @@ pub(crate) async fn receive(
                 return Err(Error::Invalid);
             }
             bytes(Answer::Question {
+                note: None,
                 text: text.to_owned(),
             })?
         }
