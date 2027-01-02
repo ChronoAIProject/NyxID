@@ -45,8 +45,12 @@ pub(crate) fn spawn(db: &Database, config: &AppConfig) -> Option<tokio::task::Jo
                     match process(&db, &issuer).await {
                         Ok(true) => {}
                         Ok(false) => break,
-                        Err(_) => {
+                        // Every server takes the oldest item. The one that loses
+                        // leaves it to the other and looks again on its next tick.
+                        Err(error) if error.is_write_conflict() => break,
+                        Err(error) => {
                             tracing::warn!(
+                                %error,
                                 "Sandbox usage validation will retry after a storage or state error"
                             );
                             break;
@@ -127,6 +131,18 @@ async fn advance_in_session(
         )
         .await;
     };
+    // Settlement selects the policy in force at its own clock. An event dated
+    // slightly ahead therefore waits until this clock has reached it.
+    let produced_at = parsed.event.produced_at_ms.bson();
+    if produced_at > now.timestamp_millis() {
+        return postpone(
+            &streams,
+            session,
+            &stream,
+            DateTime::from_millis(produced_at),
+        )
+        .await;
+    }
     let source_reason = if parsed.is_correction() {
         match prior_source_proof(db, session, &stream, &parsed).await {
             Err(Error::Unavailable) => {
@@ -278,10 +294,19 @@ async fn defer_stream(
     reason: &'static str,
 ) -> Result<bool, Error> {
     tracing::warn!("{reason}");
+    postpone(streams, session, stream, retry_at(now)).await
+}
+
+async fn postpone(
+    streams: &Collection<StreamRecord>,
+    session: &mut ClientSession,
+    stream: &StreamRecord,
+    until: DateTime,
+) -> Result<bool, Error> {
     let outcome = streams
         .update_one(
             doc! {"_id": &stream.stream_id, "revision": stream.revision},
-            doc! {"$set": {"next_attempt_at": retry_at(now)}},
+            doc! {"$set": {"next_attempt_at": until}},
         )
         .session(session)
         .await?;
