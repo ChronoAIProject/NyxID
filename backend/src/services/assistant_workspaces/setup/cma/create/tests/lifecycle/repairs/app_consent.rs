@@ -4,6 +4,8 @@ use crate::{
     services::{consent_service, oauth_client_service},
 };
 
+mod routes;
+
 impl Case {
     async fn enable_consent(&self) -> (String, Vec<String>) {
         let db = &self.state.db;

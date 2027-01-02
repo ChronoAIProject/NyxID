@@ -456,7 +456,7 @@ async fn creating_from_chat_requires_the_live_first_party_turn_not_just_chat_fie
 }
 
 #[tokio::test]
-async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_services() {
+async fn creation_card_sends_access_only_on_browser_approval_of_the_current_services() {
     use crate::{
         models::{
             assistant_acknowledgement::MandatoryConfirmation, consent, oauth_client, user_service,
@@ -469,7 +469,9 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
             proxy_service::ProxyTarget,
             token_service,
         },
+        test_utils::post_cma_consent,
     };
+    use axum::http::StatusCode;
     crate::test_utils::init_test_audit_chain_hmac_key();
     let f = owner("creation_card").await;
     set_mode(&f, AccessMode::Autopilot).await;
@@ -674,11 +676,19 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         sid: login.session_id.parse().unwrap(),
     };
     let actor = AuditActor::from_auth_user(&crate::test_utils::test_auth_user(&f.owner));
-    let view = json!(
-        card::prepare_card(&f.state, browser, &f.row.id, id)
-            .await
-            .unwrap()
+    let route = format!(
+        "conversations/{}/acknowledgements/{id}/cma-consent",
+        f.row.id
     );
+    let view = post_cma_consent(
+        &f.state,
+        &login.session_token,
+        &route,
+        json!({}),
+        StatusCode::OK,
+        None,
+    )
+    .await;
     assert_eq!(view["services"][0]["id"], model);
     let proof = view["review"].as_str().unwrap();
     *services.lock().unwrap() = json!(["model", "tools"]);
@@ -699,12 +709,29 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         0
     );
     *services.lock().unwrap() = json!(["model"]);
-    let (allowed, press) = Box::pin(card::allow_card(
-        &f.state, browser, &f.row.id, id, proof, &actor,
-    ))
-    .await
-    .unwrap();
-    assert_eq!(allowed.status, "allowed");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/v1/nyxid-access"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let allowed = post_cma_consent(
+        &f.state,
+        &login.session_token,
+        &route,
+        json!({"review":proof}),
+        StatusCode::OK,
+        Some("ready"),
+    )
+    .await;
+    assert_eq!(allowed["status"], "allowed");
     assert_eq!(
         grants
             .find_one(doc! {"client_id":client.id})
@@ -751,23 +778,6 @@ async fn creation_in_full_access_needs_the_browser_card_and_the_exact_current_se
         .unwrap()
         .is_none()
     );
-    assert!(
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .all(|r| r.method.as_str() == "GET")
-    );
-    Mock::given(method("POST"))
-        .and(path("/api/v1/nyxid-access"))
-        .respond_with(ResponseTemplate::new(204))
-        .mount(&server)
-        .await;
-    let mut auth = crate::test_utils::test_auth_user(&f.owner);
-    auth.auth_method = crate::mw::auth::AuthMethod::Session;
-    auth.session_id = Some(browser.sid);
-    assert_eq!(Box::pin(press.notify(&f.state, &auth)).await, "ready");
     assert_eq!(
         server
             .received_requests()
