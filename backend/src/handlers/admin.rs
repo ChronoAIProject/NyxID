@@ -2704,6 +2704,8 @@ pub struct ClientConsentItem {
 
 #[derive(Debug, Serialize)]
 pub struct ClientConsentListResponse {
+    pub live_caller_bindings: u64,
+    pub active_app_keys: u64,
     pub consents: Vec<ClientConsentItem>,
 }
 
@@ -2738,7 +2740,33 @@ pub async fn list_client_consents(
         });
     }
 
-    Ok(Json(ClientConsentListResponse { consents: items }))
+    // One snapshot for the two rollback counts. An unavailable read is
+    // never presented to the operator as an empty inventory.
+    let db = &state.db;
+    let mut tx = db.client().start_session().await?;
+    tx.start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
+        .await?;
+    let app = db
+        .collection::<crate::models::oauth_client::OauthClient>(
+            crate::models::oauth_client::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&client_id})
+        .session(&mut tx)
+        .await?;
+    let live_caller_bindings = if let Some(app) = app {
+        crate::services::oauth_broker_service::caller::live_count(db, &mut tx, &app).await?
+    } else {
+        0
+    };
+    let active_app_keys =
+        crate::services::key_service::client_keys::active_count(db, &mut tx, &client_id).await?;
+    tx.abort_transaction().await?;
+    Ok(Json(ClientConsentListResponse {
+        consents: items,
+        live_caller_bindings,
+        active_app_keys,
+    }))
 }
 
 #[cfg(test)]

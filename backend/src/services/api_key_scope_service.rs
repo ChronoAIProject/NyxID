@@ -1261,7 +1261,7 @@ pub async fn verify_scope_plan_precondition(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::node::{NodeMetrics, NodeStatus};
     use crate::models::org_membership::{
@@ -1278,7 +1278,7 @@ mod tests {
         }
     }
 
-    fn test_node(id: &str, owner_id: &str, status: NodeStatus) -> Node {
+    pub(crate) fn test_node(id: &str, owner_id: &str, status: NodeStatus) -> Node {
         let now = Utc::now();
         Node {
             machine: None,

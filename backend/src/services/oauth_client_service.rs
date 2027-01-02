@@ -1350,6 +1350,23 @@ async fn apply_client_update(
                 if result.matched_count == 0 {
                     return Ok(result);
                 }
+                // Revocation and the setting share one transaction. Returning
+                // to a previous service cannot restore the old proof keys.
+                let set = mutation.get_document("$set").ok();
+                let cleared = mutation
+                    .get_document("$unset")
+                    .is_ok_and(|u| u.contains_key("caller_service_id"));
+                let replacement = set.and_then(|s| s.get_str("caller_service_id").ok());
+                if cleared
+                    || replacement.is_some()
+                    || set.is_some_and(|s| s.get_bool("is_active").ok() == Some(false))
+                {
+                    let mut filter = doc! {"client_id":&client_id};
+                    if let Some(id) = replacement {
+                        filter.insert("caller_service_id", doc! {"$ne":id});
+                    }
+                    super::oauth_broker_service::caller::end_matching(db, session, filter).await?;
+                }
                 if let Some(intent) = audit.as_ref() {
                     super::security_effect_service::enqueue_in_session(
                         db,

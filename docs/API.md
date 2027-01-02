@@ -5276,6 +5276,55 @@ Authorization error pages map known error codes to fixed translated public messa
 
 NyxID implements the OpenID Connect Authorization Code flow with mandatory PKCE.
 
+#### POST /oauth/bindings
+
+Creates a [caller binding](OIDC.md#acting-for-a-caller) for a confidential
+app with both caller access and client key renewal enabled. Use HTTP Basic
+and one fresh `DPoP` proof for this method and endpoint. Send a JSON object
+with `subject_token` and `subject_token_type`. The type is
+`urn:nyxid:params:oauth:token-type:identity-assertion` for the service's
+signed call identity or `urn:ietf:params:oauth:token-type:access_token` for
+the person's sign-in or same-client access token.
+
+| Field on 201 | Value |
+|---|---|
+| `binding_id` | Opaque handle held by the app |
+| `scope` | `openid profile email roles proxy` |
+| `services` | Array of consented UserService IDs, possibly empty |
+| `access_token`, `token_type`, `expires_in` | First access token, `Bearer`, 300 seconds |
+| `limited` | Boolean, currently `false` |
+
+The token's resources always include the configured service. No refresh
+token is returned. Exchange the handle at `POST /oauth/token` using form
+fields `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+`subject_token_type=urn:nyxid:params:oauth:token-type:binding-id` and
+`subject_token` set to the handle. Use the handle within one hour, then
+within the configured idle interval. Each successful exchange returns a
+fresh five-minute Bearer token for the current grant. Do not override its
+scopes, services, nodes or resources.
+
+Return the handle at `DELETE /oauth/bindings/{binding_id}`. Both exchange
+and return require HTTP Basic and a new DPoP proof from the original
+key for the exact method and endpoint. Successful return or an absent
+binding gives 204. Use DELETE for caller bindings.
+
+| Status and error | Meaning |
+|---|---|
+| 400 `invalid_request` | Invalid input or requested grant overrides |
+| 400 `invalid_proof` | Missing or invalid proof, wrong key, invalid subject or wrong service |
+| 400 `invalid_grant` | The handle has ended or no longer exists |
+| 401 `invalid_client` | Client authentication or ownership failed, including on DELETE |
+| 403 `exchange_not_allowed` | Settings or serving support do not permit exchange |
+| 403 `person_required` | Requires a person's call. Show the returned `consent_url` |
+| 409 `consent_required` | A current explicit grant is needed. Show `consent_url` |
+| 409 `proof_used` | This call identity has already been exchanged |
+| 409 `account_inactive` | The account is inactive |
+| 429 `rate_limited` | Wait for `Retry-After` |
+| 503 `temporarily_unavailable` | NyxID could not verify authority. Retry later |
+
+Personal keys created with this token at `POST /api/v1/api-keys` belong to
+the app. See [key rules](API_KEY_ISSUANCE.md#caller-access).
+
 #### GET /oauth/authorize
 
 Authorization endpoint. A first-party account session approves the grant for every scope. Browsers can start the flow before sign-in. NyxID validates the OAuth client and parameters before issuing an authorization code. Only `response_type=code` is supported. PKCE with `S256` method is required for all requests.
@@ -7867,6 +7916,14 @@ curl --get "http://localhost:3001/api/v1/admin/oauth-clients" \
 
 ---
 
+#### GET /api/v1/admin/oauth-clients/{client_id}/consents
+
+Alongside `consents`, this admin read returns two integer counts from one
+snapshot. `live_caller_bindings` covers unrevoked caller handles within their
+unused or idle window with a live backing record. `active_app_keys` covers
+live keys, keys still within their renewal window and admitted creations
+and renewals. See [rollback](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings).
+
 #### PATCH /api/v1/admin/oauth-clients/{client_id}
 
 Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic Client Registration rows (`created_by = "dynamic_registration"`). Client secrets are never returned. Changing `redirect_uris`, `allowed_scopes`, `broker_capability_enabled`, or deactivating the client clears unused pending authorization codes for that client.
@@ -7883,7 +7940,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
-| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Defaults to off. An empty string disables new exchanges. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and an active confidential client with a secret. All serving replicas must support activation. NyxID audits each change. |
+| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Defaults to off. An empty string disables new exchanges. Clearing or replacing the service permanently ends existing caller bindings. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and an active confidential client with a secret. All serving replicas must support activation. NyxID audits each change. |
 | `binding_idle_days` | integer | Idle limit since the last exchange, 1–90 days inclusive. Defaults to 7. |
 | `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. Enabling requires support on all serving replicas. NyxID audits each change. Turning it off stops creation, renewal and explicit confirmation immediately. Ordinary use and ending a key still work. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |

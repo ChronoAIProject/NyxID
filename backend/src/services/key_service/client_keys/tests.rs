@@ -1196,3 +1196,85 @@ async fn a_full_rule_can_be_edited_during_overlap_but_not_expanded_to_an_unrelat
     ));
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn withdrawal_ends_only_the_exact_person_and_app_including_keys_in_use() {
+    let f = Fixture::new().await;
+    let other = Uuid::new_v4().to_string();
+    f.db.collection::<User>(USERS)
+        .insert_one(test_user(&other, UserType::Person))
+        .await
+        .unwrap();
+    let (another, _) = test_client(&f.db, &f.user, vec![]).await;
+    consent_service::grant_consent_with_services(
+        &f.db,
+        &other,
+        &f.client.id,
+        "openid proxy",
+        Some(vec![]),
+    )
+    .await
+    .unwrap();
+    let make = async |owner: String| {
+        create_api_key(
+            &f.db,
+            &owner,
+            "Worker",
+            "proxy read",
+            Some(now() + LIFETIME),
+            None,
+            Some(&[]),
+            Some(&[]),
+            Some(false),
+            Some(false),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    let second = make(f.user.clone()).await;
+    let ordinary = make(f.user.clone()).await;
+    let other_app = make(f.user.clone()).await;
+    let other_person = make(other).await;
+    attach_client(&f.db, &second.id, &f.client).await;
+    attach_client(&f.db, &other_app.id, &another).await;
+    attach_client(&f.db, &other_person.id, &f.client).await;
+    validate_api_key(&f.db, &second.full_key).await.unwrap();
+    consent_service::revoke_consent(&f.db, &f.user, &f.client.id)
+        .await
+        .unwrap();
+    for key in [&f.old, &second] {
+        assert!(validate_api_key(&f.db, &key.full_key).await.is_err());
+    }
+    for key in [&ordinary, &other_app, &other_person] {
+        validate_api_key(&f.db, &key.full_key).await.unwrap();
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_inventory_includes_the_renewal_window_and_in_flight_issuance() {
+    let f = Fixture::new().await;
+    async fn count(f: &Fixture) -> u64 {
+        let mut tx = transaction_service::begin_journaled(&f.db).await.unwrap();
+        let count = active_count(&f.db, &mut tx, &f.client.id).await.unwrap();
+        tx.abort_transaction().await.unwrap();
+        count
+    }
+    f.expire(89).await;
+    assert_eq!(count(&f).await, 1);
+    f.expire(91).await;
+    assert_eq!(count(&f).await, 0);
+    let n = issuance::run(&f.db, &f.client.id, &f, |_, f| {
+        Box::pin(async move { Ok(count(f).await) })
+    })
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(count(&f).await, 0);
+    f.db.drop().await.unwrap();
+}

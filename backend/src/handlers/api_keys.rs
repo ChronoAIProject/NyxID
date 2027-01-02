@@ -74,6 +74,31 @@ pub(super) async fn resolve_api_key_write_owner(
     Ok(key.user_id)
 }
 
+fn is_caller_access(auth: &AuthUser) -> bool {
+    auth.token_jti
+        .as_deref()
+        .and_then(crate::services::oauth_broker_service::caller::binding_hash)
+        .is_some()
+}
+
+async fn require_caller_key(
+    state: &AppState,
+    auth: &AuthUser,
+    owner: &str,
+    id: &str,
+) -> AppResult<()> {
+    if is_caller_access(auth) && owner == auth.user_id.to_string() {
+        let key = key_service::get_api_key(&state.db, owner, id).await?;
+        if !key
+            .client_ownership
+            .is_some_and(|o| Some(&o.client_id) == auth.oauth_client_id.as_ref())
+        {
+            return Err(AppError::NotFound("API key not found".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Read variant: allows all active members (not just admins) to view an
 /// org-owned ApiKey's metadata. See `resolve_api_key_write_owner` for
 /// why the membership scope is not applied at the resource level.
@@ -1305,7 +1330,14 @@ pub async fn list_keys(
     } else {
         actor.clone()
     };
-    let keys = key_service::list_api_keys(&state.db, &user_id_str).await?;
+    let mut keys = key_service::list_api_keys(&state.db, &user_id_str).await?;
+    if user_id_str == actor && is_caller_access(&auth_user) {
+        keys.retain(|key| {
+            key.client_ownership
+                .as_ref()
+                .is_some_and(|o| Some(&o.client_id) == auth_user.oauth_client_id.as_ref())
+        });
+    }
     let items = enrich_api_keys_batch(&state, &actor, &keys).await?;
     Ok(Json(ApiKeyListResponse { keys: items }))
 }
@@ -1330,6 +1362,10 @@ pub async fn get_key(
     Path(key_id): Path<String>,
 ) -> AppResult<Json<ApiKeyResponse>> {
     let actor = auth_user.user_id.to_string();
+    if is_caller_access(&auth_user) {
+        let owner = resolve_api_key_read_owner(&state, &actor, &key_id).await?;
+        require_caller_key(&state, &auth_user, &owner, &key_id).await?;
+    }
     Ok(Json(
         resolve_api_key_response(&state, &actor, &key_id).await?,
     ))
@@ -1485,6 +1521,23 @@ pub async fn plan_key_scope(
     Json(body): Json<ApiKeyScopePlanRequest>,
 ) -> AppResult<Json<api_key_scope_service::EffectiveScopePlan>> {
     let actor = auth_user.user_id.to_string();
+    if body.target_org_id.is_none()
+        && auth_user
+            .token_jti
+            .as_deref()
+            .and_then(crate::services::oauth_broker_service::caller::binding_hash)
+            .is_some()
+        && (body.allow_auto_connected_services
+            || !body.selected_operations.is_empty()
+            || body
+                .selected_service_ids
+                .iter()
+                .any(|id| !auth_user.allowed_service_ids.contains(id)))
+    {
+        return Err(AppError::Forbidden(
+            "Select only services approved for this app".into(),
+        ));
+    }
     let key_expires_at = body
         .key_expires_at
         .as_deref()
@@ -1603,73 +1656,85 @@ pub async fn create_key(
         attempt,
     ))
     .await?;
-    let (created, durable_grants) = if scheduled {
-        if allow_all_services
-            || allow_all_nodes
-            || body.allow_auto_connected_services.unwrap_or(false)
-        {
-            return Err(AppError::ValidationError(
-                "scheduled_invocation keys require exact service and node scopes".to_string(),
-            ));
-        }
-        let crate::services::api_key_validation::NewKeyExpiry::At(expires_at) = expiry else {
-            return Err(AppError::ValidationError(
-                "scheduled_invocation keys require an explicit finite expires_at".into(),
-            ));
-        };
-        expiry.resolve(Utc::now())?;
-        let expected_digest = body.scope_plan_digest.as_deref().ok_or_else(|| {
-            AppError::ValidationError(
-                "scheduled_invocation provisioning requires scope_plan_digest".to_string(),
+    let binding = auth_user
+        .token_jti
+        .as_deref()
+        .and_then(crate::services::oauth_broker_service::caller::binding_hash);
+    let (created, durable_grants) =
+        if let Some(hash) = binding.filter(|_| body.target_org_id.is_none()) {
+            // An explicit organization request keeps the existing owner path.
+            let created = Box::pin(key_service::client_keys::issue_caller_key(
+                &state.db, &auth_user, hash, &body, scopes, expiry,
+            ))
+            .await?;
+            (created, Vec::new())
+        } else if scheduled {
+            if allow_all_services
+                || allow_all_nodes
+                || body.allow_auto_connected_services.unwrap_or(false)
+            {
+                return Err(AppError::ValidationError(
+                    "scheduled_invocation keys require exact service and node scopes".to_string(),
+                ));
+            }
+            let crate::services::api_key_validation::NewKeyExpiry::At(expires_at) = expiry else {
+                return Err(AppError::ValidationError(
+                    "scheduled_invocation keys require an explicit finite expires_at".into(),
+                ));
+            };
+            expiry.resolve(Utc::now())?;
+            let expected_digest = body.scope_plan_digest.as_deref().ok_or_else(|| {
+                AppError::ValidationError(
+                    "scheduled_invocation provisioning requires scope_plan_digest".to_string(),
+                )
+            })?;
+            let provisioned = durable_operation_grant_service::provision_scheduled_key(
+                &state.db,
+                &state.node_ws_manager,
+                &actor,
+                &user_id_str,
+                &body.name,
+                expires_at,
+                body.description.as_deref(),
+                &body.allowed_service_ids,
+                &body.allowed_node_ids,
+                body.rate_limit_per_second,
+                body.rate_limit_burst,
+                body.platform.as_deref(),
+                &body.selected_operations,
+                expected_digest,
+                Some(&audit_service::AuditActor::from_auth_user(&auth_user)),
             )
-        })?;
-        let provisioned = durable_operation_grant_service::provision_scheduled_key(
-            &state.db,
-            &state.node_ws_manager,
-            &actor,
-            &user_id_str,
-            &body.name,
-            expires_at,
-            body.description.as_deref(),
-            &body.allowed_service_ids,
-            &body.allowed_node_ids,
-            body.rate_limit_per_second,
-            body.rate_limit_burst,
-            body.platform.as_deref(),
-            &body.selected_operations,
-            expected_digest,
-            Some(&audit_service::AuditActor::from_auth_user(&auth_user)),
-        )
-        .await?;
-        let receipts = provisioned
-            .grants
-            .into_iter()
-            .map(DurableGrantReceipt::from)
-            .collect();
-        (provisioned.key, receipts)
-    } else {
-        let created = key_service::create_api_key_with_scope_authorization(
-            &state.db,
-            &user_id_str,
-            Some(&actor),
-            &body.name,
-            scopes,
-            expiry,
-            body.description.as_deref(),
-            Some(&body.allowed_service_ids),
-            Some(&body.allowed_node_ids),
-            Some(allow_all_services),
-            body.allow_auto_connected_services,
-            Some(allow_all_nodes),
-            body.rate_limit_per_second,
-            body.rate_limit_burst,
-            body.platform.as_deref(),
-            body.callback_url.as_deref(),
-            body.scope_plan_digest.as_deref(),
-        )
-        .await?;
-        (created, Vec::new())
-    };
+            .await?;
+            let receipts = provisioned
+                .grants
+                .into_iter()
+                .map(DurableGrantReceipt::from)
+                .collect();
+            (provisioned.key, receipts)
+        } else {
+            let created = key_service::create_api_key_with_scope_authorization(
+                &state.db,
+                &user_id_str,
+                Some(&actor),
+                &body.name,
+                scopes,
+                expiry,
+                body.description.as_deref(),
+                Some(&body.allowed_service_ids),
+                Some(&body.allowed_node_ids),
+                Some(allow_all_services),
+                body.allow_auto_connected_services,
+                Some(allow_all_nodes),
+                body.rate_limit_per_second,
+                body.rate_limit_burst,
+                body.platform.as_deref(),
+                body.callback_url.as_deref(),
+                body.scope_plan_digest.as_deref(),
+            )
+            .await?;
+            (created, Vec::new())
+        };
 
     if let Some(claim) = claim {
         claim.complete(&created.id, true).await;
@@ -1798,6 +1863,7 @@ pub async fn delete_key(
     let actor = auth_user.user_id.to_string();
     let user_id_str = resolve_api_key_write_owner(&state, &actor, &key_id).await?;
 
+    require_caller_key(&state, &auth_user, &user_id_str, &key_id).await?;
     // Look up platform before delete so we can attribute the event. The
     // delete path only carries `key_id`, so the record must be fetched while
     // it still exists.

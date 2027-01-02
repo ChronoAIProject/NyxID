@@ -339,6 +339,16 @@ pub(crate) async fn create_my_oauth_client_with_id(
     Json(body): Json<CreateDeveloperOAuthClientRequest>,
     reserved_id: Option<&str>,
 ) -> AppResult<Json<DeveloperOAuthClientResponse>> {
+    if auth_user
+        .token_jti
+        .as_deref()
+        .and_then(crate::services::oauth_broker_service::caller::binding_hash)
+        .is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Caller access cannot register an app".into(),
+        ));
+    }
     if body.name.trim().is_empty() {
         return Err(AppError::ValidationError(
             "Client name is required".to_string(),

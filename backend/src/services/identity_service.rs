@@ -106,11 +106,23 @@ pub enum PrincipalClaims {
         org_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        // An ordinary key has no invocation context. Only a verified chat
+        // may name a turn, which the issuer checks again at exchange.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_turn: Option<String>,
     },
 }
 
 impl PrincipalClaims {
     pub fn from_auth(auth: &AuthUser) -> Self {
+        if auth
+            .token_jti
+            .as_deref()
+            .and_then(super::oauth_broker_service::caller::binding_hash)
+            .is_some()
+        {
+            return Self::delegated();
+        }
         Self::authenticated(
             &auth.auth_method,
             &auth.user_id.to_string(),
@@ -148,14 +160,21 @@ impl PrincipalClaims {
                 }
                 // A shared personal specialist also has an access snapshot.
                 // Its owner is a person even when membership grants the share.
-                Self::key(
+                let mut principal = Self::key(
                     key_id,
                     binding.map_or(subject, RequestAccess::owner),
                     binding
                         .filter(|a| a.shared().is_none())
                         .map(RequestAccess::owner),
                     chat.map(|c| c.agent_id.as_str()),
-                )
+                );
+                if let Self::Agent { owner_turn, .. } = &mut principal
+                    && let Some(chat) =
+                        chat.filter(|c| super::assistant_workspaces::setup::private_owner(c))
+                {
+                    owner_turn.clone_from(&chat.turn_id);
+                }
+                principal
             }
         }
     }
@@ -184,6 +203,7 @@ impl PrincipalClaims {
             owner_sub: None,
             org_id: None,
             agent_id: None,
+            owner_turn: None,
         }
     }
 
@@ -196,6 +216,7 @@ impl PrincipalClaims {
             owner_sub: Some(owner.into()),
             org_id: org.map(Into::into),
             agent_id: agent.filter(|id| !id.is_empty()).map(Into::into),
+            owner_turn: None,
         }
     }
 
@@ -352,7 +373,7 @@ pub async fn generate_identity_assertion(
     .await
 }
 
-fn effective_audience(service: &DownstreamService) -> &str {
+pub(super) fn effective_audience(service: &DownstreamService) -> &str {
     service
         .identity_jwt_audience
         .as_deref()
@@ -520,6 +541,24 @@ async fn sign_identity_assertion(
         super::rbac_helpers::resolve_rbac_from_ids(db, &principal.role_ids, &principal.group_ids)
             .await?;
 
+    let mut signed_principal = (service.identity_include_principal && service_id == service.id)
+        .then(|| caller.for_subject(principal));
+    // Only a service selected by an enabled app needs the turn reference.
+    // Keep the existing signed identity shape for all other destinations.
+    if let Some(PrincipalClaims::Agent { owner_turn, .. }) = signed_principal.as_deref_mut()
+        && owner_turn.is_some()
+        && db
+            .collection::<Document>(OAUTH_CLIENTS)
+            .find_one(
+                doc! {"caller_service_id":service_id,"client_key_renewal_enabled":true,
+                "client_type":"confidential","is_active":true},
+            )
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
+    {
+        *owner_turn = None;
+    }
     let claims = IdentityAssertionClaims {
         sub: principal.id.clone(),
         iss: config
@@ -547,8 +586,7 @@ async fn sign_identity_assertion(
         roles: Some(rbac.role_slugs),
         groups: Some(rbac.group_slugs),
         permissions: Some(rbac.permissions),
-        principal: (service.identity_include_principal && service_id == service.id)
-            .then(|| caller.for_subject(principal)),
+        principal: signed_principal,
     };
 
     let mut header = Header::new(Algorithm::RS256);

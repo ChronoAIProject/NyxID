@@ -26,6 +26,7 @@ use crate::models::oauth_broker_binding::{
 #[cfg(test)]
 use crate::models::oauth_client::COLLECTION_NAME as OAUTH_CLIENTS;
 use crate::models::refresh_token::{COLLECTION_NAME as REFRESH_TOKENS, RefreshToken};
+pub(crate) mod caller;
 mod revocation;
 pub(crate) use revocation::revoke_user_client_in_session;
 #[cfg(test)]
@@ -133,7 +134,7 @@ pub async fn resolve_binding_grant_for_subject(
     let binding = db
         .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
         .find_one(doc! {
-            "_id": binding_hash,
+            "_id": binding_hash, "binding_kind": null,
             "client_id": client_id,
             "user_id": user_id,
             "revoked": false,
@@ -424,7 +425,7 @@ pub async fn update_binding_grant_with_version(
                 ).session(&mut *session).await?;
                 if fenced.matched_count != 1 { return Err(crate::services::consent_service::grant_changed()); }
                 let binding = db.collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-                    .find_one(doc! { "_id": binding_hash, "client_id": client_id,
+                    .find_one(doc! { "_id": binding_hash, "binding_kind": null, "client_id": client_id,
                         "user_id": user_id, "revoked": false, "grant_version": version_condition.clone() })
                     .session(&mut *session).await?
                     .ok_or_else(crate::services::consent_service::grant_changed)?;
@@ -440,7 +441,7 @@ pub async fn update_binding_grant_with_version(
                 ).session(&mut *session).await?;
                 if previous.matched_count != 1 { return Err(crate::services::consent_service::grant_changed()); }
                 let updated = db.collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS).update_one(
-                    doc! { "_id": binding_hash, "revoked": false, "grant_version": version_condition.clone(),
+                    doc! { "_id": binding_hash, "binding_kind": null, "revoked": false, "grant_version": version_condition.clone(),
                         "rotation_version": binding.rotation_version,
                         "refresh_token_jti": &binding.refresh_token_jti },
                     doc! { "$set": { "secret_context_versions":storage_versions.clone(), "refresh_token_encrypted": Binary {
@@ -460,7 +461,7 @@ pub async fn update_binding_grant_with_version(
         let binding = db
             .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
             .find_one(doc! {
-                "_id": binding_hash,
+                "_id": binding_hash, "binding_kind": null,
                 "client_id": client_id,
                 "user_id": user_id,
                 "revoked": false,
@@ -485,7 +486,7 @@ pub async fn update_binding_grant_with_version(
             .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
             .find_one_and_update(
                 doc! {
-                    "_id": binding_hash,
+                    "_id": binding_hash, "binding_kind": null,
                     "client_id": client_id,
                     "user_id": user_id,
                     "revoked": false,
@@ -671,7 +672,7 @@ async fn try_exchange_once(ctx: &BrokerExchangeContext<'_>) -> AppResult<Exchang
     let binding_hash = ctx.binding_hash;
     let binding = db
         .collection::<OauthBrokerBinding>(OAUTH_BROKER_BINDINGS)
-        .find_one(doc! { "_id": binding_hash })
+        .find_one(doc! { "_id": binding_hash, "binding_kind": null })
         .await?
         .ok_or_else(invalid_grant)?;
 

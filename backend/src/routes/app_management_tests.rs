@@ -532,6 +532,46 @@ async fn caller_bindings_require_an_active_confidential_app_a_human_admin_and_re
     assert!(f.db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
         .find_one(doc!{"event.event_type":"admin_oauth_client_updated","event.event_data.client_id":&app.id,
             "event.event_data.binding_idle_days":90,"event.event_data.caller_service_id":&catalog.id}).await.unwrap().is_some());
+    // The old handles stay revoked even if the original service returns.
+    let mut replacement = crate::test_utils::test_auto_connected_catalog_service();
+    replacement.slug = "another".into();
+    f.db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&replacement)
+        .await
+        .unwrap();
+    let rows =
+        f.db.collection::<Document>(crate::models::oauth_broker_binding::COLLECTION_NAME);
+    for id in ["", replacement.id.as_str()] {
+        let hash = uuid::Uuid::new_v4().to_string();
+        rows.insert_one(
+            doc! {"_id":&hash,"client_id":&app.id,"user_id":f.actor.to_string(),
+            "caller_service_id":&catalog.id,"binding_kind":"caller","revoked":false},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.request("PATCH", &path, &admin, json!({"caller_service_id":id}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            f.request("PATCH", &path, &admin, patch.clone()).await.0,
+            StatusCode::OK
+        );
+        assert!(
+            rows.find_one(doc! {"_id":hash,"revoked":true})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    let (status, counts) = f
+        .request("GET", &format!("{path}/consents"), &admin, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(counts["live_caller_bindings"], 0);
+    assert_eq!(counts["active_app_keys"], 0);
     let other = readiness::overlapping_test_replica(&f.db).await;
     readiness::remove_test_replica_capability(&f.db, &other, readiness::CALLER_BINDINGS).await;
     for change in [

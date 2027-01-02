@@ -326,6 +326,20 @@ replica. Keeping the same settings, clearing the service and restoring the
 7-day default work during a mixed deployment. Clear the service and restore
 the default before rollback.
 
+For caller access, enable client key renewal and check both capabilities
+across the fleet. To revert the app, first stop new issuance, disable
+renewal, clear the service and drain in-flight requests. End remaining app
+keys. Read `GET /api/v1/admin/oauth-clients/{client_id}/consents` as an
+admin. Require both `live_caller_bindings` and `active_app_keys` to be
+zero before downgrade. An unavailable read cannot establish this.
+
+The counts include handles within their time window even during a
+temporary suspension, keys within 90 days of expiry that can still be
+renewed, and admitted creations and renewals. A successful issuance
+replaces its pending count with a key atomically. After interruption the
+pending count may remain for five minutes plus TTL cleanup. Wait for it
+to clear. Follow the additional server rollback requirements below.
+
 ### OAuth client keys
 
 Turning on [client key renewal](OIDC.md#client-keys) for a confidential

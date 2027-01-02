@@ -491,9 +491,46 @@ limit `binding_idle_days` counts from the last exchange and defaults to 7
 days. Choose a whole number from 1 through 90.
 
 [Serving readiness](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
-is required for activation. Before rollback send an empty string for
-`caller_service_id` and reset `binding_idle_days` to 7. Existing consents
-remain visible and revocable under Authorized Applications.
+is required for activation. Enable client key renewal as well. Both
+capabilities must be available across the serving fleet. Clearing or
+changing the service ends outstanding caller bindings permanently, even
+if the original setting is later restored. Existing consents remain
+visible and revocable under Authorized Applications.
+
+### Acting for a caller
+
+Use [POST /oauth/bindings](API.md#post-oauthbindings) with HTTP Basic and
+a fresh DPoP proof. Present the signed identity issued for a call to this
+service, the person's own sign-in access token, or a personal access token
+issued to this same app. The service must receive a signed principal for
+the identity option. Each signed identity can create one binding. NyxID
+records its use atomically with the binding. A private NyxBot conversation
+qualifies only during the exact running turn started by its owner. Guest,
+shared, scheduled and webhook turns cannot create access. Neither can an
+Agent Key or a service account.
+
+The client and the person's existing consent must cover
+`openid profile email roles proxy`. Each issuance uses those five scopes
+and the current explicit list of connections. An empty list permits only
+the app's own service resource. A missing list requires consent. The app
+cannot select additional resources or request offline access. The exchange
+itself never grants consent.
+
+Keep the returned handle private. Use HTTP Basic and a fresh proof signed
+by the original key for every exchange and for DELETE, even when other
+proofs are optional. The proof binds this handle. The first and subsequent
+access tokens are five-minute Bearer tokens. Existing proof-bound broker
+tokens keep their DPoP requirement. A caller token cannot create another
+binding, register a client, obtain a delegated token or act as a refresh
+token.
+
+Exchange the handle within one hour of creation. Receiving or using the
+first token does not start the idle window. Subsequent exchanges reset
+the idle window. Return the handle with DELETE when finished. Withdrawing
+consent ends the person's bindings and all their keys for this app.
+Disabling the account ends its caller bindings. See the
+[rollback checks](SECURITY_ROLLOUT_READINESS.md#caller-binding-settings)
+before reverting an app or server.
 
 ## Client keys
 

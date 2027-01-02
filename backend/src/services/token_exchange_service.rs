@@ -89,7 +89,9 @@ pub async fn exchange_token_with_authority(
 
     // Step 3: Validate the subject token (user's access token)
     let subject_claims = jwt::verify_token(jwt_keys, config, subject_token)?;
-    if subject_claims.token_type != "access" {
+    if subject_claims.token_type != "access"
+        || super::oauth_broker_service::caller::binding_hash(&subject_claims.jti).is_some()
+    {
         return Err(AppError::BadRequest(
             "subject_token must be an access token".to_string(),
         ));

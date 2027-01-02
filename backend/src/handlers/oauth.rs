@@ -2789,6 +2789,16 @@ pub async fn token(
         };
         return crate::mw::browser_cookies::private_response(response);
     }
+    // A distinct handle namespace keeps the existing grant and error
+    // contract intact, even for clients that have both kinds of binding.
+    if body.grant_type == "urn:ietf:params:oauth:grant-type:token-exchange"
+        && body.subject_token_type.as_deref()
+            == Some(oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE)
+        && let Some(raw) = body.subject_token.as_ref()
+        && raw.starts_with(oauth_broker_service::caller::PREFIX)
+    {
+        return Box::pin(caller::exchange(&state, &headers, &body, raw)).await;
+    }
     match token_inner(ip, &state, &tele, &headers, body).await {
         Ok(json) => json.into_response(),
         Err(err) => oauth_error_response(err),
@@ -3634,6 +3644,7 @@ struct DirectoryAnswer {
     role: Option<&'static str>,
 }
 
+pub(crate) mod caller;
 pub(crate) mod client_keys;
 
 pub async fn organization_memberships(
@@ -4379,7 +4390,7 @@ pub async fn revoke(
             .starts_with(crate::models::oauth_broker_binding::BINDING_ID_PREFIX);
 
     if is_broker_binding {
-        if revoking_sa.is_some() {
+        if revoking_sa.is_some() || body.token.starts_with(oauth_broker_service::caller::PREFIX) {
             return Ok(StatusCode::OK);
         }
         oauth_broker_service::revoke_binding_by_client_as(
