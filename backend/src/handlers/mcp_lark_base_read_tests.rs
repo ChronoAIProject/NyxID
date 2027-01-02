@@ -426,6 +426,9 @@ async fn normal_byo_oauth_inherited_spec_supports_grant_discovery_and_direct_rea
     author_reader_grant(&u).await;
     let auth = authenticate(&u.f).await;
     assert_reader_search(&u, &auth, true).await;
+    let row = chat_authority_tests::signature_row(&u.f, "receipts__bitable_attachment_read").await;
+    assert!(row["signature"].as_str().unwrap().ends_with(
+        "Promise<{ chunk: number; file_name: string; has_more: boolean; mime_type: string; ocr_used: false; page: number; size: number; text: string; total_chunks: number; total_pages: number }>"), "{row}");
     let list = rpc(&u.f, &auth, "tools/list", None).await;
     assert!(
         list.to_string()
