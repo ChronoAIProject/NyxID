@@ -182,6 +182,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::READINESS,
     super::guild::VALUES_READINESS,
     super::guild::PART_OPTIONS_READINESS,
+    super::guild::PART_REVISIONS_READINESS,
     super::guild::RESULT_CORRECTION_READINESS,
     super::guild::TOOL_CHECK_READINESS,
     super::guild::SERVICE_JOBS_READINESS,
@@ -199,6 +200,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::plans::HIRE_READY,
     super::assistant_workspaces::setup::plans::HIRE_ACCESS_READY,
     super::assistant_workspaces::setup::plans::COORDINATOR_READY,
+    super::assistant_workspaces::setup::plans::ANY_COORDINATOR_READY,
     super::assistant_workspaces::setup::SPEND_READY,
     super::assistant_workspaces::setup::CREATE_READY,
     super::assistant_workspaces::setup::templates::READY,
@@ -1219,6 +1221,31 @@ fn known_capability(capability: &str) -> bool {
 /// Flag enables have the deliberate asymmetry documented in require_flag_enable.
 pub async fn require_serving(db: &Database, capability: &str) -> AppResult<()> {
     require_serving_all(db, &[capability]).await
+}
+
+/// A compatible reader can use the old behavior when only the optional
+/// capability is missing. Both decisions use the same two fleet reads.
+pub(crate) async fn require_with_optional(
+    db: &Database,
+    required: &str,
+    optional: &str,
+) -> AppResult<bool> {
+    if !known_capability(required) || !known_capability(optional) {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
+    let local = runtime()?;
+    let evidence = FleetEvidence::read(db, &[required, optional], None).await?;
+    if !evidence
+        .serving_report(db, local, required)
+        .await?
+        .serving_ready
+    {
+        return Err(AppError::SecurityReadinessUnavailable);
+    }
+    Ok(evidence
+        .serving_report(db, local, optional)
+        .await?
+        .serving_ready)
 }
 
 /// Share the two fleet reads only within one decision. Later checks must

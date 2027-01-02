@@ -64,28 +64,26 @@ pub(super) fn steps_for(
     if head.phase == cma::create::PHASE {
         add("cma_agent", Some(0));
     }
-    if plan
-        .agents
-        .iter()
-        .any(|a| !a.open && !matches!(a.kind, Kind::Connected | Kind::Cma))
-    {
+    let personal = plan.agents.iter().enumerate().filter(|(_, a)| {
+        !a.open
+            && matches!(
+                a.kind,
+                Kind::Nyxbot | Kind::Specialist | Kind::NewSpecialist
+            )
+    });
+    if personal.clone().next().is_some() {
         add("connection", None);
     }
-    for (i, a) in plan.agents.iter().enumerate() {
-        if !a.open && !matches!(a.kind, Kind::Connected | Kind::Cma) {
-            add("agent", Some(i as i32));
-        }
-    }
-    for kind in ["consent", "share"] {
-        for (i, a) in plan.agents.iter().enumerate() {
-            if !a.open && !matches!(a.kind, Kind::Connected | Kind::Cma) {
-                add(kind, Some(i as i32));
-            }
+    for kind in ["agent", "consent", "share"] {
+        for (i, _) in personal.clone() {
+            add(kind, Some(i as i32));
         }
     }
     if plan.workspace_id.is_some() {
         for (i, agent) in plan.agents.iter().enumerate() {
-            if agent.department_id.is_some() {
+            if agent.kind == Kind::WorkspaceAgent {
+                add("workspace_agent", Some(i as i32));
+            } else if agent.department_id.is_some() {
                 add("department_membership", Some(i as i32));
             }
         }
@@ -173,6 +171,7 @@ pub(in crate::services::assistant_workspaces) fn remote(
             result(run, if keyed { "bind" } else { "register" }, i)
         })
         .or_else(|| result(run, "cma_registration", i))
+        .or_else(|| result(run, "workspace_agent", i))
 }
 
 pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &Step) -> Vec<usize> {

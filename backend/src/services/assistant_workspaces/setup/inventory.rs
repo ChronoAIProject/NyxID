@@ -1,4 +1,4 @@
-//! Resolve only owned agents and resources already visible to this person.
+//! Resolve agents and resources visible to the person reviewing the plan.
 use super::{
     schema::{Agent, Kind},
     *,
@@ -631,8 +631,11 @@ pub(super) async fn inspect(
 pub(super) fn assigners(plan: &Plan, agent: &Agent) -> Vec<String> {
     let mut result = vec![];
     if !plan.coordinator.is_empty()
-        && !plan.vacant(&plan.coordinator)
         && agent.reference != plan.coordinator
+        && plan
+            .agents
+            .iter()
+            .any(|a| a.reference == plan.coordinator && !a.open && a.kind != Kind::WorkspaceAgent)
     {
         result.push(plan.coordinator.clone());
     }
@@ -680,6 +683,10 @@ async fn resolve_agent(
     if a.open {
         row["open"] = json!(true);
         row["name"] = json!(a.reference);
+        return Ok((row, Value::Null));
+    }
+    if a.kind == Kind::WorkspaceAgent {
+        row["ready"] = json!(true);
         return Ok((row, Value::Null));
     }
     if a.kind == Kind::Cma {
@@ -1213,16 +1220,27 @@ async fn resolve_inner(
         }
         if target.is_object() && resolved.is_object() {
             if agent.reference == plan.coordinator {
-                if revision["coordinator_share"].is_string()
-                    && revision["coordinator_share"] == target["coordinator"]
+                if agent.kind == Kind::WorkspaceAgent && resolved["id"] == target["coordinator"]
+                    || revision["coordinator_share"].is_string()
+                        && revision["coordinator_share"] == target["coordinator"]
                 {
-                    return Err(schema::issue("coordinator", "already_granted"));
+                    return Err(schema::issue("coordinator", "already_coordinator"));
                 }
                 resolved["appointment"] = json!({"replaces":target["coordinator_name"]});
                 if target["coordinator"].is_string() && target["coordinator_name"].is_null() {
                     resolved["appointment"]["replaces_unnamed"] = json!(true);
                 }
-                if let Some(share) = inv.shares.iter().find(|s| {
+                if agent.kind == Kind::WorkspaceAgent {
+                    let pin = &target["workspace_agent"];
+                    resolved["name"] = json!(
+                        pin["name"]
+                            .as_str()
+                            .filter(|s| schema::visible_name(s, 100))
+                    );
+                    if pin["owner"] != json!({"type":"member","id":target["member"]}) {
+                        resolved["payer"] = json!("agent_owner");
+                    }
+                } else if let Some(share) = inv.shares.iter().find(|s| {
                     Some(&s.agent_id) == agent.id.as_ref()
                         && Some(&s.workspace_id) == plan.workspace_id.as_ref()
                         && s.desired
@@ -1523,6 +1541,12 @@ pub(super) async fn check_step(
     required: &[usize],
 ) -> Result<Option<String>> {
     use apply::result;
+    // Workspace registrations are checked against the sealed destination by hire::recheck.
+    if let [i] = required
+        && plan.agents[*i].kind == Kind::WorkspaceAgent
+    {
+        return Ok(None);
+    }
     let owner = person.user.to_string();
     let inv = Box::pin(load(
         state,

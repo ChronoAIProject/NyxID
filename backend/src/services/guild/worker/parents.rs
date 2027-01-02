@@ -147,6 +147,12 @@ impl Wait {
             input::acknowledge(db, &row, session).await?;
         }
         if row.has_children {
+            if row.round >= limits::SYNTHESIS_ROUNDS {
+                // A restart arrived during the last round. The existing
+                // interruption guard allows only a person to start again.
+                remote::settle(state, db, &row, Some(recovery::LIMIT)).await?;
+                return Ok(Step::Done);
+            }
             // The settled reply cannot change between turns.
             if !self.checked_draft && recovery::lost_reply(db, &row).await? {
                 remote::settle(state, db, &row, Some("turn_lost")).await?;

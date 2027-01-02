@@ -384,6 +384,23 @@ pub async fn replay(db: &Database, mut message: AssistantMessage) -> AppResult<A
     Ok(message)
 }
 
+pub(crate) async fn requester_before_dispatch(
+    db: &Database,
+    message: &AssistantMessage,
+) -> AppResult<AssistantConversation> {
+    let current = engine::get(db, &message.user_id, &message.conversation_id).await;
+    if let Err(error) = &current {
+        // No steering request could have left. Release this return for
+        // synthesis even if the turn settled immediately after reservation.
+        let (code, status) = match error {
+            AppError::NotFound(_) => ("no_active_turn", 409),
+            _ => ("steer_unavailable", 503),
+        };
+        settle(db, message, "refused", Some(code), status).await?;
+    }
+    current
+}
+
 pub async fn settle(
     db: &Database,
     message: &AssistantMessage,
