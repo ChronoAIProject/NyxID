@@ -324,7 +324,7 @@
   "Cancel voice connection": "取消語音連線",
   "Cancel work": "取消工作",
   "Canceled": "已取消",
-  "Cannot be the same assignee as {{roles}}.": "不能和{{roles}}指派給同一對象。",
+  "Cannot be the same person or agent as {{roles}}.": "不能與{{roles}}由同一人或同一代理程式負責。",
   "Cannot belong to the same person as {{roles}}.": "不能與{{roles}}屬於同一人。",
   "Capabilities and readiness": "功能與就緒狀態",
   "Capability editing is not enabled yet. Existing restrictions still apply.": "尚未啟用功能編輯。現有限制仍然有效。",

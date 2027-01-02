@@ -76,7 +76,7 @@ it("keeps viewers read-only, separates start from approval and shows unproven pr
   expect(screen.getByText("Promises not proven · 3")).toBeVisible();
 });
 
-it("limits a decision to people, keeps command agents out of roles and checks independent owners", async () => {
+it("limits decisions to people, allows command support and checks independent owners", async () => {
   const { versions, people } = sample();
   const v = versions[1]!;
   const submit = vi.fn();
@@ -86,7 +86,7 @@ it("limits a decision to people, keeps command agents out of roles and checks in
     { ...runner, id: runner.id.slice(0,-1) + "6", name: "No command support", supports: [] }, { ...people[0]!, id: "mem_00000000000000000000000004", name: "Inactive", eligible: false }];
   render(<ApproveForm people={candidates} version={v} submit={submit} cancel={vi.fn()} />);
   const fields = screen.getAllByRole("combobox");
-  expect(within(fields[0]!).queryByText(/Test runner/)).toBeNull();
+  expect(within(fields[0]!).getByText(/Test runner/)).toBeVisible();
   expect(within(fields[3]!).queryByText(/Editor|Inactive|Review team/)).toBeNull();
   expect(within(fields[7]!).getAllByRole("option")).toHaveLength(2);
   async function pick(i: number, name: string) {
@@ -939,7 +939,12 @@ it("marks unknown, ineligible and conflicting choices, and ignores links without
     expect(fields[index]).toHaveValue("");
     expect(fields[index]).toHaveAttribute("aria-invalid", "true");
   }
-  expect(fields[2]).toHaveAccessibleDescription(/Cannot be the same assignee/);
+  expect(fields[2]).toHaveAccessibleDescription(/Cannot be the same person or agent/);
+  await userEvent.click(button("Approve version"));
+  expect(source.change).not.toHaveBeenCalled();
+  // This reviewer excludes only the builder by name, but cannot do any work.
+  rerender(ui(assign.replace(roles.reviewer.id, roles.planner.id)));
+  expect(screen.getByRole("combobox", { name: "reviewer" })).toHaveAccessibleDescription(/same person or agent as .*planner/);
   await userEvent.click(button("Approve version"));
   expect(source.change).not.toHaveBeenCalled();
 });
@@ -1251,6 +1256,9 @@ it("shows a failed check report as text and labels work values from the matching
   build.evidence.values.link = "https://user@example.org/review";
   rerender(ui());
   expect(screen.getByText("This check gave no report.")).toBeVisible();
+  check.evidence.report = "  \n ";
+  rerender(ui());
+  expect(screen.getByText("This check gave no report.")).toBeVisible();
   expect(screen.getByText("https://user@example.org/review").closest("a")).toBeNull();
 });
 
@@ -1285,7 +1293,9 @@ it("offers only eligible judges and check agents and flags a linked conflict at 
   const field = (name: string) => screen.getByRole("combobox", { name });
   const judge = field("judge");
   expect(judge).toHaveAccessibleDescription(/judge cannot run any/);
-  expect(within(judge).queryByText(/No values|Review team|Workspace owner$|Test runner|No report|Project lead$/)).toBeNull();
+  expect(within(judge).queryByText(/No values|Review team|Workspace owner$|Project lead$/)).toBeNull();
+  expect(within(judge).getByText(/No report/)).toBeVisible();
+  expect(judge).toHaveValue(command.id);
   expect(within(judge).getByText(/Editor/)).toBeVisible();
   expect(within(field("reader")).queryByText(/No values/)).toBeNull();
   expect(within(field("builder")).queryByText(/No values/)).toBeNull();
@@ -1293,6 +1303,59 @@ it("offers only eligible judges and check agents and flags a linked conflict at 
   expect(field("Automated check (prove)")).toHaveValue(command.id);
   await userEvent.selectOptions(judge, people[3]!.id);
   expect(judge).toHaveValue(people[3]!.id);
+});
+
+it("approves Guild’s four-agent team and separates actual check runners from work", async () => {
+  const rows = sample();
+  const v = { ...reviewedHarness.version, contract_id: rows.contracts[1]!.id };
+  const [person, , work, breaker, runner, judge] = rows.people;
+  const people = [person!, ...[work!, runner!, breaker!, judge!].map(p => ({
+    ...p, ownerId: person!.id, supports: ["commands", "expected_values", ...(p === runner ? ["check_reports"] : [])],
+    capabilities: p === runner ? v.outline.commands.map(c => "command:" + c)
+      : p === work ? ["command:test", "command:safe", "command:deployed"] : ["command:validate"],
+  }))];
+  const roles = { planner: work!, builder: work!, merger: work!, challenger: runner!, reader: runner!,
+    breaker: breaker!, tester: runner!, judge: judge!, approver: person! };
+  const checks = Object.fromEntries(v.outline.commands.map(c => [c, runner!.id]));
+  const prepared = new Map(Object.entries(roles).map(([role, p]) => [role, p.id]));
+  for (const cmd of v.outline.commands) prepared.set("check-" + cmd, runner!.id);
+  const submit = vi.fn();
+  render(<ApproveForm people={people} version={v} submit={submit} cancel={vi.fn()} prepared={prepared} />);
+  expect(screen.queryAllByRole("alert")).toHaveLength(0);
+  const check = screen.getByRole("combobox", { name: "Automated check (test)" });
+  await userEvent.selectOptions(check, work!.id);
+  await userEvent.click(button("Approve version"));
+  expect(submit).not.toHaveBeenCalled();
+  expect(check).toHaveAttribute("aria-invalid", "true");
+  await userEvent.selectOptions(check, runner!.id);
+  await userEvent.click(button("Approve version"));
+  expect(submit).toHaveBeenCalledExactlyOnceWith({ kind: "approve", id: v.contract_id, number: v.number,
+    binding: { hash: v.hash, checks, roles: Object.fromEntries(Object.entries(roles).map(([role, { id, type }]) => [role, { id, type }])) } });
+});
+
+it("accepts a shared department for independent roles but rejects the same fixed reviewer", async () => {
+  const { people, contracts } = sample();
+  const [person, , worker, reviewer, runner, judge, , team] = people;
+  const v = { ...reviewedHarness.version, contract_id: contracts[1]!.id };
+  const actors = people.map(p => p !== runner ? p : { ...p, supports: ["commands", "expected_values", "check_reports"],
+    capabilities: v.outline.commands.map(c => "command:" + c) });
+  const roles = { planner: team!, builder: worker!, merger: worker!, challenger: reviewer!, reader: team!,
+    breaker: team!, tester: reviewer!, judge: judge!, approver: person! };
+  const prepared = new Map(Object.entries(roles).map(([role, p]) => [role, p.id]));
+  for (const cmd of v.outline.commands) prepared.set("check-" + cmd, runner!.id);
+  const submit = vi.fn();
+  render(<ApproveForm people={actors} version={v} submit={submit} cancel={vi.fn()} prepared={prepared} />);
+  await userEvent.click(button("Approve version"));
+  expect(submit).toHaveBeenCalledOnce();
+  const reader = screen.getByRole("combobox", { name: "reader" });
+  const breaker = screen.getByRole("combobox", { name: "breaker" });
+  for (const fixed of [reviewer!, person!]) {
+    await userEvent.selectOptions(reader, fixed.id);
+    await userEvent.selectOptions(breaker, fixed.id);
+    await userEvent.click(button("Approve version"));
+    expect(breaker).toHaveAccessibleDescription(/Cannot be the same person or agent/);
+    expect(submit).toHaveBeenCalledOnce();
+  }
 });
 
 it("accepts an eligible judge from an assignment link", () => {
@@ -1339,6 +1402,8 @@ it("counts linked template versions independently and publishes once on the same
   expect(screen.getByText("Version 2")).toBeVisible();
   rerender(ui({ builtin: reviewedHarness.key }));
   expect(screen.getByText(/Version 2 · From a template/)).toBeVisible();
+  await userEvent.click(button("Step list"));
+  expect(screen.getAllByText(/Outline step .* · Version 2/)).toHaveLength(14);
   rerender(ui({ id: c.id, version: 1 }));
   await userEvent.click(button("Add template version 2"));
   await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Add template version 2" }));
@@ -1350,6 +1415,37 @@ it("counts linked template versions independently and publishes once on the same
   data.versions = [{ ...reviewedHarness.version, contract_id: c.id }];
   rerender(ui({ id: c.id, version: 1 }));
   expect(screen.getByText(/Version 1 · Template version 2/)).toBeVisible();
+});
+
+it("pairs the approved template with its own workspace version while a newer version waits", () => {
+  const rows = sample();
+  const c = { ...rows.contracts[1]!, approved_version: 1, newest_version: 2 };
+  const v = { ...harness.version, contract_id: c.id, approval: { ...rows.versions[0]!.approval!, hash: harness.version.hash } };
+  const data = { ...rows, contracts: [c], versions: [v], recent: [], library: [harness, reviewedHarness] };
+  render(<WorkflowPages {...props} service={{ ...service(), data }} />);
+  expect(button(/Version 1 approved, version 2 waits for approval/)).toHaveTextContent("Template version 1 · Version 1");
+});
+
+it("uses only the run’s own checks after a different version is approved", () => {
+  const rows = sample();
+  const current = rows.runs[5]!;
+  const c = { ...rows.contracts[1]!, approved_version: 2, newest_version: 2 };
+  const v = { ...reviewedHarness.version, number: 2, contract_id: c.id, approval: {
+    ...rows.versions[0]!.approval!, hash: reviewedHarness.version.hash, checks: { test: rows.people[2]!.id },
+  } };
+  const data = { ...rows, contracts: [c], versions: [v], current, recent: [{ ...current.info, title: current.title }] };
+  const ui = (page = {}) => <WorkflowPages {...props} page={page} service={{ ...service(), data }} />;
+  const { rerender } = render(ui());
+  expect(button(/Version 2 approved/)).toHaveTextContent(/Checks by .*Writer/);
+  expect(button(/Waiting for merge approval/)).not.toHaveTextContent(/Checks by/);
+  rerender(ui({ run: current.info.work_item_id }));
+  expect(screen.getByText(/Checks by/)).toHaveTextContent(/Checks by .*Test runner.*Version 1/);
+  for (const step of current.graph.nodes) if (step.kind === "check") step.who = undefined;
+  rerender(ui({ run: current.info.work_item_id }));
+  expect(screen.getByText(/Checks by/)).toHaveTextContent(/Checks by .*Test runner.*Version 1/);
+  current.graph.nodes = current.graph.nodes.filter(n => n.kind !== "check");
+  rerender(ui({ run: current.info.work_item_id }));
+  expect(screen.queryByText(/Checks by/)).toBeNull();
 });
 
 it("keeps a contract 1.1.0 library and stopped run readable without the newer fields", () => {

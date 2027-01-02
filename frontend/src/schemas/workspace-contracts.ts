@@ -148,17 +148,32 @@ export function approved(c: Workflow, v?: Version) {
     v.state === "built" && v.approval?.hash === v.hash;
 }
 
+export function planReturn(outline: Outline, step: Step) {
+  const states = outline.states.filter(s => step.ordered_in != null ? s.number === step.ordered_in :
+    step.step != null && s.steps.includes(step.step));
+  const state = states.length === 1 ? states[0] : undefined;
+  return (state?.phase ?? state?.name) === "PlanDecision" ? outline.reviewed?.replan_choice : undefined;
+}
+
 // Order numbers count executions. Only older replies need the unique-name fallback.
 export function releaseFor(g: Graph, step: Step, v?: Version) {
   if (!v || !knownNode(step) || step.kind !== "decide" || v.hash !== g.contract.hash || v.number !== g.contract.version ||
       (step.version ?? g.contract.version) !== v.number || (g.contract.id && g.contract.id !== v.contract_id)) return;
   const state = v.outline.states.find(s => s.number === step.ordered_in);
+  // At the plan limit Guild removes just the return choice from the numbered decision.
+  const replan = step.step != null && planReturn(v.outline, step);
+  function choicesMatch(options?: string[]) {
+    if (!step.options?.length) return true;
+    const offered = replan && !step.options.includes(replan) ? options?.filter(c => c !== replan) : options;
+    return offered?.length === step.options.length && step.options.every((choice, i) => choice === offered[i]);
+  }
   const matches = v.outline.steps.filter(s => s.kind === "decide" &&
     (step.step == null ? s.name === step.name : s.number === step.step) &&
     (!step.role || s.role === step.role) && (step.ordered_in == null || state?.steps.includes(s.number)) &&
-    (!step.options?.length || (s.options?.length === step.options.length && step.options.every((choice, i) => choice === s.options?.[i]))));
+    choicesMatch(s.options));
   const only = matches.length === 1 ? matches[0] : undefined;
-  return only?.release && only.options?.includes(only.release) ? only.release : undefined;
+  return only?.release && only.options?.includes(only.release) &&
+    (!step.options?.length || step.options.includes(only.release)) ? only.release : undefined;
 }
 
 export function safeWorkflowUrl(value: string) {

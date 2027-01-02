@@ -151,14 +151,18 @@ async function open(page: Page, theme: string, language = "en", target?: string,
         }] : []);
         case "agents": {
           const agents = people.filter(p => p.type === "agent").map(p => ({ ...p, enabled: true,
+            ...(url.searchParams.get("may_start_for") === "new" && { may_start: { allowed: true, obstacles: [] } }),
             state: "active", runtime_id: "rtm_00000000000000000000000001", owner: { type: "member", id: p.ownerId } }));
           if (scenario !== "prepared") return listing(agents);
           agents[0]!.description = "Turns the goal into a plan and writes down how to test the change. " +
             "Checks the plan with the team and updates it when the requirements change. ".repeat(12);
           const extra = Array.from({ length: 27 }, (_, i) => ({
             ...agents[1]!, id: "agt_" + String(i + 10).padStart(26, "0"), name: "Assistant " + i,
+            ...(i === 0 && agents[1]!.may_start && { may_start: { allowed: false, obstacles: [] } }),
           }));
-          return url.searchParams.has("cursor") ? listing([agents[2], { ...agents[2], id: "agt_00000000000000000000000005" }]) :
+          const offline = { ...agents[2]!, id: "agt_00000000000000000000000006", name: "Offline",
+            ...(agents[2]!.may_start && { may_start: { allowed: true, obstacles: ["disconnected"] } }) };
+          return url.searchParams.has("cursor") ? listing([agents[2], { ...agents[2], id: "agt_00000000000000000000000005" }, offline]) :
             Response.json({ items: [...agents.filter(p => !p.supports?.includes("commands")), ...extra], next_cursor: "checks" });
         }
         case "mine": return Response.json({ workspaces: [place], organizations: {}, can_create_for: [] });
@@ -230,6 +234,7 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     await expect(submit).toBeEnabled();
     const fields = dialog.getByRole("combobox");
     await expect(fields).toHaveCount(9);
+    await expect(fields.first().locator("option").filter({ hasText: /Assistant 0/ })).toHaveCount(0);
     await expect(fields.nth(3).locator("option:checked")).toHaveText("Alex · Member · 0002");
     await expect(fields.last().locator("option")).toHaveCount(3);
     await expect(fields.last().locator("option:checked")).toContainText("Test runner · 0003");

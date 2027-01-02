@@ -898,15 +898,19 @@ history can load and retry independently.
 The list shows origin, approval, a short description, recent runs and
 built-in workflows. The library follows `replaces` from newest to oldest.
 It groups older entries under **Earlier versions** and counts from the
-first template, independent of workspace version numbers. Broken links
-and cycles stand alone. An exact hash match identifies the template version
+first template, independent of workspace version numbers. Example steps in
+the library use the same number as the heading. Broken links and cycles
+stand alone. An exact hash match identifies the template version
 even when the workspace started with a later template. After all workspace
 versions load, a member who can create work can add a missing newer template
 to the same workflow. It opens for approval. The current approval and active
 runs stay in place.
-The list, start form, recent runs and run header identify a copy by up to two
-check agents from its approved version and a count of the rest. Matching
-visible labels and unapproved copies include a distinguishing ID suffix.
+The list, approved version and start form show up to two approved check
+agents and a count of the rest. Recent runs omit check agents. A run header
+names only agents on its own check steps. Copies with the same name keep
+the shortest distinct ID ending (at least four characters) in all these
+views. Unapproved copies and direct links with an incomplete directory
+also show an ID ending.
 
 A version shows example paths, what can follow each
 state, roles, checks, limits and proven or stated promises. Only an exact
@@ -938,16 +942,18 @@ or verification blocks a second submission immediately.
 Mixed lists mark each promise as proven or unproven. Only a fully proven
 version gets the overall badge. An active workflow opens its approved
 version when the version and approval hashes agree. Archived workflows
-show their state. When a newer version awaits approval, both numbers
-appear in the list. Changing approval affects future runs only. A built
-version can be approved with unproven promises. The approval form counts
+show their state. When a newer version awaits approval, the list names both
+versions and pairs the template number with the approved version.
+Changing approval affects future runs only. A built version can be
+approved with unproven promises. The approval form counts
 and lists them before submission. When the overall proof is false but
 every promise claims proof, both views mark all promises unproven.
 Departments with unknown routing are unavailable. Guild’s independence
 refusal marks the role it identifies and preserves the other choices.
-Command agents appear only for matching
-checks in assignments. A decision for a person needs an active member with
-at least the effective member role. The judge in a reviewed workflow
+An agent that supports commands can fill a role. A fixed reviewer or
+check runner cannot also do the work. A department can fill independent
+roles because different workers claim them. A decision needs an active
+member with at least the effective member role. The judge in a reviewed workflow
 must be a named agent who runs none of the checks. The form checks required
 values, command and report support, connection and permission to start
 for both manual assignments and prepared links. A missing choice or
@@ -970,8 +976,8 @@ when available, and the short ending commit ID with a full copy action.
 Only explicit `timed_out` shows **Stopped at the time limit** on the card,
 in the list and in the dialog. Exit code 124 alone is an ordinary failure.
 A check ordered for a specific commit also needs a matching ending commit
-to pass. Check reports keep their line breaks even on failure. A reason
-without a report explains that the report is missing. Work evidence uses
+to pass. Check reports keep their line breaks even on failure. A missing
+or blank report shows the reason for failure when supplied. Work evidence uses
 output descriptions and folds long values. Only HTTPS addresses without
 sign-in details become links. On runs the graph, list and dialog show
 the actual decision. The outline graph shows which choice continues work.
@@ -1013,8 +1019,11 @@ step, state, wait and evidence kinds show their label without enabling actions f
 Questions preserve single line breaks on the work item and in the dialog.
 A decision lists failed checks on the same result above its text. When
 a plan decision offers another plan, selecting that choice reveals an
-optional note of up to 2,000 characters. A failed answer keeps the note.
-Changing the choice leaves the note out of the request.
+optional note of up to 2,000 characters. A failed answer keeps the note
+visible and sends it again with the same choice even if the graph or version
+fails to reload. Changing the choice leaves the note out of the request.
+When the last plan question omits the return choice, the continuation
+hint remains and the note field stays hidden.
 
 Question dialogs normally give long Markdown text at least 60% of the
 viewport height. The text scrolls independently of the answer controls.

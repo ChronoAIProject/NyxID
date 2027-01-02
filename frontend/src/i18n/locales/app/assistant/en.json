@@ -324,7 +324,7 @@
   "Cancel voice connection": "Cancel voice connection",
   "Cancel work": "Cancel work",
   "Canceled": "Canceled",
-  "Cannot be the same assignee as {{roles}}.": "Cannot be the same assignee as {{roles}}.",
+  "Cannot be the same person or agent as {{roles}}.": "Cannot be the same person or agent as {{roles}}.",
   "Cannot belong to the same person as {{roles}}.": "Cannot belong to the same person as {{roles}}.",
   "Capabilities and readiness": "Capabilities and readiness",
   "Capability editing is not enabled yet. Existing restrictions still apply.": "Capability editing is not enabled yet. Existing restrictions still apply.",

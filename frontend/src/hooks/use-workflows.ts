@@ -10,7 +10,7 @@ import { departmentTree } from "@/lib/assistant/department-tree";
 import { candidateName, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { workItem, agent, member, department, itemId, type Item } from "@/schemas/assistant_workspaces";
 import type { Wait } from "@/schemas/workspace-map";
-import { releaseFor, builtIn, canHaveQuestion, contract, contractId, entry, graph, run, verification, version,
+import { planReturn, releaseFor, builtIn, canHaveQuestion, contract, contractId, entry, graph, run, verification, version,
   type Binding, type Inputs, type Run, type Graph, type Version, type Workflow, type Candidate,
   type Entry, type Verification } from "@/schemas/workspace-contracts";
 import { accountKey, guard, workspaceReadOptions, useWorkspaceKey, useWorkspaceRead, useWorkspacePages, useWorkspaceWaits,
@@ -19,7 +19,8 @@ import { accountKey, guard, workspaceReadOptions, useWorkspaceKey, useWorkspaceR
 export type Recent = Pick<Run, "work_item_id" | "contract_id" | "version" | "state"> & { title: string; hash?: string };
 export type WorkflowData = {
   contracts: Workflow[];
-  recentContracts?: Workflow[];
+  otherContracts?: Workflow[];
+  directoryIncomplete?: boolean;
   versions: Version[];
   library: z.infer<typeof builtIn>[];
   versionReads?: Map<string, { message: string; retry?: () => void }>;
@@ -268,13 +269,10 @@ export function useDecisionRelease(board: Board, item: Item | undefined, enabled
         ((item.step.step == null || node.step == null) && item.step.name !== node.name) ||
         (item.step.role && node.role !== item.step.role) || choices.length !== node.options?.length ||
         choices.some((choice, i) => choice !== node.options?.[i])) return;
-    const step = node.step ?? item.step.step;
-    const states = v.outline.states.filter(s => node.ordered_in != null ? s.number === node.ordered_in :
-      step != null && s.steps.includes(step));
-    const phase = states.length === 1 ? states[0] : undefined;
-    const replan = v.outline.reviewed?.replan_choice;
-    const release = releaseFor(g, { ...node, step }, v);
-    const plan = (phase?.phase ?? phase?.name) === "PlanDecision" && release && replan && choices.includes(replan);
+    const step = { ...node, step: node.step ?? item.step.step };
+    const replan = planReturn(v.outline, step);
+    const release = releaseFor(g, step, v);
+    const plan = release && replan && choices.includes(replan);
     const failed = node.subject?.of ? g.nodes.filter(check => check.kind === "check" && check.outcome === "failed" &&
       check.subject?.of === node.subject?.of).map(check => check.name) : [];
     return { release, template: fromLibrary(loaded(library), v.hash), replan: plan ? replan : undefined, failed };
@@ -287,14 +285,14 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const { id, run: runId } = page;
   const detail = !!id && !runId;
   const list = !id && !runId && !page.builtin;
-  const contracts = useWorkspacePages({ ...board, view: "contracts" }, contract, { enabled: list });
+  // Details share the directory snapshot for copy names. Only the list looks ahead.
+  const contracts = useWorkspacePages({ ...board, view: "contracts" }, contract, { enabled: list || detail || !!runId });
   const directory = useWorkflowList(contracts, list);
   const library = useWorkspacePages({ ...board, view: "built_in_contracts" }, builtIn);
   const info = useWorkspaceRead({ ...board, view: "contract_run", item: runId }, run, { enabled: !!runId });
-  const selectedId = runId ? info.data?.contract_id : id;
-  const selected = useWorkspaceRead({ ...board, view: "contract", filters: { contract: selectedId } }, contract, { enabled: !!selectedId });
+  const selected = useWorkspaceRead({ ...board, view: "contract", filters: { contract: id } }, contract, { enabled: detail });
   const contractRows = list ? loaded({ ...contracts, rows: directory.rows }) :
-    selected.isSuccess && selected.data.id === selectedId && selected.data.workspace_id === board.workspace ? [selected.data] : [];
+    detail && selected.isSuccess ? [selected.data] : [];
   const versions = useWorkspacePages({ ...board, view: "contract_versions", filters: { contract: id } }, version, { enabled: detail });
   const number = page.version ?? selected.data?.approved_version ?? selected.data?.newest_version;
   const missing = detail && !!number && !!versions.data && !versions.rows.some(v => v.number === number);
@@ -305,14 +303,14 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     : [];
   const extra = useQueries({ queries: outside.map(id =>
     workspaceReadOptions({ ...board, view: "contract", filters: { contract: id } }, contract)) });
-  const recentContracts = extra.flatMap((q, i) =>
-    q.isSuccess && q.data.id === outside[i] && q.data.workspace_id === board.workspace ? [q.data] : []);
-  const visible = [...contractRows, ...recentContracts];
-  const summaries = visible.flatMap(c => {
-    const summary = c.approved_version ?? (list && c.built_in ? c.newest_version : undefined);
-    return c.state === "active" && summary && !versions.rows.some(v => v.contract_id === c.id && v.number === summary)
+  const otherContracts = list ? extra.flatMap((q, i) =>
+    q.isSuccess && q.data.id === outside[i] && q.data.workspace_id === board.workspace ? [q.data] : [])
+    : loaded(contracts).filter(c => c.workspace_id === board.workspace && (!detail || c.id !== id));
+  const summaries = list ? contractRows.flatMap(c => {
+    const summary = c.approved_version ?? (c.built_in ? c.newest_version : undefined);
+    return c.state === "active" && summary
       ? [{ contract: c.id, number: String(summary) }] : [];
-  });
+  }) : [];
   const reads = useQueries({ queries: summaries.map(filters =>
     workspaceReadOptions({ ...board, view: "contract_version", filters }, version)) });
   const versionReads: NonNullable<WorkflowData["versionReads"]> = new Map();
@@ -329,7 +327,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const members = useWorkspacePages({ ...board, view: "members" }, member, { enabled: !!id || !!runId });
   // Only this form of the list says who is connected and may start work for this person.
   const agents = useWorkspacePages({ ...board, view: "agents", filters: id ? { may_start_for: "new" } : undefined }, agent,
-    { enabled: !!id || !!runId || visible.some(c => !!c.approved_version), ...(id && { staleTime: 0 }) });
+    { enabled: !!id || !!runId || contractRows.some(c => !!c.approved_version), ...(id && { staleTime: 0 }) });
   const departments = useWorkspacePages({ ...board, view: "departments" }, department, { enabled: !!id || !!runId });
   const roster = useRoster(agents, members, departments);
   const title = useWorkspaceRead({ ...board, view: "item", item: runId }, workItem, { enabled: !!runId });
@@ -340,7 +338,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
   const check = useWorkspaceRead({ ...board, view: "contract_verification", item: runId }, verification, { enabled: false });
   const history = useWorkspacePages({ ...board, view: "contract_history", item: runId }, entry, { enabled: !!runId });
 
-  const queries = [...(detail ? [selected] : []), versions, older, info, map, ...(page.builtin ? [library] : [])]
+  const queries = [selected, versions, older, info, map, ...(page.builtin ? [library] : [])]
     .filter(q => q.isEnabled);
   const pages = [versions, history, waits]
     .filter(q => q.isEnabled && q.hasNextPage && !q.isError)
@@ -351,7 +349,7 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     q === selected || q === versions ? "workflow" : q === library ? "unavailable" : "run"));
   const recent = work.flatMap(item => item.contract ? [{ ...item.contract, work_item_id: item.id, title: item.title }] : []);
   const rows = !detail ? [] : missing && older.data ? [older.data, ...versions.rows] : versions.rows;
-  const mismatch = (detail && selected.isSuccess && !contractRows.length) || contractRows.some(c => c.workspace_id !== board.workspace || (detail && c.id !== id)) ||
+  const mismatch = contractRows.some(c => c.workspace_id !== board.workspace || (detail && c.id !== id)) ||
     rows.some(v => v.contract_id !== id) || (missing && older.data && older.data.number !== number) ||
     (runId && info.data && info.data.work_item_id !== runId) ||
     (runId && title.isSuccess && title.data.id !== runId);
@@ -364,8 +362,10 @@ export function useWorkflows(board: Board, page: Page, work: Item[], organizatio
     retry: () => { for (const q of failures.length ? failures : queries) retryWorkspaceRead(q); },
     error: issues.length || mismatch || interrupted ? primaryError(issues) : undefined,
     data: queries.some(q => !q.isSuccess && !retained(q)) ? undefined : {
-      contracts: contractRows, recentContracts, versionReads, library: loaded(library), recent,
-      versions: [...rows, ...summariesLoaded.filter(s => !rows.some(v => v.number === s.number && v.contract_id === s.contract_id))],
+      contracts: contractRows, otherContracts, versionReads, library: loaded(library), recent,
+      directoryIncomplete: !list && (!contracts.isSuccess || contracts.hasNextPage || contracts.interrupted ||
+        !contracts.rows.some(c => c.id === (runId ? info.data?.contract_id : id) && c.workspace_id === board.workspace)),
+      versions: list ? summariesLoaded : rows,
       people: candidates(latestRows(loaded(members)), latestRows(loaded(agents)), latestRows(loaded(departments)), board.workspace, organization),
       current: info.data && map.data && {
         info: info.data, graph: map.data, history: loaded(history), version: runVersion.version,

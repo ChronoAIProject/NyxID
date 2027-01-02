@@ -1,7 +1,7 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { WorkflowData } from "@/hooks/use-workflows";
-import { approved } from "@/schemas/workspace-contracts";
-import { isolate, words } from "./words";
+import type { Workflow } from "@/schemas/workspace-contracts";
+import { isolate } from "./words";
 
 type Template = WorkflowData["library"][number];
 
@@ -35,25 +35,25 @@ export function templateVersion(library: Template[], hash?: string) {
   return { number, chain, label: t("Template version {{number}}", { number }) };
 }
 
-export function workflowNames({ contracts, recentContracts = [], versions, library, people }: WorkflowData) {
-  const rows = [...contracts, ...recentContracts].map(c => {
-    const v = versions.find(v => v.contract_id === c.id && v.number === (c.approved_version ?? c.newest_version));
-    const valid = approved(c, v);
-    const checks = valid ? [...new Set(Object.values(v!.approval!.checks))] : [];
-    const agents = checks.slice(0, 2).map(id => isolate(people.find(p => p.type === "agent" && p.id === id)?.name || t("Name unavailable")));
-    const name = library.some(b => b.version.hash === v?.hash && b.name === c.name) ? words(c.name) : c.name;
-    let suffix = agents.length ? t("Checks by {{agents}}", { agents: agents.join(", ") }) : "";
-    if (checks.length > 2) suffix += " " + t("and {{count}} more", { count: checks.length - 2 });
-    const label = [name, suffix].join(" ").replace(/\p{Bidi_Control}/gu, "").replace(/\s+/g, " ").trim();
-    return { id: c.id, name, suffix, label, valid };
-  });
-  return new Map(rows.map(({ id, name, suffix, label, valid }) => {
-    const matches = rows.filter(r => r.id !== id && r.label === label);
-    if (!valid || matches.length) {
-      let n = 4;
-      while (n < id.length && matches.some(r => r.id.slice(-n) === id.slice(-n))) n++;
-      suffix = [suffix, id.slice(-n)].filter(Boolean).join(" · ");
-    }
-    return [id, { name, suffix }];
-  }));
+function visibleName(name: string) {
+  return name.replace(/\p{Bidi_Control}/gu, "").replace(/\s+/g, " ").trim();
+}
+
+// Compare names alone so the ID stays the same even where checks are unknown.
+export function copyId({ contracts, otherContracts = [], directoryIncomplete }: WorkflowData,
+  { id, name }: Pick<Workflow, "id" | "name">, unapproved = false) {
+  const label = visibleName(name);
+  const matches = [...contracts, ...otherContracts].filter(c => c.id !== id && visibleName(c.name) === label);
+  if (!unapproved && !directoryIncomplete && !matches.length) return "";
+  let n = 4;
+  while (n < id.length && matches.some(c => c.id.slice(-n) === id.slice(-n))) n++;
+  return id.slice(-n);
+}
+
+export function checksBy(people: WorkflowData["people"], ids: string[]) {
+  const checks = [...new Set(ids)];
+  if (!checks.length) return "";
+  const agents = checks.slice(0, 2).map(id => isolate(people.find(p => p.type === "agent" && p.id === id)?.name || t("Name unavailable")));
+  const label = t("Checks by {{agents}}", { agents: agents.join(", ") });
+  return checks.length > 2 ? label + " " + t("and {{count}} more", { count: checks.length - 2 }) : label;
 }

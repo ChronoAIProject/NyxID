@@ -1404,7 +1404,10 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   const selected = agent ?? department;
   const missing = pick && !!assignee && !selected;
   const reply = form.watch("text");
-  const planning = kind === "answer" && closed && replan && reply === replan;
+  // The graph or version can fail to reload after a refused answer. Keep
+  // the draft tied to the exact choice that offered it on this question.
+  const [noteChoice, setNoteChoice] = useState<string>();
+  const planning = kind === "answer" && closed && choices.includes(reply) && reply === (replan ?? noteChoice);
   const tooLong = planning && Array.from(form.watch("note")).length > 2000;
   const blocked = tooLong || (closed && (!reply || !choices.includes(reply))) || checks > 0 || missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
     || (startingAgent && !agent);
@@ -1534,7 +1537,8 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
             </fieldset>}
             {planning && <Label className="block space-y-2">
               <span>{translateUi("Note to the planner")} · {translateUi("Optional")}</span>
-              <Textarea {...form.register("note")} aria-invalid={!!tooLong} aria-describedby={formId + "-note"} />
+              <Textarea {...form.register("note", { onChange: () => setNoteChoice(reply) })}
+                aria-invalid={!!tooLong} aria-describedby={formId + "-note"} />
               <span id={formId + "-note"} className={tooLong ? "text-stop" : undefined}>{translateUi("Use up to 2,000 characters.")}</span>
             </Label>}
             {!closed && <Label className="block space-y-2"><span>{field}</span>

@@ -168,6 +168,7 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
   const available = people.filter(p => p.eligible);
   const judging = new Set(v.outline.reviewed ? v.outline.states
     .filter(state => (state.phase ?? state.name) === "Judging").flatMap(state => state.steps) : []);
+  const work = new Set(v.outline.steps.filter(s => s.kind === "work").map(s => s.role));
   const fields = [
     ...roles.map((role, i) => {
       const steps = v.outline.steps.filter(s => s.role === role.name);
@@ -176,10 +177,11 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
       const values = steps.some(s => s.kind === "review" || (s.kind === "work" && s.gives?.some(g => g.required)));
       return {
         name: ("roles." + i) as `roles.${number}`, title: label(role.name), help: label(role.about), judge,
+        independentOfWork: steps.some(s => s.kind === "review"),
         options: available.filter(p => {
           if (person) return p.type === "member";
           if (p.type !== "agent") return !judge;
-          return !p.supports?.includes("commands") && (!values || p.supports?.includes("expected_values"));
+          return !values || p.supports?.includes("expected_values");
         }),
         missing: person ? t("No active workspace member is available for this role.")
           : judge ? t("Choose a connected agent who can return the required values and runs no checks.")
@@ -190,7 +192,8 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
     ...commands.map((cmd, i) => {
       const report = v.outline.steps.some(step => step.kind === "check" && step.run === cmd && step.report);
       return {
-        name: ("checks." + i) as `checks.${number}`, title: t("Automated check ({{command}})", { command: cmd }), judge: false,
+        name: ("checks." + i) as `checks.${number}`, title: t("Automated check ({{command}})", { command: cmd }),
+        judge: false, independentOfWork: true,
         help: t("Choose an agent allowed to run {{command}}.", { command: cmd }),
         options: available.filter(p => p.type === "agent" && p.supports?.includes("commands") &&
           p.supports.includes("expected_values") && (!report || p.supports.includes("check_reports")) &&
@@ -205,20 +208,27 @@ export function ApproveForm({ version: v, template, people, roster, prepared, su
     const errors = picked.map((person, i) => {
       const role = roles[i];
       if (roster) return;
-      if (fields[i]!.judge && ids[i] && ids.slice(roles.length).includes(ids[i]!)) {
-        return t("The judge cannot run any of the checks.");
-      }
       if (!fields[i]!.options.length) return fields[i]!.missing;
       if (!person) return t("Choose an option");
+      // Guild checks the individual workers when they claim department orders.
+      if (person.type === "department") return;
+      if (fields[i]!.judge && picked.slice(roles.length).some(p => p?.id === person.id)) {
+        return t("The judge cannot run any of the checks.");
+      }
       const conflicts = role?.never?.filter(other => {
         const q = picked[roles.findIndex(r => r.name === other)];
-        return q && (person.id === q.id || (role.apart === "owners" && (person.ownerId ?? person.id) === (q.ownerId ?? q.id)));
+        return q && q.type !== "department" && (person.id === q.id ||
+          (role.apart === "owners" && (person.ownerId ?? person.id) === (q.ownerId ?? q.id)));
       });
+      if (!conflicts?.length && fields[i]!.independentOfWork) {
+        const own = roles.find((r, j) => work.has(r.name) && picked[j]?.id === person.id);
+        if (own) return t("Cannot be the same person or agent as {{roles}}.", { roles: isolate(label(own.name)) });
+      }
       if (!conflicts?.length) return;
       const names = conflicts.map(r => isolate(label(r))).join(", ");
       return role?.apart === "owners"
         ? t("Choose a different person, or an agent with a different owner, than {{roles}}.", { roles: names })
-        : t("Cannot be the same assignee as {{roles}}.", { roles: names });
+        : t("Cannot be the same person or agent as {{roles}}.", { roles: names });
     });
     return { picked, errors };
   };

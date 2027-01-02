@@ -11,7 +11,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { MapViewport, card, focus } from "../workspace-map/canvas";
 import { choiceLabel, isolate, other, nameOf, status, waiting, words } from "./words";
 
-type Props = { graph: Graph; template?: boolean; version?: Version; people: Candidate[]; workspace?: string;
+type Props = { graph: Graph; template?: boolean; version?: Version; templateNumber?: number; people: Candidate[]; workspace?: string;
   questions?: ReadonlyMap<string, ReactNode>;
   step?: string; onStep?: (step?: string) => void };
 
@@ -111,7 +111,7 @@ function Evidence({ step, people, dialog, template, version }: { version?: Versi
     </>}
     {e.kind === "check" && <>
       <p><code>{e.command}</code>{(result === "failed" || result === "passed") && <> · {resultLabel(step, result)}</>}</p>
-      {e.report ? <p dir="auto" className="whitespace-pre-wrap">{e.report}</p>
+      {e.report?.trim() ? <p dir="auto" className="whitespace-pre-wrap">{e.report}</p>
         : e.reason && <p>{t("This check gave no report.")}</p>}
       <p>{t("Exit code {{code}} · {{ms}} ms", { code: e.exit_code, ms: e.duration_ms })}</p>
       {e.commit && <p>{t("Commit")} <Commit key={e.commit} value={e.commit} /></p>}
@@ -133,8 +133,9 @@ function repeatOf(graph: Graph, step: Step) {
       n.name === step.name && n.kind === step.kind && n.role === step.role));
 }
 
-function Details({ step, graph, version, people, workspace, questions, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
+function Details({ step, graph, version, templateNumber, people, workspace, questions, dialog, template: library }: Omit<Props, "step"> & { step: Step; dialog?: boolean }) {
   const template = currentTemplate(graph, step, library);
+  const number = templateNumber ?? step.version ?? graph.contract.version;
   const result = outcome(step);
   const release = !graph.run && releaseFor(graph, step, version);
   const ref = (id: string) => {
@@ -147,8 +148,8 @@ function Details({ step, graph, version, people, workspace, questions, dialog, t
   const next = graph.edges.filter(e => e.from === step.id).map(e => ref(e.to));
   return <div className="space-y-2 type-body [overflow-wrap:anywhere]">
     <p className="flex items-center gap-2">{mark(step)}{resultLabel(step, step.state)}{result && result !== step.state && <> · {resultLabel(step, result)}</>}</p>
-    {step.step != null ? <p>{t("Outline step {{step}} · Version {{version}}", { step: step.step, version: step.version ?? graph.contract.version })}</p>
-      : step.version != null && <p>{t("Version {{number}}", { number: step.version })}</p>}
+    {step.step != null ? <p>{t("Outline step {{step}} · Version {{version}}", { step: step.step, version: number })}</p>
+      : step.version != null && <p>{t("Version {{number}}", { number })}</p>}
     {step.kind === "check" && <p>{t("Automated check")}</p>}
     {step.role && <p><bdi>{template ? words(step.role) : step.role}</bdi></p>}
     {!!parallel.length && <p>{t("In parallel with {{steps}}", { steps: parallel.map(s => ref(s.id)).join(", ") })}</p>}

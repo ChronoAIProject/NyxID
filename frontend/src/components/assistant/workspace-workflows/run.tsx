@@ -11,7 +11,7 @@ import { canAnswer } from "../workspace-map/model";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import { SectionState } from "./section";
-import { templateVersion } from "./catalog";
+import { checksBy, copyId, templateVersion } from "./catalog";
 import { StoppedResult } from "./stopped";
 import { WorkflowGraph } from "./graph";
 import { isolate, other, nameOf, runName, status } from "./words";
@@ -76,8 +76,7 @@ function requestLabel(ask: Wait, decision: boolean, member: string | null | unde
   }
 }
 
-export function RunPage({ current, service, workspace, people, step, onStep, suffix }: {
-  suffix?: string;
+export function RunPage({ current, service, workspace, people, step, onStep }: {
   step?: string; onStep: (step?: string) => void;
   current: NonNullable<WorkflowData["current"]>; service: WorkflowService; workspace: string; people: WorkflowData["people"];
 }) {
@@ -104,6 +103,13 @@ export function RunPage({ current, service, workspace, people, step, onStep, suf
   }
   const template = fromLibrary(service.data!.library, graph.contract.hash);
   const match = templateVersion(service.data!.library, info.hash);
+  const checks = graph.nodes.flatMap(node => {
+    if (node.kind !== "check") return [];
+    const agent = node.who ?? (node.evidence?.kind === "check" ? node.evidence.by : undefined);
+    return agent?.type === "agent" && agent.id ? [agent.id] : [];
+  });
+  const copy = copyId(service.data!, { id: info.contract_id, name: graph.contract.name });
+  const suffix = [checksBy(people, checks), copy].filter(Boolean).join(" · ");
   const asks = asksByItem(current.waits ?? []);
   const questions = new Map<string, ReactNode>();
   for (const node of graph.nodes) {

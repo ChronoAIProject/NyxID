@@ -16,7 +16,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "../ui/surfaces";
 import { WorkflowGraph } from "./graph";
-import { templateChains, templateVersion, workflowNames } from "./catalog";
+import { checksBy, copyId, templateChains, templateVersion } from "./catalog";
 import { RunPage } from "./run";
 import { ApproveForm, StartForm, type Draft } from "./forms";
 import { choiceLabel, isolate, labels, promiseHeading, other, nameOf, runName, status, summary, words } from "./words";
@@ -44,23 +44,24 @@ function ListFooter({ list, empty, more }: { list: "workflows" | "runs"; empty: 
   </>;
 }
 
-function RecentRuns({ runs, open, state, more, from, names, library }: {
-  names: ReturnType<typeof workflowNames>; library: WorkflowData["library"]; from?: Page; runs: Recent[]; open: Open;
+function RecentRuns({ runs, open, state, more, from, data }: {
+  data: WorkflowData; from?: Page; runs: Recent[]; open: Open;
   state: WorkflowService["recent"]; more?: ListAction;
 }) {
+  const { contracts, otherContracts, library } = data;
   return <section className="min-w-0 space-y-3">
     <h3 className="type-assistant-row-title">{t("Recent runs")}</h3>
     <SectionState section={state} label={t("Recent runs")} />
     {!!runs.length && <div className={ASSISTANT_LIST}>
       {runs.map(r => {
-        const title = names.get(r.contract_id);
+        const title = contracts.find(c => c.id === r.contract_id) ?? otherContracts?.find(c => c.id === r.contract_id);
         const match = templateVersion(library, r.hash);
         return <button type="button" className={row} key={r.work_item_id} data-workflow-row={r.work_item_id}
           onClick={() => open({ ...from, run: r.work_item_id })}>
           <span className="min-w-0 flex-1">
             <bdi className="block type-body-strong">{r.title}</bdi>
             {title && <span className="block type-secondary text-muted-foreground">
-              <bdi>{title.name}</bdi> {title.suffix}
+              <bdi>{r.hash ? runName(library, { name: title.name, hash: r.hash, version: r.version }) : title.name}</bdi> {copyId(data, title)}
             </span>}
             <span className={hint}>{versionName(r.version)}{match && <> · {match.label}</>} · {status(r.state)}</span>
           </span>
@@ -129,7 +130,7 @@ function Rules({ version: v, people, valid, template }: { template: boolean; ver
       <p className="type-body-strong"><bdi>{label(role.name)}</bdi></p>
       <p>{label(role.about)}</p>
       {role.person && <p className={hint}>{t("A person must fill this role.")}</p>}
-      {!!role.never?.length && <p className={hint}>{t("Cannot be the same assignee as {{roles}}.", { roles: role.never.map(r => isolate(label(r))).join(", ") })}</p>}
+      {!!role.never?.length && <p className={hint}>{t("Cannot be the same person or agent as {{roles}}.", { roles: role.never.map(r => isolate(label(r))).join(", ") })}</p>}
       {role.apart === "owners" && !!role.never?.length && <p className={hint}>{t("Cannot belong to the same person as {{roles}}.", { roles: role.never.map(r => isolate(label(r))).join(", ") })}</p>}
       {assigned && <p className="mt-1 text-violet-deep"><bdi>{nameOf(people, assigned.roles[role.name])}</bdi></p>}
     </div>)}
@@ -209,8 +210,8 @@ function useChanges(change: WorkflowService["change"]) {
   return { listen, pending, send, busy: (place: string) => locks.current.has(place) };
 }
 
-function Detail({ service, names, version: v, contract: c, access, open, page, draft, save, keepVersion, changes, place }: {
-  changes: ReturnType<typeof useChanges>; place: string; names: ReturnType<typeof workflowNames>;
+function Detail({ service, version: v, contract: c, access, open, page, draft, save, keepVersion, changes, place }: {
+  changes: ReturnType<typeof useChanges>; place: string;
   draft?: Draft; save: (changes: Draft, submitted?: Draft) => void; keepVersion: (number: number) => void;
   service: WorkflowService; version: Version; contract?: Workflow; access: Access; open: Open; page: Page;
 }) {
@@ -240,7 +241,7 @@ function Detail({ service, names, version: v, contract: c, access, open, page, d
   const template = fromLibrary(service.data!.library, v.hash);
   const name = c && c.name !== v.outline.name ? c.name : labels(template)(v.outline.name);
   const choices = versions.filter(row => row.contract_id === c?.id);
-  const suffix = c && names.get(c.id)?.suffix;
+  const suffix = c && workflowSuffix(service.data!, c, valid ? v : undefined);
   const match = templateVersion(service.data!.library, v.hash);
   const upgrade = c && available && !archived && access.write && !service.moreVersions && !service.versions &&
     match?.chain.slice(match.number).reverse().find(b => b.version.state === "built" && supported(b.version) &&
@@ -333,14 +334,15 @@ function Detail({ service, names, version: v, contract: c, access, open, page, d
             </Button>)}
           </div>
           {sample.graph.contract.hash === v.hash && sample.graph.contract.version === v.number
-            ? <WorkflowGraph template={template} key={example} step={prepared ? undefined : page.step} onStep={step => open({ ...page, step })} graph={sample.graph} version={v} people={people} />
+            ? <WorkflowGraph template={template} templateNumber={c ? undefined : match?.number} key={example}
+              step={prepared ? undefined : page.step} onStep={step => open({ ...page, step })} graph={sample.graph} version={v} people={people} />
             : <p role="alert">{t("Details unavailable")}</p>}
         </>}
         <Paths version={v} template={template} />
       </div>
       <div className="min-w-0 space-y-4">
         <Promises template={template} version={v} people={people} />
-        {c && <RecentRuns names={names} library={service.data!.library} from={{ ...page, version: v.number }} state={service.recent} more={service.recentMore} runs={recent.filter(r => r.contract_id === c.id)} open={open} />}
+        {c && <RecentRuns data={service.data!} from={{ ...page, version: v.number }} state={service.recent} more={service.recentMore} runs={recent.filter(r => r.contract_id === c.id)} open={open} />}
         <Rules template={template} version={v} people={people} valid={valid} />
       </div>
     </div>
@@ -377,8 +379,13 @@ function Detail({ service, names, version: v, contract: c, access, open, page, d
   </>;
 }
 
-function WorkflowRow({ workflow: c, data, open, suffix }: {
-  workflow: Workflow; data: WorkflowData; open: Open; suffix?: string;
+function workflowSuffix(data: WorkflowData, c: Workflow, approvedVersion?: Version) {
+  const checks = approvedVersion?.approval?.checks;
+  return [checks && checksBy(data.people, Object.values(checks)), copyId(data, c, !checks)].filter(Boolean).join(" · ");
+}
+
+function WorkflowRow({ workflow: c, data, open }: {
+  workflow: Workflow; data: WorkflowData; open: Open;
 }) {
   const { versions, library, versionReads } = data;
   const number = c.approved_version ?? (c.built_in ? c.newest_version : undefined);
@@ -387,6 +394,7 @@ function WorkflowRow({ workflow: c, data, open, suffix }: {
   const template = templateVersion(library, v?.hash);
   const builtin = library.find(b => b.version.hash === v?.hash);
   const valid = approved(c, v);
+  const suffix = workflowSuffix(data, c, valid ? v : undefined);
   const newer = valid && c.newest_version > c.approved_version!;
   return <>
     <button type="button" className={row} data-workflow-row={c.id} onClick={() => open({ id: c.id, version: valid ? c.approved_version : pending ? undefined : c.newest_version })}>
@@ -402,7 +410,7 @@ function WorkflowRow({ workflow: c, data, open, suffix }: {
         </span>
       </span>
       <span className="block type-body text-muted-foreground">{summary(builtin?.key, v)}</span>
-      <span className="block type-secondary text-faint">{template?.label ?? (c.built_in ? t("From a template") : t("Custom workflow"))} · {versionName(c.newest_version)}</span>
+      <span className="block type-secondary text-faint">{template?.label ?? (c.built_in ? t("From a template") : t("Custom workflow"))} · {versionName(v?.number ?? c.newest_version)}</span>
     </span>
     <ChevronRight className="size-4 shrink-0 text-faint" />
     </button>
@@ -437,7 +445,6 @@ function WorkflowContent({ service, page, open, access, workspace, live, changes
   </>;
   if (!data) return <p role="status">{t("Loading…")}</p>;
   const { contracts, versions, recent, current, library } = data;
-  const names = workflowNames(data);
   const selected = contracts.find(c => c.id === page.id);
   const builtin = library.find(b => b.key === page.builtin);
   const v = builtin?.version ?? versions.find(v => v.contract_id === selected?.id && v.number === (page.version ?? implicitVersion ?? selected?.approved_version ?? selected?.newest_version));
@@ -457,8 +464,8 @@ function WorkflowContent({ service, page, open, access, workspace, live, changes
       {t("Load more")}
     </Button>}
     {page.run ? current && current.info.work_item_id === page.run
-      ? <RunPage key={page.run} suffix={names.get(current.info.contract_id)?.suffix} step={page.step} onStep={step => open({ ...page, step })} service={service} current={current} workspace={workspace} people={data.people} /> : unavailable
-      : detail ? v && (selected || builtin) ? <Detail service={service} names={names} version={v} page={page} open={open}
+      ? <RunPage key={page.run} step={page.step} onStep={step => open({ ...page, step })} service={service} current={current} workspace={workspace} people={data.people} /> : unavailable
+      : detail ? v && (selected || builtin) ? <Detail service={service} version={v} page={page} open={open}
         contract={selected} access={access} draft={drafts[draftKey]} keepVersion={keepVersion} changes={changes}
         place={JSON.stringify([workspace, service.board?.user, page.id, page.builtin, v.number])}
         save={(changes, submitted) => setDrafts(all => {
@@ -473,7 +480,7 @@ function WorkflowContent({ service, page, open, access, workspace, live, changes
             <p className="type-body text-muted-foreground">{t("See how work moves from one step to the next before you start.")}</p>
             <SectionState section={service.directory} label={t("Workflows")} />
             {!!contracts.length && <div className={ASSISTANT_LIST}>
-              {contracts.map(c => <WorkflowRow data={data} key={c.id} workflow={c} suffix={names.get(c.id)?.suffix} open={open} />)}
+              {contracts.map(c => <WorkflowRow data={data} key={c.id} workflow={c} open={open} />)}
             </div>}
             {!service.directory && <ListFooter list="workflows" empty={!contracts.length} more={service.directoryMore} />}
             <SectionState section={service.library} label={t("Templates you can add")} />
@@ -501,7 +508,7 @@ function WorkflowContent({ service, page, open, access, workspace, live, changes
               </div>
             </section>}
           </div>
-          <RecentRuns names={names} library={library} state={service.recent} more={service.recentMore} runs={recent} open={open} />
+          <RecentRuns data={data} state={service.recent} more={service.recentMore} runs={recent} open={open} />
         </div>
       </>}
   </section>;

@@ -1,5 +1,6 @@
 import { useWorkflows } from "@/hooks/use-workflows";
 import { workflowExamples } from "@/test/fixtures/workflows";
+import { reviewedHarness } from "@/test/fixtures/workflow-library";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
@@ -1984,7 +1985,7 @@ function workflowRuns() {
     contract: { ...info, head: info.head.number } }));
 }
 
-it("names the check agent on a recent run outside the visible workflow directory", async () => {
+it("names a recent workflow outside the directory without borrowing the current check agent", async () => {
   enableWorkflows();
   location.workflows = 1;
   const { contracts, versions } = workflowExamples(workspace);
@@ -1998,8 +1999,35 @@ it("names the check agent on a recent run outside the visible workflow directory
     if (view === "agents") return { items: [agent] };
   });
   show();
-  expect(await screen.findByText(/Checks by/)).toHaveTextContent(agent.name);
+  expect(await screen.findByRole("button", { name: /Reading room guide.*Write a text/ })).toBeVisible();
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.queryByText(/Checks by/)).toBeNull();
   expect(screen.getByText("No workflows in this workspace yet.")).toBeVisible();
+});
+
+it.each(["start", "run", "unavailable"])("keeps the copy ID on a direct workflow link (%s)", async mode => {
+  const { contracts, versions } = workflowExamples(workspace);
+  const c = contracts[0]!;
+  const other = { ...c, id: c.id.slice(0, -5) + "10001" };
+  const v = versions[0]!;
+  v.approval!.checks = { test: agent.id };
+  if (mode !== "run") location.contract = c.id;
+  workflowRead((view, params) => {
+    if (view === "contracts") return mode === "unavailable" ? Response.json({}, { status: 500 }) : { items: [c, other] };
+    if (view === "contract_versions") return { items: [v] };
+    if (view === "contract_version") return { ...v, contract_id: params.get("contract") };
+    if (view === "agents") return { items: [agent] };
+  });
+  if (mode === "run") {
+    const title = await screen.findByRole("heading", { name: "Reading room guide" });
+    await waitFor(() => expect(title.nextElementSibling).toHaveTextContent(/00001 · Version 1/));
+    expect(title.nextElementSibling).not.toHaveTextContent(/Checks by/);
+  } else {
+    const suffix = mode === "unavailable" ? /Checks by .*Editor.* · 0001$/ : /Checks by .*Editor.* · 00001$/;
+    expect(await screen.findByText(suffix)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Start workflow" }));
+    expect(screen.getByRole("dialog")).toHaveAccessibleDescription(mode === "unavailable" ? /0001 · Version/ : /00001 · Version/);
+  }
 });
 
 it("offers another run only after finding it beyond ordinary work", async () => {
@@ -8727,25 +8755,23 @@ it.each([
   }
 });
 
-it("marks only failed checks for this decision, keeps a refused note and drops it on another choice", async () => {
+function showPlanDecision(scenario?: "last" | "contract_graph" | "contract_version") {
   enableWorkflows();
   role = "owner";
   location.item = item;
   status = "waiting";
-  const { runs, versions } = workflowExamples(workspace);
+  const { runs } = workflowExamples(workspace);
   const current = runs[0]!;
   const node = current.graph.nodes.at(-1)!;
   node.work_item_id = item;
   node.ask_id = "ask_00000000000000000000000000";
-  const outline = versions[0]!.outline;
-  const step = outline.steps.find(s => s.release)!;
-  step.options = node.options = ["Build it", "Plan again"];
-  step.release = "Build it";
+  const version = { ...reviewedHarness.version, contract_id: current.info.contract_id };
+  current.graph.contract.hash = version.hash;
+  const step = version.outline.steps.find(s => s.number === 17)!;
+  node.options = scenario === "last" ? ["Stop", "Build it"] : step.options;
   node.step = step.number;
-  node.ordered_in = 10;
+  node.ordered_in = 16;
   node.subject = { of: "1" };
-  outline.reviewed = { replan_choice: "Plan again", plan_input: "show_plan" };
-  outline.states.push({ number: 10, phase: "PlanDecision", name: "Vote", steps: [step.number], next: [] });
   for (const [index, name] of ["Check risk", "Passed check", "Other result"].entries()) {
     current.graph.nodes.push({ id: name, number: index + 10, name, kind: "check", wave: 2, state: "done",
       subject: { of: index === 2 ? "2" : "1" }, outcome: index === 1 ? "passed" : "failed" });
@@ -8757,9 +8783,10 @@ it("marks only failed checks for this decision, keeps a refused note and drops i
   const original = globalThis.__nyxidAssistantHttpMock!;
   const sent: unknown[] = [];
   globalThis.__nyxidAssistantHttpMock = request => {
+    if (sent.length && scenario && request.endpoint.includes("view=" + scenario)) return Response.json({}, { status: 500 });
     if (request.endpoint.includes("view=built_in_contracts")) return Response.json({ items: [] });
     if (request.endpoint.includes("view=contract_graph")) return Response.json(current.graph);
-    if (request.endpoint.includes("view=contract_version")) return Response.json(versions[0]);
+    if (request.endpoint.includes("view=contract_version")) return Response.json(version);
     if (request.init.method === "POST") {
       sent.push(JSON.parse(String(request.init.body)).action);
       return Response.json({ error: "invalid_request", problems: [{ path: "/answer/note", reason: "invalid_value" }] }, { status: 422 });
@@ -8767,6 +8794,38 @@ it("marks only failed checks for this decision, keeps a refused note and drops i
     return original(request);
   };
   show();
+  return { node, sent };
+}
+
+it("keeps the continuation on the last plan question without offering another plan or note", async () => {
+  showPlanDecision("last");
+  expect(await screen.findByText(/Continues with .*Build it/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Answer" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/Continues with .*Build it/)).toBeVisible();
+  expect(dialog.queryByRole("button", { name: "Plan again" })).toBeNull();
+  expect(dialog.queryByRole("textbox")).toBeNull();
+});
+
+it.each(["contract_graph", "contract_version"] as const)("retries a refused note after the %s refresh fails", async view => {
+  const { node, sent } = showPlanDecision(view);
+  await screen.findByText(/Continues with .*Build it/);
+  await userEvent.click(screen.getByRole("button", { name: "Answer" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.click(dialog.getByRole("button", { name: "Plan again" }));
+  fireEvent.change(dialog.getByRole("textbox"), { target: { value: "Keep this" } });
+  const answer = dialog.getByRole("button", { name: "Answer" });
+  await userEvent.click(answer);
+  await dialog.findByText("Check your answer and try again.");
+  await waitFor(() => expect(dialog.queryByText(/Continues with/)).toBeNull());
+  expect(dialog.getByRole("textbox", { name: /Note to the planner/ })).toHaveValue("Keep this");
+  await userEvent.click(answer);
+  const action = { kind: "answer", ask: node.ask_id, text: "Plan again", note: "Keep this" };
+  await waitFor(() => expect(sent).toEqual([action, action]));
+});
+
+it("marks only failed checks for this decision, keeps a refused note and drops it on another choice", async () => {
+  const { node, sent } = showPlanDecision();
   expect(await screen.findByText(/Check failed: .*Check risk/)).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Answer" }));
   const dialog = within(screen.getByRole("dialog"));
