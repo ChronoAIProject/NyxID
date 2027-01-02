@@ -23,6 +23,9 @@ macro_rules! details {
         pub(super) struct Details {
             $( $name: Sample, )+
             send: SendTimes,
+            send_db: mongo::Usage,
+            validation_db: mongo::Usage,
+            permit_db: mongo::Usage,
         }
 
         #[derive(Clone, Copy)]
@@ -59,6 +62,14 @@ macro_rules! details {
                     }
                 )+
                 let m = &jobs.assistant;
+                let db = &jobs.mongodb.phases;
+                db.model_headers.observe(self.send_db.since());
+                if self.send.validation.is_some() {
+                    db.model_final_revalidate.observe(self.validation_db);
+                }
+                if self.send.permit.is_some() {
+                    db.model_dispatch_permit.observe(self.permit_db);
+                }
                 let mut other = total;
                 for (time, timer) in [
                     (self.send.validation, &m.model_final_revalidate),
@@ -119,7 +130,12 @@ fn update(f: impl FnOnce(&mut Details)) {
 }
 
 pub(crate) fn start_forwarding() {
-    update(|d| d.send = SendTimes::default());
+    update(|d| {
+        d.send = SendTimes::default();
+        d.send_db = mongo::Usage::current();
+        d.validation_db = mongo::Usage::default();
+        d.permit_db = mongo::Usage::default();
+    });
 }
 
 pub(crate) fn send_times() -> Option<SendTimes> {
@@ -141,14 +157,20 @@ pub(crate) enum SendPhase {
 
 impl SendPhase {
     pub(crate) async fn measure<F: Future>(self, future: F) -> F::Output {
-        let start = active().then(Instant::now);
+        let start = active().then(|| (Instant::now(), mongo::Usage::current()));
         let result = future.await;
-        if let Some(start) = start {
+        if let Some((start, db)) = start {
             let elapsed = start.elapsed();
             update(|d| {
                 let target = match self {
-                    Self::Validation => &mut d.send.validation,
-                    Self::Permit => &mut d.send.permit,
+                    Self::Validation => {
+                        d.validation_db.add(db.since());
+                        &mut d.send.validation
+                    }
+                    Self::Permit => {
+                        d.permit_db.add(db.since());
+                        &mut d.send.permit
+                    }
                     Self::Http => {
                         d.send.attempts += 1;
                         &mut d.send.http

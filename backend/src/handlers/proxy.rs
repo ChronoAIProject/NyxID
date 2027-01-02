@@ -9030,6 +9030,17 @@ async fn execute_resolved_proxy_inner<'a>(
                 let metrics = &state.jobs.assistant;
                 let headers = downstream_started_at.elapsed();
                 metrics.model_headers.observe(headers);
+                metrics
+                    .model_to_headers
+                    .observe(exchange_started_at.elapsed());
+                if let Some(usage) = crate::mw::request_trace::admission_usage() {
+                    state.jobs.mongodb.phases.model_to_headers.observe(usage);
+                }
+                metrics
+                    .model_admission_other
+                    .observe(std::time::Duration::from_millis(
+                        target_admission.admission_other_ms,
+                    ));
                 crate::mw::request_trace::model::publish(&state.jobs, headers);
                 metrics
                     .model_admission

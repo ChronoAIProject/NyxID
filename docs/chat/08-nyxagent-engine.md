@@ -44,7 +44,11 @@ was no completed observation. HTTP time includes all followed redirects
 and does not establish when the model generated its first token.
 Streaming responses retain the timing snapshot through termination.
 The [private metrics contract](../SERVICE_MONITORING.md#listener-and-metric-contract)
-defines MongoDB command counts and cumulative client time for these phases.
+defines the wall clocks, MongoDB command counts and cumulative client time
+for admission, execution and settlement. The original subscriber owns
+`turn_total`. Use the independent worker, model relay and MCP request
+measurements to locate work during that interval. Tool discovery may occur
+before the first model call even when the model invokes no tool.
 
 For an LT-08 timing sample, set `NYXID_LIVE_TOKEN` to a dedicated first-party
 QA access token in the environment. Each invocation posts one arithmetic turn,

@@ -102,6 +102,7 @@ fn live_reply_times_each_observed_milestone_once() {
         (80, json!({"event":"block.delta","text":"private answer"})),
         (90, json!({"event":"block.delta","text":"more"})),
         (100, json!({"event":"turn.completed","status":"completed"})),
+        (120, json!({"event":"turn.completed","status":"completed"})),
     ] {
         reply.event(&event, Duration::from_millis(ms));
     }
@@ -114,6 +115,7 @@ fn live_reply_times_each_observed_milestone_once() {
         ("first_text", 0.08),
         ("accepted_to_text", 0.05),
         ("text_to_terminal", 0.02),
+        ("turn_total", 0.1),
     ] {
         let metric = |suffix| {
             sample(
@@ -148,6 +150,7 @@ fn missing_acceptance_disconnect_and_failed_terminal_leave_gaps() {
             &format!(r#"nyxid_assistant_phase_seconds_count{{phase="{phase}"}}"#),
         )
     };
+    assert_eq!(count("turn_total"), 0.0);
     assert_eq!(count("first_event"), 2.0);
     assert_eq!(count("first_text"), 1.0);
     assert_eq!(count("engine_accepted"), 0.0);
@@ -1064,7 +1067,13 @@ async fn model_details_accumulate_hops_and_skip_unreached_phases() {
         SendPhase::Http.measure(wait(50)).await;
         model::start_forwarding();
         for _ in 0..2 {
-            SendPhase::Validation.measure(wait(7)).await;
+            SendPhase::Validation
+                .measure(async {
+                    jobs.mongodb
+                        .command(None, "find", false, Duration::from_millis(1));
+                    wait(7).await;
+                })
+                .await;
             SendPhase::Http.measure(wait(11)).await;
         }
         assert_eq!(model::send_times().unwrap().attempts, 2);
@@ -1118,6 +1127,15 @@ async fn model_details_accumulate_hops_and_skip_unreached_phases() {
         ),
         2.
     );
+    for phase in ["model_final_revalidate", "model_headers"] {
+        assert_eq!(
+            sample(
+                &text,
+                &format!(r#"nyxid_assistant_phase_mongodb_commands_sum{{phase="{phase}"}}"#)
+            ),
+            2.
+        );
+    }
     for phase in ["billing_wallet", "model_dispatch_permit"] {
         assert_eq!(
             sample(

@@ -60,10 +60,13 @@ struct Phases {
     global: Cell<Option<Duration>>,
     flag_read: Cell<Option<Duration>>,
     authentication: Cell<Option<Duration>>,
+    authentication_db: Cell<mongo::Usage>,
     connection_resolution: Cell<Option<Duration>>,
     connection_resolution_db: Cell<mongo::Usage>,
     credential_load: Cell<Option<Duration>>,
+    credential_load_db: Cell<mongo::Usage>,
     execution_permission: Cell<Option<Duration>>,
+    execution_permission_db: Cell<mongo::Usage>,
     assistant_admission: Cell<Option<Duration>>,
     assistant_admission_db: Cell<mongo::Usage>,
     billing_admission: Cell<Option<Duration>>,
@@ -141,13 +144,18 @@ impl PhaseTimer {
                 Phase::PerIp => (&phases.per_ip, None),
                 Phase::Global => (&phases.global, None),
                 Phase::FlagRead => (&phases.flag_read, None),
-                Phase::Authentication => (&phases.authentication, None),
+                Phase::Authentication => (&phases.authentication, Some(&phases.authentication_db)),
                 Phase::ConnectionResolution => (
                     &phases.connection_resolution,
                     Some(&phases.connection_resolution_db),
                 ),
-                Phase::CredentialLoad => (&phases.credential_load, None),
-                Phase::ExecutionPermission => (&phases.execution_permission, None),
+                Phase::CredentialLoad => {
+                    (&phases.credential_load, Some(&phases.credential_load_db))
+                }
+                Phase::ExecutionPermission => (
+                    &phases.execution_permission,
+                    Some(&phases.execution_permission_db),
+                ),
                 Phase::AssistantAdmission => (
                     &phases.assistant_admission,
                     Some(&phases.assistant_admission_db),
@@ -207,11 +215,31 @@ pub(crate) fn observe_model_admission(jobs: &Jobs, admission: Option<mongo::Usag
         if let Some(usage) = admission {
             db.model_admission.observe(usage);
         }
-        if p.connection_resolution.get().is_some() {
-            db.connection_resolution
-                .observe(p.connection_resolution_db.get());
-        }
         for (phase, timer, usage, db_timer) in [
+            (
+                &p.authentication,
+                &metrics.model_auth,
+                &p.authentication_db,
+                &db.model_auth,
+            ),
+            (
+                &p.connection_resolution,
+                &metrics.connection_resolution,
+                &p.connection_resolution_db,
+                &db.connection_resolution,
+            ),
+            (
+                &p.credential_load,
+                &metrics.credential_load,
+                &p.credential_load_db,
+                &db.credential_load,
+            ),
+            (
+                &p.execution_permission,
+                &metrics.execution_permission,
+                &p.execution_permission_db,
+                &db.execution_permission,
+            ),
             (
                 &p.assistant_admission,
                 &metrics.assistant_check,

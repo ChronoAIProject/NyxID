@@ -2363,12 +2363,23 @@ fn tools_list_changed_notification() -> serde_json::Value {
 // ---------------------------------------------------------------------------
 
 pub async fn mcp_post(
-    State(mut state): State<AppState>,
+    State(state): State<AppState>,
     Extension(billing_route_policy): Extension<
         crate::services::billing::route_inventory::BillingRoutePolicy,
     >,
     request: Request<Body>,
 ) -> Response {
+    crate::services::job_health::mongo::scope(mcp_post_inner(state, billing_route_policy, request))
+        .await
+}
+
+async fn mcp_post_inner(
+    mut state: AppState,
+    billing_route_policy: crate::services::billing::route_inventory::BillingRoutePolicy,
+    request: Request<Body>,
+) -> Response {
+    use crate::services::job_health::assistant::interval;
+    let start = tokio::time::Instant::now();
     let cancellation = crate::downstream_disconnect::request_cancellation(&request);
     let AuditIp(request_ip) =
         AuditIp::from_transport(request.headers(), request.extensions(), &state);
@@ -2411,6 +2422,8 @@ pub async fn mcp_post(
     if watch_initialize {
         state.db = crate::services::transaction_service::durable_database(&state.db);
     }
+    let auth_at = tokio::time::Instant::now();
+    let auth_db = crate::services::job_health::mongo::Usage::current();
     let mut auth = match authenticate_mcp_or_public(
         &state,
         &headers,
@@ -2430,6 +2443,25 @@ pub async fn mcp_post(
             return handle_public_rpc(&state, &headers, &body, &request, &a).await;
         }
         Err(resp) => return resp,
+    };
+
+    // Classify only after authentication. Unrelated MCP clients must not
+    // contaminate assistant distributions. Both totals include authentication.
+    let chat = auth.chat.is_some();
+    let list = chat && request.method == "tools/list";
+    let call = chat && request.method == "tools/call";
+    let _request = if list || call {
+        state.jobs.assistant.mcp_auth.observe(auth_at.elapsed());
+        state.jobs.mongodb.phases.mcp_auth.observe(auth_db.since());
+        let mut total = if list {
+            interval!(state.jobs, mcp_list)
+        } else {
+            interval!(state.jobs, mcp_call)
+        };
+        total.include_scope_start(start);
+        Some(total)
+    } else {
+        None
     };
 
     auth.connection_cancellation = cancellation.clone();
@@ -2482,13 +2514,22 @@ pub async fn mcp_post(
         }
 
         "tools/list" => {
+            let session = list.then(|| interval!(state.jobs, mcp_session));
             let sid = match resolve_session(&state, &headers, &user_id, &auth, request.id.clone())
                 .await
             {
                 Ok(s) => s,
                 Err(r) => return r,
             };
-            handle_tools_list(&state, &auth, sid.as_deref(), &request).await
+            drop(session);
+            let discovery = handle_tools_list(&state, &auth, sid.as_deref(), &request);
+            if list {
+                mcp_service::DISCOVERY
+                    .scope(state.jobs.clone(), discovery)
+                    .await
+            } else {
+                discovery.await
+            }
         }
 
         "tools/call" => {
@@ -3069,6 +3110,7 @@ async fn handle_tools_list(
     // Thread API-key node scope into the discovery chain so scoped
     // keys don't see tools whose only dispatchable routes are all out of
     // scope (seventeenth-round Codex review P2).
+    let mcp_catalog = mcp_service::discovery_interval!(mcp_catalog);
     let catalog = match mcp_service::load_operation_catalog(
         &state.db,
         state.node_ws_manager.as_ref(),
@@ -3085,6 +3127,8 @@ async fn handle_tools_list(
         }
     };
 
+    drop(mcp_catalog);
+    let mcp_filter = mcp_service::discovery_interval!(mcp_filter);
     let mut services = catalog.services;
     if let Err(error) = crate::services::lark_attachment_tool::filter_discovery(
         &state.db,
@@ -3142,6 +3186,8 @@ async fn handle_tools_list(
     } else if let Some(chat) = auth.chat.as_ref() {
         services.push(personal_catalog(state, chat).await);
     }
+    drop(mcp_filter);
+    let mcp_definitions = mcp_service::discovery_interval!(mcp_definitions);
     // Session-backed clients get meta-tools + activated service tools only.
     // Stateless (API-key) clients with no session get the full tool list up front.
     let mut tool_defs = match session_id {
@@ -3238,6 +3284,8 @@ async fn handle_tools_list(
         }
     }
 
+    drop(mcp_definitions);
+    let mcp_schema = mcp_service::discovery_interval!(mcp_schema);
     let attachment_schemas = match crate::services::raw_attachment_tool::discovery_schemas(
         &state.db,
         auth.attachment_chat(),
@@ -3260,6 +3308,8 @@ async fn handle_tools_list(
             std::collections::HashMap::new()
         }
     };
+    drop(mcp_schema);
+    let _mcp_encode = mcp_service::discovery_interval!(mcp_encode);
     let enabled = available && programs::eligible(auth);
     if enabled && let Some(search) = tool_defs.iter_mut().find(|t| t.name == "nyx__search_tools") {
         search
@@ -3688,6 +3738,11 @@ async fn handle_tools_call_inner(
     client_accepts_sse: bool,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
+    use crate::services::job_health::assistant::interval;
+    let prepare = auth
+        .chat
+        .as_ref()
+        .map(|_| interval!(state.jobs, mcp_call_prepare));
     if let Some(chat) = auth.chat.as_ref() {
         if chat.workspace_report()
             && !request
@@ -3911,6 +3966,11 @@ async fn handle_tools_call_inner(
     // Keep native dispatch out of the progress-tracking wrapper's frame.
     // Universal calls add another dispatch layer before transactional cards.
     let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    drop(prepare);
+    let dispatch_time = auth
+        .chat
+        .as_ref()
+        .map(|_| interval!(state.jobs, mcp_dispatch));
     let mut response = crate::services::assistant_activity_decision::DECISION_PENDING
         .scope(
             pending.clone(),
@@ -3933,6 +3993,11 @@ async fn handle_tools_call_inner(
             ),
         )
         .await;
+    drop(dispatch_time);
+    let _finish = auth
+        .chat
+        .as_ref()
+        .map(|_| interval!(state.jobs, mcp_result));
     if pending.load(std::sync::atomic::Ordering::Relaxed) && !tool_succeeded(&response) {
         response
             .extensions_mut()

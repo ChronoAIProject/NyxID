@@ -1443,7 +1443,8 @@ async fn drive_owner_turn(
         .active_turn
         .as_ref()
         .and_then(|turn| crate::turn_trace::TurnContext::for_turn(&turn.turn_id));
-    crate::turn_trace::scope(trace, Box::pin(async move {
+    crate::turn_trace::scope(trace, super::job_health::mongo::scope(Box::pin(async move {
+    let _worker = super::job_health::assistant::interval!(state.jobs, turn_worker);
     let _typing = egress.channel_typing(&row).map(AbortOnDropHandle::new);
     let turn_id = row
         .active_turn
@@ -1684,6 +1685,7 @@ async fn drive_owner_turn(
         error: Some(error),
     }),
     };
+    let finalize = super::job_health::assistant::interval!(state.jobs, turn_finalize);
     #[cfg(test)]
     super::execution_permission_dispatch::proposals::resume_boundary(
         &state.db,
@@ -1749,6 +1751,8 @@ async fn drive_owner_turn(
     });
     let retained_settlement = super::execution_permission_dispatch::proposals::retained_turn(&row);
     let credit_notice = super::assistant_credit_notice::channel(&state, &row, &result).await;
+    drop(finalize);
+    let settlement = super::job_health::assistant::interval!(state.jobs, turn_settlement);
     let settled = complete_turn(
         &state.db,
         &row,
@@ -1775,6 +1779,7 @@ async fn drive_owner_turn(
         },
     )
     .await;
+    drop(settlement);
     if let (Some(work), SettledExecution::Saved { error, .. }) = (&shutdown_work, &settled) {
         work.settled(error.as_ref().is_some_and(|error| error.stage == "shutdown"));
     }
@@ -1789,7 +1794,7 @@ async fn drive_owner_turn(
         SettledExecution::Deleted | SettledExecution::Relinquished | SettledExecution::Unconfirmed => None,
     }
 
-    })).await
+    }))).await
 }
 
 /// Bound on the queue's own writes: a stalled write must not hold capacity.
@@ -2301,7 +2306,7 @@ pub(crate) async fn execute_owner_turn(
         .await
         .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     let mut tool_images = images::ToolImages::default();
-    let outcome = super::job_health::mongo::scope(Box::pin(execute_turn_inner(
+    let outcome = Box::pin(execute_turn_inner(
         state,
         egress,
         authority,
@@ -2316,7 +2321,7 @@ pub(crate) async fn execute_owner_turn(
         &mut tool_images,
         request_key_base,
         continuation.as_deref(),
-    )))
+    ))
     .await;
     if outcome_failure(&outcome)
         .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
@@ -2698,7 +2703,10 @@ async fn execute_turn_inner(
         &super::execution_permission_dispatch::proposals::continuation::OwnerContinuation,
     >,
 ) -> Result<TurnResult, TurnError> {
-    let mut preparing = Some(Instant::now());
+    use super::job_health::assistant::interval;
+    let _execution = interval!(state.jobs, engine_execution);
+    let mut preparing = Some((Instant::now(), super::job_health::mongo::Usage::current()));
+    let context_time = interval!(state.jobs, engine_context);
     let platform_plan = if row.model.starts_with("nyxid/") {
         if row.guest_turn {
             return Err(TurnError::new("model_unavailable"));
@@ -2828,6 +2836,8 @@ async fn execute_turn_inner(
             credential.raw_key.as_str(),
         ));
     }
+    drop(context_time);
+    let engine_notes = interval!(state.jobs, engine_notes);
     // Optional turn hints: team state, direct chats and drained events.
     // Required authenticated channel provenance is prepared separately below.
     let agent =
@@ -2870,6 +2880,8 @@ async fn execute_turn_inner(
             .await
             .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?,
     );
+    drop(engine_notes);
+    let engine_guidance = interval!(state.jobs, engine_guidance);
     // Rollout-gated authoring rules are instructions, so they belong in the
     // stable (fingerprinted) part rather than the per-turn quoted context.
     let (flags, settings) = Box::pin(prompt_settings(&state.db, row))
@@ -3062,6 +3074,8 @@ async fn execute_turn_inner(
         !system_guidance.is_empty(),
     )
     .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+    drop(engine_guidance);
+    let mut engine_input = Some(interval!(state.jobs, engine_input));
     *instruction_context = Some(prepared);
     let context = instruction_context.as_mut().expect("prepared above");
     // A recap leads with the durable checkpoint; guest audiences never get it.
@@ -3763,15 +3777,17 @@ async fn execute_turn_inner(
             .await
             .map_err(|error| retained_guard_error(error, "permission_release"))?;
         }
-        if let Some(start) = preparing.take() {
+        if let Some((start, db_start)) = preparing.take() {
+            drop(engine_input.take());
             state.jobs.assistant.engine_prepare.observe(start.elapsed());
             state
                 .jobs
                 .mongodb
                 .phases
                 .engine_prepare
-                .observe(super::job_health::mongo::Usage::current());
+                .observe(db_start.since());
         }
+        let dispatch_db = super::job_health::mongo::Usage::current();
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
         let mut first_byte = super::assistant_start_retry::FirstByteDeadline::new(
@@ -4162,6 +4178,13 @@ async fn execute_turn_inner(
             }
             continue;
         }
+        state
+            .jobs
+            .mongodb
+            .phases
+            .engine_headers
+            .observe(dispatch_db.since());
+        let stream_time = interval!(state.jobs, engine_stream);
         let engine_headers = Instant::now();
         state
             .jobs
@@ -4368,6 +4391,7 @@ async fn execute_turn_inner(
             Ok(())
         })
         .await;
+        drop(stream_time);
         if background && (streamed.is_err() || decoder.terminal.is_none()) {
             if let Err(error) = streamed
                 && error.disposition != engine::TurnFailureDisposition::Ordinary

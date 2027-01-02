@@ -98,12 +98,15 @@ async fn relay_response_inner(
         .as_ref()
         .is_some_and(|request| request.is_setup());
     let bounded_admission_body = admission_origin.is_some() && matches!(status.as_u16(), 409 | 503);
+    let accept = (status.is_success() && model_request.is_some() && !setup_model && is_sse)
+        .then(|| super::job_health::assistant::interval!(state.jobs, model_accept));
     if status.is_success()
         && let Some(request) = &model_request
         && request.accepted().await.is_err()
     {
         tracing::warn!("Assistant model success attribution deferred");
     }
+    drop(accept);
     let response = if should_stream {
         // Stream responses without buffering, but use a forwarding task when
         // we need to observe SSE usage so client disconnects are visible.
@@ -129,7 +132,11 @@ async fn relay_response_inner(
             let headers_at = exchange_diagnostics.headers_at;
             let mut waiting_for_text = model_metrics.is_some();
 
-            crate::turn_trace::spawn_cleanup(async move {
+            let jobs = model_metrics.as_ref().map(|_| state.jobs.clone());
+            crate::turn_trace::spawn_cleanup(super::job_health::mongo::scope(async move {
+                let _relay = jobs
+                    .as_ref()
+                    .map(|jobs| super::job_health::assistant::interval!(jobs, model_relay));
                 let mut exchange_diagnostics = ProxyStreamDiagnostics::new(exchange_diagnostics);
                 let mut usage_accumulator =
                     llm_usage_service::ReportedLlmUsageAccumulator::default();
@@ -173,6 +180,12 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = jobs
+                                .as_ref()
+                                .filter(|_| stream_metered.is_enabled())
+                                .map(|jobs| {
+                                    super::job_health::assistant::interval!(jobs, model_settle)
+                                });
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -250,6 +263,12 @@ async fn relay_response_inner(
                                         request_len + response_len,
                                     )
                                 });
+                                let _settle = jobs
+                                    .as_ref()
+                                    .filter(|_| stream_metered.is_enabled())
+                                    .map(|jobs| {
+                                        super::job_health::assistant::interval!(jobs, model_settle)
+                                    });
                                 settle_meter_async(
                                     stream_billing,
                                     stream_metered,
@@ -293,6 +312,12 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = jobs
+                                .as_ref()
+                                .filter(|_| stream_metered.is_enabled())
+                                .map(|jobs| {
+                                    super::job_health::assistant::interval!(jobs, model_settle)
+                                });
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -335,6 +360,12 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = jobs
+                                .as_ref()
+                                .filter(|_| stream_metered.is_enabled())
+                                .map(|jobs| {
+                                    super::job_health::assistant::interval!(jobs, model_settle)
+                                });
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -373,6 +404,12 @@ async fn relay_response_inner(
                                     request_len + response_len,
                                 )
                             });
+                            let _settle = jobs
+                                .as_ref()
+                                .filter(|_| stream_metered.is_enabled())
+                                .map(|jobs| {
+                                    super::job_health::assistant::interval!(jobs, model_settle)
+                                });
                             settle_meter_async(
                                 stream_billing,
                                 stream_metered,
@@ -385,7 +422,7 @@ async fn relay_response_inner(
                         }
                     }
                 }
-            });
+            }));
 
             let body = Body::from_stream(CancelOnDropStream::new(
                 ReceiverStream::new(rx),
