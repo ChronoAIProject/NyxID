@@ -5898,6 +5898,7 @@ fn activity_response_failure_contract_omits_absent_http_status() {
         ("internal", None),
     ] {
         let response: ActivityResponse = TurnActivity {
+            action_class: None,
             memory_recovery: None,
             decision: None,
             retry_identity: None,

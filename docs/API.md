@@ -10491,7 +10491,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | `POST /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner with write access. Send an empty JSON object to issue exactly the prepared key with its reviewed operation limits in one write. The successful response contains `id`, `expires_at` and one-time `full_key` with caching disabled. Unknown, foreign, expired or used requests cannot reveal a value. |
 | `GET /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Read the signed-in owner's current review for one CMA agent of a paused setup. The zero-based agent index is bound to the approved version and workspace. The `connects` flag shows whether confirmation would connect CMA. |
 | `POST /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Send the exact `review` and `expires_at` within 30 days. Omit expiry only to accept an existing active grant. Returns `linked` and `until`. The job separately checks registration. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations` | [New personal CMA agent](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns workspace name, payer, connection decision, NyxID slot, nullable CMA Sandbox quota, management URL, new Sandbox choice and a page of personal Sandboxes. A blocked choice has no review. With [CMA app consent](chat/14-guild.md#personal-cma-agents) enabled, each available choice includes `consent` with the [app review fields](#post-apiv1usersmeapp-consentprepare) unless the owner already has a live all-services grant for the app. A null numeric quota is advisory. Missing service requirements block approval. A held reservation blocks with `cma_sandbox_slot_held`. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations` | [New personal CMA agent](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns workspace name, payer, connection decision, NyxID slot, nullable CMA Sandbox quota, management URL, new Sandbox choice and a page of personal Sandboxes. A blocked choice has no review. With [CMA app consent](chat/14-guild.md#personal-cma-agents) enabled, each available choice includes `consent` with the [app review fields](#post-apiv1usersmeapp-consentprepare) unless the owner already has a live all-services grant for the app. A null numeric quota is advisory. Opening the form with a session cookie can [connect personal platform services](#cma-creation-consent). Unresolved requirements still block approval. A held reservation blocks with `cma_sandbox_slot_held`. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/places` | Query `workspace` and `sandbox`. Returns that Sandbox's choices with parent, label, blockers, opaque review and the same optional app consent. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations` | One UUID `Idempotency-Key` and closed JSON up to 64 KiB. Send `workspace`, `parent` (kind `new` or `workspace` with both `sandbox_id` and `workspace_id`), `review`, `name` (trimmed, no control characters, 1–64 characters and at most 80 UTF-8 bytes), `system_prompt` (1–8192), `preset` (`guarded` or `autonomous`), `duration_days` (1, 7, 14 or 30), `payer` (`self`) and boolean `connects`. When a choice has `consent`, include `consent_review` from its signed `consent.review`. The personal browser press adds any displayed services and queues the job in one transaction. An existing all-services grant leaves the job unstamped and the grant unchanged. Returns 202 progress or 200 replay. Changed input conflicts. A replay after cleanup returns 410. A new key at the per-person limit returns 409 `cma_creation_limit_reached`. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/jobs` | Query `workspace` and optional `cursor`. Up to 20 jobs for this person, newest first, with `check_first` and `next_cursor`. Alternatively query only `open=true` for `limit` and all this person's unfinished, unstopped `jobs` across workspaces with `workspace`, `workspace_name` and `can_cancel`. |
@@ -10604,7 +10604,14 @@ existing grant. Until CMA accepts a creation request approved for named
 services, the owner must review the list again if the required services
 change or permission is withdrawn.
 
-If a connection required by CMA is unavailable, the chat card route
+When the owner opens the workspace form, a waiting job, the chat card or
+the Sandboxes panel with a browser session cookie, NyxID checks the required
+connections. If one is missing, NyxID connects eligible personal platform
+services and checks the list once more. Opening a review grants the app no
+access. Bearer requests, approval and background work use existing connections
+only.
+
+If a connection required by CMA is still unavailable, the chat card route
 returns HTTP 403 (`missing_access`) with `details.reason` set to
 `cma_connection_required`. The card shows the name from CMA's quota in
 `details.target`. Check the connection in Services and refresh the review.
@@ -12036,7 +12043,7 @@ or API key cannot claim credits or manage offers.
 
 | Route | Result |
 | --- | --- |
-| `GET /api/v1/billing/offers` | `enabled`, `refills` and `items`. Items are claimable views for the signed-in person. Signed-out callers get an empty list. Refills are unavailable and `refills` is false. |
+| `GET /api/v1/billing/offers` | `enabled`, `refills` and `items`. Items are claimable views for the signed-in person. Signed-out callers get an empty list. `refills` is true only when the schedule refill routes are enabled and the fleet supports them. |
 | `GET /api/v1/billing/offers/{id}` | Public view with personal state when signed in. Drafts and missing offers both return 404. Reading never issues credits. |
 | `POST /api/v1/billing/offers/{id}/claim` | Send only `version`. Returns the claimed view. Replays return the same personal receipt even after closure. |
 | `GET /api/v1/admin/credits/offers` | Page of offers, including drafts. |
@@ -12104,14 +12111,70 @@ Active and paused offers end permanently by hand or at the end time.
 Edits advance the version. A claim advances only the count and locks
 the amount and expiry. Once an active or paused offer reaches its deadline,
 edits return `ended` even if the version is stale or the terms are locked.
-This applies before the expiry sweep runs. Otherwise, a proposed `ends_at`
-at or before database time returns 400 `validation_error` and leaves the
-offer and its version unchanged. Other invalid input also returns 400.
+This applies before the expiry sweep runs. For the current version, a
+proposed `ends_at` at or before database time returns 400 `validation_error`
+and leaves the offer and its version unchanged. A version mismatch returns
+409 `stale` first. Other invalid input also returns 400.
 A missing session returns 401. A 403 may require MFA or include
 `details.reason` of `verify_email` or `not_eligible`. A 409 identifies
 `paused`, `ended`, `not_started`,
 `all_claimed`, `locked`, `stale`, `invalid_state`, `key_reused` or `busy`
 in the same field. Refresh before retrying a stale version.
+
+### Credit schedule refills
+
+Platform administrators use a personal browser session and send the trusted
+origin on writes. These routes accept strict JSON and return 200 with
+`Cache-Control: private, no-store`. Times use RFC 3339 UTC with milliseconds.
+IDs are UUID strings. Credit amounts are exact decimal strings.
+
+| Route | Result |
+| --- | --- |
+| `POST /api/v1/admin/credits/refills` | Create a preview or replay a request. |
+| `GET /api/v1/admin/credits/refills` | Return `items` in ascending ID order and `next` (last returned ID or null). Optional `after` is exclusive. `limit` defaults to 50 and accepts 1 through 100. |
+| `GET /api/v1/admin/credits/refills/{id}` | Read a job. |
+| `POST /api/v1/admin/credits/refills/{id}/confirm` | Send `{}` as the creator to start the job. |
+| `POST /api/v1/admin/credits/refills/{id}/stop` | Send `{}` to stop an unfinished job. Issued grants remain. |
+
+Creation takes `request_id`, `schedule_id`, `expected_updated_at`, optional
+`mode` (`fill` by default or `add`) and `target_kind`. Send the schedule's
+`updated_at` unchanged. The server compares versions at database millisecond
+precision. For `selected_users`, `org_members` or `groups`, populate only
+the matching array of unique IDs in `target_user_ids`, `target_org_ids` or
+`target_group_ids`. Arrays default to empty. Use `all_users` with all arrays
+empty. Only active people in both the schedule and refill audiences qualify.
+
+A job includes `id`, `created_by`, `created_at`, nullable `confirmed_at`,
+`schedule_id`, `mode`, `target_kind`, all three target arrays, `state`,
+`people`, `missing`, `nothing`, `maximum`, `processed`, `skipped`, `issued`
+and nullable `confirm_by`. The worker moves `previewing` to `ready` and allows
+15 minutes to confirm. The count of people includes ordinary first grants
+(`missing`) and people with no payout (`nothing`). The maximum includes first
+grants. Confirmation changes the state to `running`. Processed people include
+skips. Issued credits include pending ledger entries. Confirmation retries
+return the current running or completed job, including a job stopped after
+confirmation. Terminal states are `completed`, `stopped`, `stale` and `failed`.
+
+Each person's preview amount caps their payout. Fill pays the smaller of
+the preview amount and the current shortfall. For example, if 4 of 10
+credits remain at preview and 3 remain at payout, fill pays 6. Add pays
+the base amount again. A missing base qualifies only for the ordinary
+first grant. A reclaimed base blocks both modes, even if fully spent.
+
+All pages use the preview creation time for recipient windows. A new
+recipient window skips that person and increments `processed` and `skipped`.
+The job continues for everyone else. A calendar rollover makes the job
+stale, even when grants never expire.
+
+Invalid input returns 400/1008. Authentication and readiness errors follow the
+offer admin routes (401/1001, 403/1002, MFA 403/2003, 503/12900 and 402/11302).
+A missing job or schedule or a disabled feature returns 404/1003. Another
+administrator cannot confirm (403/1002, `details.reason` is `not_creator`).
+A 409/1004 gives `details.reason` of `key_reused` for a changed request under
+the same creator and key, `invalid_state` for a paused schedule at creation
+or an unconfirmable job, or `stale` for a changed schedule version, a pause
+after preview, a lost snapshot, a calendar rollover or an expired preview. Start a
+fresh preview with a new key after a stale result.
 
 ### Credit Allocations
 
@@ -12394,9 +12457,29 @@ Releases an eligible held slot after a complete owner inventory check. Supply
 the three integers from inspection and a nonblank audit reason up to 512 UTF-8
 bytes. The reason is retained in the audit chain, so use a case reference or
 operational explanation free of credentials. Success returns `{"reservation": {...}}`.
-HTTP 409 keeps the slot held on stale fences, an ineligible creation, or an
-unexpired or unknown replay window. `cma_inventory_incomplete` covers failed,
-malformed or incomplete reads. `cma_inventory_unlinked_sandbox` identifies an
+By default, only a direct Sandbox creation without a receipt qualifies. Its
+first dispatch must be known and at least 23 hours old, and the saved execution
+fingerprint must match the active catalog service.
+
+The optional RFC 3339 timestamp `cma_data_cleared_at` attests that the CMA
+deployment lost all its data at that time, at least 24 hours ago. This also
+allows an Agent request that reserves a new Sandbox. The first dispatch must
+precede the loss. If its time is unknown, NyxID uses the creation journal's
+`created_at`. The reservation's `updated_at` and any `last_observed` must
+predate the loss. Without a saved operation, the journal's `updated_at`
+must also predate the loss. With an operation, recovery checks can advance
+the journal timestamp even on failure, so NyxID ignores that timestamp.
+The same catalog service must be active. Its execution fingerprint may differ.
+If both records have an operation ID, they must agree. For any saved ID,
+NyxID reads the exact operation as the owner and proceeds only on HTTP 404.
+All other outcomes return HTTP 409 (`cma_inventory_operation_not_absent`).
+The audit includes `cma_data_cleared_at` and, for a checked operation,
+`"operation": "not_found"`.
+
+Both paths require an uncovered NyxID creation with no known Sandbox or Agent.
+HTTP 409 keeps the slot held on stale fences or an ineligible creation.
+`cma_inventory_incomplete` covers failed, malformed or incomplete inventory
+reads. `cma_inventory_unlinked_sandbox` identifies an
 unlinked live sandbox. A subsequent inspection of the released generation reports
 `unknown` with reason `released_after_inventory_check`.
 See [Admin inspection of held account slots](chat/12-cma-sessions.md#admin-inspection-of-held-account-slots).
@@ -12414,8 +12497,8 @@ one-hour TTL claim collection; that claim and the audit commit together, without
 writing the reservation or creation. Existing lifecycle writers cannot conflict
 with this diagnostic write. No field is added to existing models.
 
-An old unknown creation cannot be released on a 404, list omission, timeout or
-elapsed time. CMA must supply durable, owner-authenticated evidence tied to that
+An HTTP 404, list omission, timeout or elapsed time alone cannot release a slot.
+To prove non-creation, CMA must supply durable, owner-authenticated evidence tied to that
 exact creation identity that neither a resource nor a pending creation exists.
 For a covered creation, NyxID can use CMA's terminal refusal or closed-period
 `never_received` result for that exact request. An uncovered creation without

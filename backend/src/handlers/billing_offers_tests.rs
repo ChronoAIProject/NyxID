@@ -244,7 +244,7 @@ async fn offers_are_closed_until_enabled_and_ready() {
     let active = f.active(1).await;
     assert_eq!(
         f.ok("GET", PUBLIC, "", Value::Null).await,
-        json!({"enabled":true,"refills":false,"items":[]})
+        json!({"enabled":true,"refills":true,"items":[]})
     );
     let old = security_readiness_service::overlapping_test_replica(&f.db).await;
     security_readiness_service::remove_test_replica_capability(
@@ -1569,3 +1569,6 @@ async fn offer_label_and_title_count_trimmed_unicode_code_points() {
     assert_eq!(saved["service_limits"][0]["label"], "🪐".repeat(61));
     assert_eq!(saved["title"], "🪐".repeat(120));
 }
+
+#[path = "credit_refill_tests.rs"]
+mod credit_refill_tests;

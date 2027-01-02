@@ -128,6 +128,35 @@ async fn assert_provider_success(f: &Fixture, params: Value) {
 }
 
 #[tokio::test]
+async fn failed_reply_duplicate_connected_read_retains_its_class() {
+    let f = orchestrator_fixture("retry_read").await;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"saved":true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    connected(&f.state.db, &f.owner, "vendor", &server.uri()).await;
+    let args = json!({"method":"GET","path":"/items"});
+    assert_provider_success(&f, invocation("vendor__request", &args, 0)).await;
+    retry_current(&f).await;
+    let response = result(
+        invoke(&f, invocation("vendor__request", &args, 1)).await,
+        true,
+    )
+    .await;
+    assert_eq!(response["error"], "retry_duplicate_action");
+    let row = engine::get(&f.state.db, &f.owner, &f.row.id).await.unwrap();
+    let turn = row.active_turn.unwrap();
+    let duplicate = turn.activities.last().unwrap();
+    assert_eq!(duplicate.action_class, Some(ActivityClass::Read));
+    assert_eq!(
+        engine::action_effect(duplicate),
+        engine::ActionEffect::NoEffect
+    );
+}
+
+#[tokio::test]
 async fn retry_provider_wrappers_do_not_repeat_completed_effects() {
     for (first_form, legacy) in [
         (0, false),
@@ -322,8 +351,8 @@ async fn typed_provider(f: &Fixture, server: &MockServer) -> &'static str {
 #[tokio::test]
 async fn retry_provider_literal_argument_types_survive_activity_finalization() {
     let f = orchestrator_fixture("retry_provider_literal_types").await;
-    assert!(
-        !engine::retry_duplicate_any(
+    assert!(matches!(
+        engine::retry_duplicate_any(
             &f.state.db,
             &f.owner,
             &f.row.id,
@@ -333,8 +362,9 @@ async fn retry_provider_literal_argument_types_survive_activity_finalization() {
             || panic!("ordinary turn must not expand legacy hashes")
         )
         .await
-        .unwrap()
-    );
+        .unwrap(),
+        engine::RetryCheck::Proceed
+    ));
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/typed"))

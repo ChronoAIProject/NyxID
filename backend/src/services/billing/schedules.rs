@@ -26,7 +26,7 @@ use crate::models::user::{COLLECTION_NAME as USERS, User};
 use super::grants::{MAX_GRANT_CREDITS, MAX_GRANT_REASON_LEN};
 
 pub mod eligibility;
-mod progress;
+pub(super) mod progress;
 pub mod recipients;
 pub mod seeding;
 
@@ -174,6 +174,7 @@ pub async fn create_schedule(
         updated_at: now,
         last_period_start: None,
         last_disbursed_at: None,
+        refill_seq: 0,
         skipped_periods: 0,
     };
     if let Some(key) = request_id {
@@ -538,7 +539,7 @@ pub async fn disburse_due(
                     let advanced =
                         advance_cursor(db, &schedule.id, &period, &last_recipient, now).await?;
                     if !advanced && outcome.inserted_count > 0 {
-                        progress::refresh_count(db, &period).await?;
+                        progress::refresh_count(db, &period, None).await?;
                     }
                     period.cursor_user_id = Some(last_recipient);
                     remaining_budget -= grants.len();
@@ -581,7 +582,7 @@ pub fn period_id(schedule_id: &str, period_start: DateTime<Utc>) -> String {
     format!("{schedule_id}:{}", period_start.timestamp_millis())
 }
 
-fn grant_id(schedule_id: &str, period_start: DateTime<Utc>, recipient: &str) -> String {
+pub(super) fn grant_id(schedule_id: &str, period_start: DateTime<Utc>, recipient: &str) -> String {
     let identity = format!(
         "{schedule_id}:{}:{recipient}",
         period_start.timestamp_millis()
@@ -595,6 +596,36 @@ enum PeriodClaim {
     Complete,
 }
 
+pub(super) fn frozen_period(
+    schedule: &CreditSchedule,
+    period: SchedulePeriod,
+    now: DateTime<Utc>,
+) -> CreditSchedulePeriod {
+    CreditSchedulePeriod {
+        allow_org_transfer: schedule.allow_org_transfer,
+        id: period_id(&schedule.id, period.start),
+        schedule_id: schedule.id.clone(),
+        period_start: period.start,
+        period_end: period.end,
+        status: SchedulePeriodStatus::Disbursing,
+        amount: schedule.amount,
+        expires_at: resolve_expiry(&schedule.expiry, &period, now),
+        target_kind: schedule.target_kind,
+        target_user_ids: schedule.target_user_ids.clone(),
+        target_org_ids: schedule.target_org_ids.clone(),
+        target_group_ids: schedule.target_group_ids.clone(),
+        scope: schedule.scope.clone(),
+        service_limits: schedule.service_limits.clone(),
+        reason: schedule.reason.clone(),
+        cursor_user_id: None,
+        disbursed_count: 0,
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+    }
+}
+
 async fn claim_period(
     db: &mongodb::Database,
     schedule: &CreditSchedule,
@@ -604,28 +635,13 @@ async fn claim_period(
 ) -> AppResult<PeriodClaim> {
     let id = period_id(&schedule.id, period.start);
     let claim_time = calendar_now();
+    let mut terms = bson::to_document(&frozen_period(schedule, period, claim_time))
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    for key in ["_id", "lease_expires_at", "updated_at"] {
+        terms.remove(key);
+    }
     let update = doc! {
-        "$setOnInsert": {
-            "schedule_id": &schedule.id,
-            "allow_org_transfer": schedule.allow_org_transfer,
-            "period_start": bson::DateTime::from_chrono(period.start),
-            "period_end": bson::DateTime::from_chrono(period.end),
-            "status": "disbursing",
-            "amount": schedule.amount,
-            "expires_at": resolve_expiry(&schedule.expiry, &period, claim_time)
-                .map_or(Bson::Null, |value| bson::DateTime::from_chrono(value).into()),
-            "target_kind": encode(&schedule.target_kind, "period target kind")?,
-            "target_user_ids": encode(&schedule.target_user_ids, "period targets")?,
-            "target_org_ids": &schedule.target_org_ids,
-            "target_group_ids": &schedule.target_group_ids,
-            "scope": encode(&schedule.scope, "period scope")?,
-            "service_limits": encode(&schedule.service_limits, "period limits")?,
-            "reason": schedule.reason.as_ref().map_or(Bson::Null, |value| value.clone().into()),
-            "cursor_user_id": Bson::Null,
-            "disbursed_count": 0_i64,
-            "created_at": bson::DateTime::from_chrono(claim_time),
-            "completed_at": Bson::Null,
-        },
+        "$setOnInsert": terms,
         "$set": {
             "lease_expires_at": bson::DateTime::from_chrono(now + Duration::seconds(PERIOD_LEASE_SECS)),
             "updated_at": bson::DateTime::from_chrono(now),
@@ -723,7 +739,7 @@ async fn next_recipients(
     }
 }
 
-fn grants_for_recipients(
+pub(super) fn grants_for_recipients(
     schedule: &CreditSchedule,
     period: &CreditSchedulePeriod,
     recipients: Vec<String>,
@@ -736,6 +752,8 @@ fn grants_for_recipients(
             id: grant_id(&schedule.id, period.period_start, &recipient_user_id),
             batch_id: batch_id.clone(),
             offer_id: None,
+            refill_seq: 0,
+            refill_origin: None,
             schedule_origin: Some(CreditGrantScheduleOrigin {
                 schedule_id: schedule.id.clone(),
                 period_start: period.period_start,
@@ -862,7 +880,7 @@ async fn complete_period(
     now: DateTime<Utc>,
 ) -> AppResult<()> {
     let disbursed_count =
-        progress::count_period_grants(db, schedule_id, period.period_start).await?;
+        progress::count_period_grants(db, schedule_id, period.period_start, None).await?;
     db.collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
         .update_one(
             doc! { "_id": &period.id, "status": "disbursing" },
@@ -924,9 +942,13 @@ async fn abandon_elapsed_periods(
         failures
             .unit(async {
                 let period: CreditSchedulePeriod = recovery_batch::decode(&raw)?;
-                let disbursed_count =
-                    progress::count_period_grants(db, &period.schedule_id, period.period_start)
-                        .await?;
+                let disbursed_count = progress::count_period_grants(
+                    db,
+                    &period.schedule_id,
+                    period.period_start,
+                    None,
+                )
+                .await?;
                 let result = db
                     .collection::<CreditSchedulePeriod>(CREDIT_SCHEDULE_PERIODS)
                     .update_one(

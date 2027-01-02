@@ -1,6 +1,9 @@
 //! Exercise caller access before and after a browser consent decision.
 use super::*;
-use crate::services::{oauth_app_consent::cma::Plan, oauth_token_authority_service};
+use crate::services::{
+    oauth_app_consent::cma::{Lookup, Plan},
+    oauth_token_authority_service,
+};
 
 impl Case {
     async fn unrestricted(&self) -> consent::Consent {
@@ -229,8 +232,7 @@ async fn a_catalog_alias_review_grants_only_the_connection_shown_at_opening() {
 
     for (name, covered) in [("demo", true), ("model", false)] {
         let plan = Plan::resolve(
-            &f.db,
-            &f.user,
+            Lookup::Existing(&f.db, &f.user),
             t.service.id.clone(),
             f.client.id.clone(),
             "deployment",

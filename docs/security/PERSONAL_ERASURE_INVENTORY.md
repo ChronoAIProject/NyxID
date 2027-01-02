@@ -501,6 +501,11 @@ alongside the job's progress.
 
 ## Ownership and lifecycle rules
 
+Retain `credit_refills` and confirmed `credit_refill_items` as financial
+evidence. Export only the person's own items. An unconfirmed job records
+pending cleanup when it ends. The refill worker deletes those items in
+bounded pages and resumes after a restart. Until deletion, the person's
+own items remain in their export. Shared jobs include the administrator and audience.
 Retain `credit_offers` and `credit_offer_claims` as financial evidence.
 The offer contains shared policy and opaque creator attribution.
 The claim ID ties the grant to the permanent place consumed by that person.
@@ -759,6 +764,7 @@ nyxid-core/src/models/connect_link.rs: COLLECTION_NAME=connect_links | user_id
 nyxid-core/src/models/consent.rs: COLLECTION_NAME=consents | user_id
 nyxid-core/src/models/credit_grant.rs: COLLECTION_NAME=credit_grants | recipient_user_id
 nyxid-core/src/models/credit_offer.rs: COLLECTION_NAME=credit_offers, CLAIMS_COLLECTION_NAME=credit_offer_claims | created_by, user_id
+nyxid-core/src/models/credit_refill.rs: COLLECTION_NAME=credit_refills, ITEMS_COLLECTION_NAME=credit_refill_items | created_by, user_id
 nyxid-core/src/models/credit_schedule.rs: COLLECTION_NAME=credit_schedules | created_by
 nyxid-core/src/models/credit_schedule_period.rs: COLLECTION_NAME=credit_schedule_periods | cursor_user_id
 nyxid-core/src/models/credit_schedule_recipient.rs: COLLECTION_NAME=credit_schedule_recipients, SCAN_COLLECTION_NAME=credit_schedule_recipient_scans | recipient_user_id, cursor_user_id

@@ -273,8 +273,33 @@ pub(super) async fn active_person_targets_in_session(
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<Option<ActivePersonTargets>> {
     let people = db.collection::<Document>(USERS);
-    let query = people.aggregate([
-        doc! { "$match": { "_id": owner_id, "is_active": true, "user_type": { "$ne": "org" } } },
+    let filter = doc! { "_id": owner_id, "is_active": true, "user_type": { "$ne": "org" } };
+    let query =
+        people.aggregate(std::iter::once(doc! {"$match": filter}).chain(person_memberships()));
+    let result = match session {
+        Some(tx) => query.session(&mut *tx).await?.next(tx).await.transpose()?,
+        None => query.await?.try_next().await?,
+    };
+    let Some(owner) = result else {
+        return Ok(None);
+    };
+    let ids = |field| {
+        owner
+            .get_array(field)
+            .into_iter()
+            .flatten()
+            .filter_map(bson::Bson::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    Ok(Some(ActivePersonTargets {
+        org_ids: ids("org_ids"),
+        group_ids: ids("group_ids"),
+    }))
+}
+
+pub(super) fn person_memberships() -> [Document; 2] {
+    [
         doc! { "$lookup": {
             "from": MEMBERSHIPS, "localField": "_id", "foreignField": "member_user_id",
             "pipeline": [
@@ -296,27 +321,7 @@ pub(super) async fn active_person_targets_in_session(
             "group_ids": { "$ifNull": ["$group_ids", []] },
             "org_ids": "$memberships._id",
         } },
-    ]);
-    let result = match session {
-        Some(tx) => query.session(&mut *tx).await?.next(tx).await.transpose()?,
-        None => query.await?.try_next().await?,
-    };
-    let Some(owner) = result else {
-        return Ok(None);
-    };
-    let ids = |field| {
-        owner
-            .get_array(field)
-            .into_iter()
-            .flatten()
-            .filter_map(bson::Bson::as_str)
-            .map(str::to_owned)
-            .collect()
-    };
-    Ok(Some(ActivePersonTargets {
-        org_ids: ids("org_ids"),
-        group_ids: ids("group_ids"),
-    }))
+    ]
 }
 
 #[cfg(test)]

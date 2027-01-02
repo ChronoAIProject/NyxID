@@ -47,6 +47,12 @@ pub struct CreditGrantScheduleOrigin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreditGrantRefillOrigin {
+    pub refill_id: String,
+    pub base_grant_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreditGrantTransferOrigin {
     pub transfer_id: String,
     pub source_grant_id: String,
@@ -72,6 +78,10 @@ crate::exact_credit_model! {
         pub schedule_origin: Option<CreditGrantScheduleOrigin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub offer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub refill_origin: Option<CreditGrantRefillOrigin>,
+        #[serde(default, skip_serializing_if = "crate::models::credit_refill::zero")]
+        pub refill_seq: i64,
         pub recipient_user_id: String,
         #[serde(default)]
         pub allow_org_transfer: bool,

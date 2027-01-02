@@ -65,6 +65,8 @@ fn grant_and_allowance_target_dtos_preserve_new_fields_and_legacy_defaults() {
             id: "grant".into(),
             batch_id: "batch".into(),
             offer_id: None,
+            refill_seq: 0,
+            refill_origin: None,
             schedule_origin: None,
             recipient_user_id: "person".into(),
             target_kind: grant.target_kind,

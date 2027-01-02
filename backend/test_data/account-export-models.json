@@ -2180,6 +2180,37 @@
       }
     }
   ],
+  "credit_refill_items": [
+    {
+      "_id": "fixture-item",
+      "refill_id": "fixture-refill",
+      "user_id": "fixture-value",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "start": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "end": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "action": "fill",
+      "ceiling": {
+        "$numberDecimal": "1"
+      }
+    }
+  ],
   "credit_schedule_recipients": [
     {
       "_id": "fixture-recipient",

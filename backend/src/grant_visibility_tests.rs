@@ -88,6 +88,8 @@ fn grant(recipient_user_id: &str, issued_ledgered_at: Option<DateTime<Utc>>) -> 
         id: Uuid::new_v4().to_string(),
         batch_id: Uuid::new_v4().to_string(),
         offer_id: None,
+        refill_seq: 0,
+        refill_origin: None,
         schedule_origin: None,
         recipient_user_id: recipient_user_id.to_string(),
         target_kind: BillingTargetKind::SelectedUsers,

@@ -253,9 +253,9 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
     );
     row.error_code = Some("outcome_unknown".into());
     let unknown = ActionOutcomeResponse::from_message(&row).unwrap();
-    assert!(!unknown.complete);
-    assert!(unknown.retry_warning.is_some());
-    assert!(!unknown.summary.contains("No actions"));
+    assert!(unknown.complete);
+    assert!(unknown.retry_warning.is_none());
+    assert_eq!(unknown.summary, "No actions were taken.");
     row.error_code = None;
     row.activity_count = Some(1);
     let incomplete = ActionOutcomeResponse::from_message(&row).unwrap();
@@ -263,6 +263,7 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
     assert!(incomplete.retry_warning.is_some());
     row.activities
         .push(crate::models::assistant_conversation::TurnActivity {
+            action_class: None,
             memory_recovery: None,
             decision: None,
             retry_identity: None,
@@ -285,4 +286,320 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
     assert!(!ActionOutcomeResponse::from_message(&row).unwrap().complete);
     row.status = "completed".into();
     assert!(ActionOutcomeResponse::from_message(&row).is_none());
+}
+
+fn failed_actions(code: &str, activities: Vec<bson::Document>) -> ActionOutcomeResponse {
+    let row = bson::from_document::<AssistantMessage>(doc! {
+        "_id":"reply", "conversation_id":"c", "user_id":OWNER, "seq":1_i64,
+        "turn_id":"t", "role":"assistant", "text":"", "status":"failed", "error_code":code,
+        "created_at":bson::DateTime::now(), "activity_count":activities.len() as i64,
+        "activities":activities, "attachments":[]
+    })
+    .unwrap();
+    ActionOutcomeResponse::from_message(&row).unwrap()
+}
+
+fn failed_call(label: &str) -> bson::Document {
+    doc! {"id":label, "label":label, "status":"error",
+    "started_at":bson::DateTime::now(), "ended_at":bson::DateTime::now()}
+}
+
+#[test]
+fn failed_reply_distinguishes_local_and_provider_refusals() {
+    for stage in [
+        "policy_refusal",
+        "invalid_request",
+        "connection_unavailable",
+    ] {
+        let mut call = failed_call("send");
+        call.insert("service_outcome", doc! {"stage":stage});
+        let result = failed_actions("turn_lost", vec![call]);
+        assert_eq!(result.actions[0].status, "refused");
+        assert_eq!(result.actions[0].summary, "Refused: send");
+        assert!(result.retry_warning.is_none());
+    }
+    let mut call = failed_call("send");
+    call.insert("action_class", "change");
+    call.insert(
+        "service_outcome",
+        doc! {"stage":"downstream", "downstream_status":403},
+    );
+    let result = failed_actions("turn_lost", vec![call]);
+    assert_eq!(result.actions[0].status, "failed");
+    assert_eq!(result.actions[0].summary, "Failed: send");
+    assert!(result.retry_warning.is_none());
+}
+
+#[test]
+fn failed_reply_only_names_completed_changes_in_the_warning() {
+    let mut read = failed_call("lookup");
+    read.insert("action_class", "read");
+    read.insert("status", "completed");
+    let mut write = failed_call("send");
+    write.insert("action_class", "change");
+    write.insert("status", "completed");
+    let result = failed_actions("model_interrupted", vec![read, write]);
+    assert_eq!(result.actions[0].status, "completed");
+    assert_eq!(
+        result.retry_warning.as_deref(),
+        Some(
+            "This request already did the following: Completed tool call: send. Retrying may repeat it."
+        )
+    );
+}
+
+#[test]
+fn failed_reply_unknown_outcome_depends_on_unfinished_calls() {
+    let mut call = failed_call("lookup");
+    call.insert("action_class", "read");
+    let ended = failed_actions("outcome_unknown", vec![call.clone()]);
+    assert!(ended.complete);
+    assert!(ended.retry_warning.is_none());
+    call.remove("ended_at");
+    call.insert("status", "running");
+    let running = failed_actions("outcome_unknown", vec![call]);
+    assert!(!running.complete);
+    assert!(running.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_legacy_actions_are_never_classified_by_label() {
+    let mut call = failed_call("nyxid__list_schedules");
+    let old = failed_actions("idle_timeout", vec![call.clone()]);
+    assert_eq!(old.actions[0].status, "uncertain");
+    assert_eq!(
+        old.actions[0].summary,
+        "Outcome uncertain: nyxid__list_schedules"
+    );
+    assert_eq!(
+        old.summary,
+        "Some actions may have taken effect. Review their results before trying again."
+    );
+    assert_eq!(
+        old.retry_warning.as_deref(),
+        Some("Some actions may already have taken effect. Retrying may repeat them.")
+    );
+    call.insert("status", "completed");
+    let old = failed_actions("idle_timeout", vec![call]);
+    assert_eq!(
+        old.actions[0].summary,
+        "Completed tool call: nyxid__list_schedules"
+    );
+    assert!(old.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_unconfirmed_change_and_unknown_tool_are_uncertain() {
+    let mut call = failed_call("send");
+    call.insert("action_class", "change");
+    call.insert(
+        "service_outcome",
+        doc! {"stage":"response_body","downstream_status":403},
+    );
+    let result = failed_actions("model_silent", vec![call, failed_call("unknown_tool")]);
+    for item in result.actions {
+        assert_eq!(item.status, "uncertain");
+    }
+    assert!(result.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_model_errors_keep_fixed_public_messages() {
+    for (code, message) in [
+        ("model_silent", "The AI model stopped answering."),
+        (
+            "model_connection_lost",
+            "The connection to the AI model was lost.",
+        ),
+    ] {
+        let error = engine::TurnError::new(code);
+        assert_eq!(error.code, code);
+        assert_eq!(error.message.as_ref(), message);
+    }
+}
+
+#[test]
+fn failed_reply_legacy_refusal_may_follow_a_redirect() {
+    let mut call = failed_call("send");
+    call.insert(
+        "service_outcome",
+        doc! {"stage":"downstream","downstream_status":403},
+    );
+    let report = failed_actions("turn_lost", vec![call]);
+    assert_eq!(report.actions[0].status, "uncertain");
+    assert!(report.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_requesting_call_does_not_prove_the_decision_outcome() {
+    for kind in ["approval", "acknowledgement"] {
+        for state in [
+            "waiting",
+            "allowed",
+            "cancelled",
+            "denied",
+            "expired",
+            "unavailable",
+            "failed",
+            "completed",
+        ] {
+            let mut call = failed_call("send");
+            call.insert(
+                "decision",
+                doc! {"kind":kind,"id":"card","state":state,"executing":false},
+            );
+            call.insert("service_outcome", doc! {"stage":"policy_refusal"});
+            let report = failed_actions("turn_lost", vec![call]);
+            let expected = if state == "completed" {
+                "completed"
+            } else {
+                "uncertain"
+            };
+            assert_eq!(report.actions[0].status, expected, "{kind} {state}");
+            assert!(report.retry_warning.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_reply_confirmation_used_in_a_later_turn_can_still_be_uncertain() {
+    use crate::models::{assistant_acknowledgement, assistant_conversation::TurnActivity};
+    let f = crate::services::assistant_authority_tests::orchestrator_fixture("later_confirmation")
+        .await;
+    let mut call = failed_call("send");
+    call.insert(
+        "decision",
+        doc! {"kind":"acknowledgement","id":"card","state":"waiting","executing":false},
+    );
+    call.insert("service_outcome", doc! {"stage":"policy_refusal"});
+    let mut activity: TurnActivity = bson::from_document(call).unwrap();
+    f.state
+        .db
+        .collection::<bson::Document>(assistant_acknowledgement::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":"card","conversation_id":&f.row.id,"user_id":&f.owner,
+            "status":"used","activity_execution":{"conversation_id":&f.row.id,"turn_id":"later",
+                "activity_id":"second","status":"failed"}},
+        )
+        .await
+        .unwrap();
+    crate::services::assistant_activity_decision::refresh(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        vec![&mut activity],
+    )
+    .await
+    .unwrap();
+    assert_eq!(activity.decision.as_ref().unwrap().state, "failed");
+    assert_eq!(
+        engine::action_effect(&activity),
+        engine::ActionEffect::Uncertain
+    );
+}
+
+#[test]
+fn failed_reply_full_activity_list_requires_review() {
+    let mut call = failed_call("lookup");
+    call.insert("action_class", "read");
+    let report = failed_actions("turn_lost", vec![call; 40]);
+    assert!(!report.complete);
+    assert!(report.retry_warning.is_some());
+}
+
+async fn check_failed_activity(mut activity: bson::Document, total: i64, expected: &str) {
+    use crate::models::{approval_request, assistant_message};
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("failed_activity").await;
+    let db = &f.state.db;
+    let id = Uuid::new_v4().to_string();
+    if let Ok(decision) = activity.get_document_mut("decision") {
+        let card = Uuid::new_v4().to_string();
+        decision.insert("id", &card);
+        db.collection::<bson::Document>(approval_request::COLLECTION_NAME)
+            .insert_one(doc! {"_id": &card, "user_id":&f.owner, "status":"approved",
+            "activity_execution":{"status":"failed","conversation_id":&f.row.id,
+                "turn_id":&f.chat.turn_id,"activity_id":"call"}})
+            .await
+            .unwrap();
+    }
+    engine::finish_turn(
+        db,
+        &f.row,
+        &f.row.credential_api_key_id,
+        &id,
+        &TurnResult {
+            text: String::new(),
+            session_id: None,
+            response_id: None,
+            error: Some(engine::TurnError::new("model_silent")),
+        },
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(assistant_message::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"activities":[activity],"activity_count":1_i64,"activity_total":total}},
+        )
+        .await
+        .unwrap();
+    let Json(page) = history(
+        State(f.state.clone()),
+        test_auth_user(&f.owner),
+        Path(f.row.id.clone()),
+        Query(HistoryQuery {
+            card: None,
+            limit: None,
+            before_seq: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let reply = page.messages.iter().find(|m| m.id == id).unwrap();
+    let report = reply.action_outcome.as_ref().unwrap();
+    assert_eq!(report.complete, expected == "available");
+    assert_eq!(report.retry_warning.is_none(), expected == "available");
+    let Json(focused) = recovery(
+        State(f.state.clone()),
+        test_auth_user(&f.owner),
+        Path((f.row.id.clone(), id)),
+    )
+    .await
+    .unwrap();
+    let retry: engine::TurnRequest = serde_json::from_value(json!({"conversation_id":f.row.id,
+        "text":focused.text,"retry_of":reply.turn_id}))
+    .unwrap();
+    let admitted = engine::begin_turn(db, &f.owner, &retry, &f.state.encryption_keys).await;
+    assert_eq!(reply.recovery.as_ref().unwrap().status, expected);
+    assert_eq!(focused.status, expected, "{}", focused.reason);
+    if expected == "available" {
+        admitted.unwrap();
+    } else {
+        assert!(matches!(admitted, Err(AppError::Conflict(_))));
+    }
+}
+
+#[tokio::test]
+async fn failed_reply_retry_checks_the_total_even_when_the_count_matches() {
+    let mut call = failed_call("call");
+    call.insert("action_class", "read");
+    check_failed_activity(call, 2, "review").await;
+}
+
+#[tokio::test]
+async fn failed_reply_retry_refreshes_approved_execution_in_history_recovery_and_admission() {
+    for (class, status) in [("read", 503), ("change", 403)] {
+        let mut call = failed_call("call");
+        call.insert("action_class", class);
+        call.insert(
+            "decision",
+            doc! {"kind":"approval","executing":true,"state":"allowed"},
+        );
+        call.insert(
+            "service_outcome",
+            doc! {"stage":"downstream","downstream_status":status},
+        );
+        Box::pin(check_failed_activity(call, 1, "available")).await;
+    }
 }

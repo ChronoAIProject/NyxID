@@ -212,10 +212,18 @@ export function steeringNotice(
 export const CONTEXT_RESET_NOTICE =
   "The last turn failed, so the assistant continues in a fresh context with a recap of its completed actions, failures and attachments. Rerun only what did not complete.";
 
+export function modelFailureMessage(code: string | null) {
+  if (code === "model_silent") return translateApp("The AI model stopped answering.");
+  if (code === "model_connection_lost") return translateApp("The connection to the AI model was lost.");
+}
+
 export function storedError(
   code: string | null,
   capacityWaitMs?: number | null,
+  recoveryStatus?: NonNullable<AssistantMessage["recovery"]>["status"],
 ): string {
+  const modelFailure = modelFailureMessage(code);
+  if (modelFailure) return modelFailure;
   const billing = billingError(code);
   if (billing) return billing.message;
   if (code === "tool_budget_exhausted" || code === "turn_timeout")
@@ -231,6 +239,8 @@ export function storedError(
       "The assistant stopped responding. Check what it already did before asking it to continue.",
     );
   if (code === "outcome_unknown") {
+    if (recoveryStatus === "available")
+      return translateApp("The assistant could not complete this turn.");
     return translateApp(
       "The previous operation may have taken effect. Check its result before trying again.",
     );
