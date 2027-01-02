@@ -6316,26 +6316,39 @@ val response = client.newCall(request).execute()
 #### POST /api/v1/users/me/app-consent/prepare
 
 The [app consent page](OIDC.md#app-consent-inside-nyxid) sends `client_id` and
-`service_ids` (0–100 user-service UUIDs). Always send the array, including
-`[]` when adding no connections. The app must be enabled for caller exchange
-and support its five scopes. Both endpoints require a personal
-browser session and a trusted frontend Origin. The response contains the
-registered `client_name`, space-separated `scopes`, `services` (each with `id`,
-`name`, `slug`), boolean `replaces_all` and a signed `review`. Keep the review
-in page memory. When `replaces_all` is true, explain that access to all
-services will be replaced by the displayed list and that the app may require
-a new sign-in. Label the action **Allow only these**.
+`service_ids` (0–40 connection UUIDs or service slugs, mixed if needed).
+Always send the array, including `[]` for no services. The limit applies
+before deduplication. Both endpoints require a personal browser session
+and a trusted frontend Origin. The app must be enabled for caller exchange
+and support its five scopes.
+
+A successful review contains the registered `client_name`, space-separated
+`scopes`, `services`, boolean `replaces_all` and a signed `review`. Each service
+has a resolved connection `id`, `name`, `slug`, boolean `preselected` and, for
+shared connections, `org_name`. Only proposed connections matching the
+registered catalog defaults are preselected. Show the others unchecked in
+a separate group. Keep the review and choices in page memory.
+
+An empty request with an unrestricted grant returns only `{"unchanged":true}`.
+There is no approval to submit. Unknown and inaccessible services return the
+same 409 with `details.service_unavailable` set to true and no proposed names
+or IDs. Show a link to Services.
 
 #### POST /api/v1/users/me/app-consent/allow
 
-Send only `review` from preparation. Success returns 204 with no redirect.
-An expired or changed review returns 409 and requires a new review. A repeated
-approval of the same live permissions leaves the grant and its activity unchanged.
-A new grant with no connections records an explicit empty list. Previous
-explicit approvals remain in force. Only a review signed with `replaces_all`
-can replace a live unrestricted grant. It requires the same grant fingerprint
-and preserves scopes and expiry. Replaying the same decision returns 204
-while its replacement is current. A different review of the old grant is stale.
+Send the signed `review` and `service_ids` containing only the checked extra
+connection IDs, or `[]` for none. Every ID must belong to the signed review.
+NyxID rechecks the entire proposal and adds the signed defaults to the
+choices. Existing explicit permissions stay in force. A new grant with no
+connections records an explicit empty list.
+
+Only a signed `replaces_all` decision with a nonempty selection may replace
+an unrestricted grant. Show the [replacement notice](OIDC.md#app-consent-inside-nyxid)
+and label the action **Allow only these**. The grant must match the reviewed
+fingerprint. The new list preserves scopes and expiry. Success returns 204
+without a redirect. Replaying the same live decision leaves the grant and
+activity unchanged. A changed or expired review returns 409. Prepare again
+with empty boxes after a failed approval.
 
 #### GET /api/v1/users/me/consents
 

@@ -4,7 +4,7 @@ use crate::{
     mw::auth::AuthUser,
     services::{
         audit_service::AuditActor,
-        oauth_app_consent::{self, Browser},
+        oauth_app_consent::{Browser, page},
     },
 };
 use axum::{
@@ -14,8 +14,6 @@ use axum::{
     response::IntoResponse,
 };
 use serde::Deserialize;
-
-const PAGE: &str = "app-consent-page";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +26,7 @@ pub(crate) struct Request {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
     review: String,
+    service_ids: Vec<String>,
 }
 
 pub(crate) fn browser(
@@ -54,15 +53,24 @@ pub(crate) async fn prepare(
     headers: HeaderMap,
     Json(body): Json<Request>,
 ) -> AppResult<impl IntoResponse> {
-    let review = oauth_app_consent::prepare(
+    let review = page::prepare(
         &state,
         browser(&state, &auth, &headers)?,
         &body.client_id,
         &body.service_ids,
-        PAGE,
     )
-    .await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(review)))
+    .await;
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    match review {
+        Ok(value) => Ok((headers, Json(value)).into_response()),
+        Err(AppError::Conflict(message)) if message == page::UNAVAILABLE => {
+            let mut error = page::unavailable().response_body();
+            error.message = message;
+            error.details = Some(serde_json::json!({"service_unavailable":true}));
+            Ok((StatusCode::CONFLICT, headers, Json(error)).into_response())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) async fn allow(
@@ -71,15 +79,14 @@ pub(crate) async fn allow(
     headers: HeaderMap,
     Json(body): Json<Decision>,
 ) -> AppResult<StatusCode> {
-    let approval = oauth_app_consent::verify(
+    page::allow(
         &state,
         browser(&state, &auth, &headers)?,
-        PAGE,
         &body.review,
-    )?;
-    approval
-        .allow(&state.db, &AuditActor::from_auth_user(&auth))
-        .await?;
+        body.service_ids,
+        &AuditActor::from_auth_user(&auth),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

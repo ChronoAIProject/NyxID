@@ -542,8 +542,10 @@ While a watch is submitting, waiting or cancelling, the selected
 thread refreshes history every five seconds, including after its assistant reply
 settles. A provisioning request waiting for CMA credentials shows the
 [reviewed connections](12-cma-sessions.md#owner-approval-for-cma-creation)
-and **Allow**. For a prior all-services grant, explain the narrower access
-and possible new sign-in and show **Allow only these** instead.
+and **Allow**. For a prior all-services grant, show the
+[replacement notice](../OIDC.md#app-consent-inside-nyxid) and **Allow only these**.
+The earlier sign-in ends. Existing app keys keep their services and can
+be revoked under Agent Keys.
 With caller bindings off, show one sign-in sentence and an
 external button in place of the phase, including while minimised.
 The next history refresh without the requirement restores normal progress.

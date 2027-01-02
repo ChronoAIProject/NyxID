@@ -37,6 +37,73 @@ pub(crate) async fn unrestricted(db: &Database, owner: &str, client: &str) -> Ap
         .is_some_and(|grant| grant.allow_all_services))
 }
 
+/// Preserve input order for the creation stamp. Never disclose which
+/// connection was absent, inactive, ambiguous or outside the owner's scope.
+pub(super) async fn resolve_connections(
+    db: &Database,
+    owner: &str,
+    slugs: &[String],
+) -> AppResult<Option<Vec<String>>> {
+    if slugs.is_empty() {
+        return Ok(Some(vec![]));
+    }
+    let memberships =
+        crate::services::org_service::list_memberships_for_member(db, owner, false).await?;
+    // Inactive matches are negative evidence only. A direct inactive
+    // connection blocks alias fallback and cannot enter the review.
+    let rows = user_service_service::list_user_services_with_sources_and_memberships(
+        db,
+        owner,
+        false,
+        true,
+        &memberships,
+    )
+    .await?;
+    let mut ids = Vec::new();
+    for slug in slugs {
+        // Same precedence as CMA: exact ID, personal slug, organization
+        // slug, then an unambiguous catalog alias. Never skip a disabled
+        // direct match to pick a different connection.
+        let exact = rows.iter().find(|r| r.service.id == *slug);
+        if exact.is_none() && slug.len() == 36 && Uuid::parse_str(slug).is_ok() {
+            return Ok(None);
+        }
+        let direct = exact
+            .or_else(|| {
+                rows.iter()
+                    .find(|r| r.service.slug == *slug && r.service.user_id == owner)
+            })
+            .or_else(|| rows.iter().find(|r| r.service.slug == *slug));
+        let row = if let Some(row) = direct {
+            row
+        } else {
+            let service =
+                match catalog_service::get_downstream_service_by_slug(db, slug, owner).await {
+                    Ok(service) => service,
+                    Err(AppError::NotFound(_)) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+            let mut matches = rows
+                .iter()
+                .filter(|r| r.service.catalog_service_id.as_ref() == Some(&service.id));
+            let Some(row) = matches.next() else {
+                return Ok(None);
+            };
+            if matches.next().is_some() {
+                return Ok(None);
+            }
+            row
+        };
+        if !row.service.is_active
+            || matches!(&row.source, CredentialSource::Org { allowed: false, .. })
+        {
+            return Ok(None);
+        }
+        ids.push(row.service.id.clone());
+    }
+    Ok(Some(ids))
+}
+
 pub(crate) struct Plan {
     client: String,
     catalog: String,
@@ -58,56 +125,9 @@ impl Plan {
         if !valid_access_services(&slugs) || !slugs.is_sorted() {
             return Err(grant_changed());
         }
-        let memberships =
-            crate::services::org_service::list_memberships_for_member(db, owner, false).await?;
-        // Inactive matches are negative evidence only. A direct inactive
-        // connection blocks alias fallback and cannot enter the review.
-        let rows = user_service_service::list_user_services_with_sources_and_memberships(
-            db,
-            owner,
-            false,
-            true,
-            &memberships,
-        )
-        .await?;
-        let mut ids = Vec::new();
-        for slug in &slugs {
-            // Same precedence as CMA: exact ID, personal slug, organization
-            // slug, then an unambiguous catalog alias. Never skip a disabled
-            // direct match to pick a different connection.
-            let direct = rows
-                .iter()
-                .find(|r| r.service.id == *slug)
-                .or_else(|| {
-                    rows.iter()
-                        .find(|r| r.service.slug == *slug && r.service.user_id == owner)
-                })
-                .or_else(|| rows.iter().find(|r| r.service.slug == *slug));
-            let row = if let Some(row) = direct {
-                row
-            } else {
-                let service = catalog_service::get_downstream_service_by_slug(db, slug, owner)
-                    .await
-                    .map_err(|e| match e {
-                        AppError::NotFound(_) => grant_changed(),
-                        other => other,
-                    })?;
-                let mut matches = rows
-                    .iter()
-                    .filter(|r| r.service.catalog_service_id.as_ref() == Some(&service.id));
-                let row = matches.next().ok_or_else(grant_changed)?;
-                if matches.next().is_some() {
-                    return Err(grant_changed());
-                }
-                row
-            };
-            if !row.service.is_active
-                || matches!(&row.source, CredentialSource::Org { allowed: false, .. })
-            {
-                return Err(grant_changed());
-            }
-            ids.push(row.service.id.clone());
-        }
+        let ids = resolve_connections(db, owner, &slugs)
+            .await?
+            .ok_or_else(grant_changed)?;
         // Include the mapping as well as the sorted set: two slugs may
         // exchange connections without changing the set of IDs.
         let stamp = canonical_digest(&json!([
@@ -138,7 +158,7 @@ impl Plan {
         browser: Browser,
         choices: &mut [Value],
     ) -> AppResult<()> {
-        let selection = read_selection(state, browser, &self.client, &self.ids).await?;
+        let selection = read_selection(state, browser, &self.client, &self.ids, false).await?;
         if selection.caller_service_id != self.catalog || selection.replaces_all {
             return Err(grant_changed());
         }

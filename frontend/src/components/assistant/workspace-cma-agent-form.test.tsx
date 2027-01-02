@@ -1231,7 +1231,7 @@ it.each([false, true])("allows access on the waiting job without a CMA link or a
   expect(writes[0]?.body).not.toHaveProperty("consent_review");
   if (replaces_all) {
     expect(screen.getByText(/You allowed CMA to use all your services before/)).toBeVisible();
-    expect(screen.getByText("You may have to sign in to CMA again.")).toBeVisible();
+    expect(screen.getByText("Your earlier sign-in to CMA ends with this, so you may have to sign in there again.")).toBeVisible();
   }
   fireEvent.click(button(replaces_all ? "Allow only these" : "Allow"));
   await screen.findByText("Your agent is ready to take work.");

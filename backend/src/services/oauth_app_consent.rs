@@ -25,6 +25,7 @@ use crate::{
 
 pub(crate) mod card;
 pub(crate) mod cma;
+pub(crate) mod page;
 
 const AUDIENCE: &str = "nyxid/app-consent";
 const TTL: i64 = 15 * 60;
@@ -84,6 +85,10 @@ struct Service {
     id: String,
     name: String,
     slug: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preselected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    org_name: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,6 +138,7 @@ async fn selection(
     browser: Browser,
     client_id: &str,
     ids: &[String],
+    for_page: bool,
 ) -> AppResult<(Selection, Option<Consent>)> {
     browser.check(db, tx).await?;
     let owner = browser.user.to_string();
@@ -169,18 +175,38 @@ async fn selection(
     let keys: Vec<_> = ids.iter().map(String::as_str).collect();
     let displays = service_display::load_in_session(db, &owner, &keys, true, tx).await?;
     let mut services = Vec::new();
+    let missing = || {
+        if for_page {
+            page::unavailable()
+        } else {
+            grant_changed()
+        }
+    };
     for id in ids {
         let row = displays
             .get(id)
             .filter(|s| !s.disabled)
-            .ok_or_else(grant_changed)?;
-        let slug = row.slug.clone().ok_or_else(grant_changed)?;
+            .ok_or_else(missing)?;
+        let slug = row.slug.clone().ok_or_else(missing)?;
         let name = row.label.clone().unwrap_or_else(|| slug.clone());
         services.push(Service {
             id: id.clone(),
             name,
             slug,
+            preselected: None,
+            org_name: None,
         });
+    }
+    if for_page {
+        page::describe(
+            db,
+            tx,
+            &owner,
+            &client.default_service_catalog_slugs,
+            &displays,
+            &mut services,
+        )
+        .await?;
     }
     let fence = db
         .collection::<Document>(consent_service::REVOCATION_FENCES)
@@ -216,7 +242,7 @@ pub(crate) async fn prepare(
     ids: &[String],
     purpose: &str,
 ) -> AppResult<Review> {
-    let selection = read_selection(state, browser, client, ids).await?;
+    let selection = read_selection(state, browser, client, ids, false).await?;
     sign(state, browser, purpose, selection)
 }
 
@@ -225,6 +251,7 @@ async fn read_selection(
     browser: Browser,
     client: &str,
     ids: &[String],
+    for_page: bool,
 ) -> AppResult<Selection> {
     if client.is_empty()
         || client.len() > 128
@@ -242,7 +269,7 @@ async fn read_selection(
     tx.start_transaction()
         .read_concern(mongodb::options::ReadConcern::snapshot())
         .await?;
-    let (selection, _) = selection(&state.db, &mut tx, browser, client, &ids).await?;
+    let (selection, _) = selection(&state.db, &mut tx, browser, client, &ids, for_page).await?;
     tx.abort_transaction().await?;
     Ok(selection)
 }
@@ -286,6 +313,7 @@ fn sign(
 pub(crate) struct Approval {
     claims: Claims,
     require_unchanged_grant: bool,
+    page_choices: Option<Vec<String>>,
 }
 
 pub(crate) fn verify(
@@ -317,6 +345,7 @@ pub(crate) fn verify(
     Ok(Approval {
         claims,
         require_unchanged_grant: false,
+        page_choices: None,
     })
 }
 
@@ -338,7 +367,7 @@ impl Approval {
             sid: claims.sid,
         };
         let client = &reviewed.client_id;
-        let ids: Vec<_> = reviewed.services.iter().map(|s| s.id.clone()).collect();
+        let mut ids: Vec<_> = reviewed.services.iter().map(|s| s.id.clone()).collect();
         // Serialize first approvals, withdrawals, account erasure and changes
         // to the app setting before reading the grant in this transaction.
         erasure_admission::fence_in_session(db, owner, tx).await?;
@@ -355,8 +384,17 @@ impl Approval {
         {
             return Err(grant_changed());
         }
-        let (mut current, live) = selection(db, tx, browser, client, &ids).await?;
+        // Recheck the entire proposal, including unchecked services, before
+        // applying the owner's choices to the signed defaults.
+        let (mut current, live) =
+            selection(db, tx, browser, client, &ids, self.page_choices.is_some()).await?;
+        if let Some(choices) = &self.page_choices {
+            ids = page::selected(&reviewed.services, choices)?;
+        }
         let changed = if reviewed.replaces_all {
+            if ids.is_empty() {
+                return Err(grant_changed());
+            }
             let version = claims.replacement_version.ok_or_else(grant_changed)?;
             let grant = live.as_ref().ok_or_else(grant_changed)?;
             if !current.replaces_all && !self.require_unchanged_grant {
@@ -376,6 +414,10 @@ impl Approval {
                 return Err(grant_changed());
             }
             consent_service::replace_all_in_session(db, tx, grant, ids.clone(), version).await?;
+            // Ordinary broker handles check the revision. Caller handles follow
+            // changes within one consent ID, so end those here as well. This
+            // is not a withdrawal and must not advance the app-key cutoff.
+            caller::end_matching(db, tx, doc! {"client_id":client, "user_id":owner}).await?;
             true
         } else {
             // A plain Allow can never authorize narrowing an unrestricted grant.
@@ -456,12 +498,5 @@ impl Approval {
             return Err(grant_changed());
         }
         Ok(changed)
-    }
-
-    pub(crate) async fn allow(&self, db: &Database, actor: &AuditActor) -> AppResult<()> {
-        transaction_service::run_db_only(db, &(self, db, actor), |tx, &(approval, db, actor)| {
-            Box::pin(approval.commit(db, tx, actor))
-        })
-        .await
     }
 }

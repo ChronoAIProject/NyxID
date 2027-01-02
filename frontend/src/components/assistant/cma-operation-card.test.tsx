@@ -67,7 +67,7 @@ describe("CMA submission card", () => {
       })} />);
       await screen.findByText("Model service");
       expect(screen.queryByText("Sign in to CMA")).toBeNull();
-      if (replaces_all) expect(screen.getByText("You may have to sign in to CMA again.")).toBeVisible();
+      if (replaces_all) expect(screen.getByText("Your earlier sign-in to CMA ends with this, so you may have to sign in there again.")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: replaces_all ? "Allow only these" : "Allow" }));
       await screen.findByText(/Access granted/);
       expect(send).toHaveBeenLastCalledWith("/assistant/nyxagent/sandboxes/box/consent",

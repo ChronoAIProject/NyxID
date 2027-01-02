@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactElement } from "react";
 import {
+  act,
   cleanup,
   fireEvent,
   render as renderTesting,
@@ -193,7 +194,7 @@ describe("App consent inside NyxID", () => {
     expect(await screen.findByText("Access granted. You can go back to what you were doing.")).toBeInTheDocument();
     const allows = fetch.mock.calls.filter(([url]) => String(url).endsWith("/allow"));
     expect(allows).toHaveLength(1);
-    expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared" });
+    expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared", service_ids: [] });
     expect(screen.queryByRole("button")).toBeNull();
   });
 
@@ -208,19 +209,119 @@ describe("App consent inside NyxID", () => {
     expect(await screen.findByText("Now make one call with your own NyxID sign-in, or press Create in a workspace. After that your agents can use it too.")).toBeVisible();
   });
 
-  it.each([false, true])("explains replacement before narrowing unrestricted access (empty = %s)", async (empty) => {
-    const fetch = mockDisclosureForApp(empty, true);
-    setSearch(empty ? { app: "app-id" } : { app: "app-id", service: ["one", "two"] });
+  it("explains which sign-in ends and how to end surviving keys before replacement", async () => {
+    const fetch = mockDisclosureForApp(false, true);
+    setSearch({ app: "app-id", service: ["one", "two"] });
     render(<OAuthConsentPage />);
     expect(await screen.findByText("You allowed Review app to use all your services before. If you continue, it can use only the services listed here.")).toBeVisible();
-    expect(screen.getByText("You may have to sign in to Review app again.")).toBeVisible();
+    expect(screen.getByText("Your earlier sign-in to Review app ends with this, so you may have to sign in there again.")).toBeVisible();
+    const revoke = screen.getByRole("link", { name: "you end them" });
+    expect(revoke).toHaveAttribute("href", "/keys?tab=nyxid");
+    expect(revoke.closest("p")).toHaveTextContent("Keys that Review app already made for you, for example for a running Sandbox, keep their services until they end or you end them.");
     expect(screen.queryByText("Earlier authorization stays in effect.")).toBeNull();
-    if (empty) expect(screen.getByText("No services are included in this request.")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Allow only these" }));
     await screen.findByText(/Access granted/);
     const allows = fetch.mock.calls.filter(([url]) => String(url).endsWith("/allow"));
     expect(allows).toHaveLength(1);
-    expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared" });
+    expect(JSON.parse(String(allows[0]?.[1]?.body))).toEqual({ review: "prepared", service_ids: [] });
+  });
+
+  it("keeps all services on an app-only link and offers no approval", async () => {
+    mockDisclosureForApp(true, true);
+    setSearch({ app: "app-id" });
+    render(<OAuthConsentPage />);
+    expect(await screen.findByText("This link names no services. Your existing authorization stays as it is.")).toBeVisible();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("shows one plain refusal and a services link without repeating any input", async () => {
+    mockDisclosureForApp().mockResolvedValueOnce(Response.json({
+      error: "conflict", error_code: 409, message: "unavailable", details: { service_unavailable: true },
+    }, { status: 409 }));
+    setSearch({ app: "app-id", service: "somebody-elses-service" });
+    render(<OAuthConsentPage />);
+    expect(await screen.findByText("This link names a service that is not available to you.")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Services" })).toHaveAttribute("href", "/keys?tab=services");
+    expect(screen.queryByText(/somebody-elses-service/)).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it.each([false, true])("sends only checked extra IDs, never link names (checked = %s)", async (checked) => {
+    const fetch = mockDisclosureForApp(false, false, "extra");
+    setSearch({ app: "app-id", service: ["one", "catalog-alias"] });
+    render(<OAuthConsentPage />);
+    const group = await screen.findByRole("group", { name: "This link also asks for:" });
+    const box = within(group).getByRole("checkbox", { name: "Second connection" });
+    expect(box).not.toBeChecked();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(screen.getByText("Personal")).toBeVisible();
+    expect(within(group).getByText("Organization · Team")).toBeVisible();
+    expect(screen.queryByText("catalog-alias")).toBeNull();
+    expect(screen.getByText("Preselected by app")).toBeVisible();
+    if (checked) {
+      await userEvent.click(box);
+      expect(screen.getByText("Selected by you")).toBeVisible();
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Allow access" }));
+    expect(await screen.findByText(/Access granted/)).toBeVisible();
+    const allow = fetch.mock.calls.find(([url]) => String(url).endsWith("/allow"));
+    expect(JSON.parse(String(allow?.[1]?.body))).toEqual({ review: "prepared", service_ids: checked ? ["two"] : [] });
+  });
+
+  it("requires a nonempty selection when replacing all with only optional connections", async () => {
+    mockDisclosureForApp(false, true, "only-extra");
+    setSearch({ app: "app-id", service: "second" });
+    render(<OAuthConsentPage />);
+    const allow = await screen.findByRole("button", { name: "Allow only these" });
+    expect(allow).toBeDisabled();
+    await userEvent.click(screen.getByRole("checkbox"));
+    expect(allow).toBeEnabled();
+    await userEvent.click(screen.getByRole("checkbox"));
+    expect(allow).toBeDisabled();
+  });
+
+  it("opens with empty boxes after history navigation, a cached restore, another owner and reload", async () => {
+    mockDisclosureForApp(false, false, "extra");
+    setSearch({ app: "app-id", service: "second" });
+    const view = render(<OAuthConsentPage />);
+    async function checkFresh() {
+      const box = await screen.findByRole("checkbox");
+      expect(box).not.toBeChecked();
+      await userEvent.click(box);
+      expect(box).toBeChecked();
+    }
+    await checkFresh();
+    setSearch({ app: "another-app", service: "second" });
+    fireEvent(window, new PopStateEvent("popstate"));
+    await checkFresh();
+    // happy-dom aliases PageTransitionEvent to Event and drops persisted.
+    fireEvent(window, Object.assign(new Event("pageshow"), { persisted: true }));
+    await checkFresh();
+    const user = useAuthStore.getState().user!;
+    act(() => useAuthStore.setState({ user: { ...user, id: "other" } }));
+    await checkFresh();
+    view.unmount();
+    render(<OAuthConsentPage />);
+    await checkFresh();
+  });
+
+  it("reads again after failed approval and drops every tick", async () => {
+    const fetch = mockDisclosureForApp(false, false, "extra", true);
+    setSearch({ app: "app-id", service: "second" });
+    render(<OAuthConsentPage />);
+    await userEvent.click(await screen.findByRole("checkbox"));
+    await userEvent.click(screen.getByRole("button", { name: "Allow access" }));
+    expect(await screen.findByText(/Review the services again/)).toBeVisible();
+    expect(fetch.mock.calls.filter(([url]) => String(url).endsWith("/prepare"))).toHaveLength(2);
+    expect(screen.getByRole("checkbox")).not.toBeChecked();
+  });
+
+  it("rejects a 41-entry proposal as a whole, even with duplicates", () => {
+    const fetch = mockDisclosureForApp();
+    setSearch({ app: "app-id", service: Array(41).fill("one") });
+    render(<OAuthConsentPage />);
+    expect(screen.getByText(/Access could not be confirmed/)).toBeVisible();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("rejects an empty service parameter", () => {
@@ -249,18 +350,21 @@ describe("App consent inside NyxID", () => {
   });
 });
 
-function mockDisclosureForApp(empty = false, replaces_all = false) {
+function mockDisclosureForApp(empty = false, replaces_all = false, mode = "defaults", failPress = false) {
   useAuthStore.setState({ user: {
     id: "viewer", email: "person@example.com", display_name: null, avatar_url: null,
     email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
     created_at: "2026-01-01T00:00:00Z",
   } });
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-    if (String(input).endsWith("/prepare")) return Response.json({
+    if (String(input).endsWith("/prepare")) return Response.json(empty && replaces_all ? { unchanged: true } : {
       client_name: "Review app", scopes: "openid proxy", review: "prepared", replaces_all,
-      services: empty ? [] : [{ id: "one", name: "First connection", slug: "first" },
-                 { id: "two", name: "Second connection", slug: "second" }],
+      services: empty ? [] : [
+        { id: "one", name: "First connection", slug: "first", preselected: true },
+        { id: "two", name: "Second connection", slug: "second", preselected: mode === "defaults", org_name: "Team" },
+      ].slice(mode === "only-extra" ? 1 : 0),
     });
+    if (failPress && String(input).endsWith("/allow")) return new Response(null, { status: 409 });
     return new Response(null, { status: 204 });
   });
 }

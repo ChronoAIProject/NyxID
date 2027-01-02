@@ -1140,7 +1140,7 @@ pub async fn list_user_consent_displays(
     .await?;
     let catalog_ids: Vec<_> = services
         .values()
-        .filter_map(|row| row.catalog_service_id.as_deref())
+        .filter_map(|row| row.display_catalog_id())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -1163,8 +1163,7 @@ pub async fn list_user_consent_displays(
         .into_iter()
         .map(|(id, row)| {
             let catalog_service_name = row
-                .catalog_service_id
-                .as_ref()
+                .display_catalog_id()
                 .and_then(|id| catalog_names.get(id))
                 .cloned();
             let label = row

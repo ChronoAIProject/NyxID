@@ -21,6 +21,8 @@ use crate::{
     },
 };
 
+mod slugs;
+
 const PREPARE: &str = "/api/v1/users/me/app-consent/prepare";
 const ALLOW: &str = "/api/v1/users/me/app-consent/allow";
 
@@ -133,7 +135,7 @@ impl Fixture {
         assert_eq!(body["scopes"], "email openid profile proxy roles");
         assert_eq!(body["services"][0]["id"], self.service);
         assert_eq!(body["services"][0]["name"], "my-connection");
-        json!({"review":body["review"]})
+        json!({"review":body["review"], "service_ids":[self.service]})
     }
 
     async fn grant(&self) -> Option<consent::Consent> {
@@ -282,7 +284,7 @@ async fn approval_is_bound_to_a_live_person_session_and_the_exact_review() {
     let mut f = Fixture::new().await;
     let decision = f.decision().await;
     assert!(
-        f.post(ALLOW, json!({"review":"changed"}))
+        f.post(ALLOW, json!({"review":"changed","service_ids":[]}))
             .await
             .0
             .is_client_error()
@@ -427,7 +429,7 @@ async fn replacement_preserves_scopes_and_expiry_and_replays_only_its_own_write(
 }
 
 #[tokio::test]
-async fn replacement_on_an_app_only_link_removes_all_service_access() {
+async fn an_app_only_link_and_an_empty_choice_keep_unrestricted_access() {
     let f = Fixture::new().await;
     consent_service::grant_consent_with_services(
         &f.state.db,
@@ -442,15 +444,13 @@ async fn replacement_on_an_app_only_link_removes_all_service_access() {
         .post(PREPARE, json!({"client_id":f.client,"service_ids":[]}))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(review["replaces_all"], true);
-    assert_eq!(review["services"], json!([]));
-    assert_eq!(
-        f.post(ALLOW, json!({"review":review["review"]})).await.0,
-        StatusCode::NO_CONTENT
-    );
-    let grant = f.grant().await.unwrap();
-    assert!(!grant.allow_all_services);
-    assert_eq!(grant.allowed_service_ids, Some(vec![]));
+    assert_eq!(review, json!({"unchanged":true}));
+    let before = f.grant().await.unwrap();
+    let mut empty = f.decision().await;
+    empty["service_ids"] = json!([]);
+    assert_eq!(f.post(ALLOW, empty).await.0, StatusCode::CONFLICT);
+    assert!(before.allow_all_services);
+    assert_eq!(f.grant().await.unwrap(), before);
     f.state.db.drop().await.unwrap();
 }
 
@@ -473,7 +473,7 @@ async fn app_only_review_records_an_explicit_empty_list_including_on_legacy_gran
         let (status, review) = f.post(PREPARE, request.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(review["services"], json!([]));
-        let decision = json!({"review":review["review"]});
+        let decision = json!({"review":review["review"],"service_ids":[]});
         assert_eq!(
             f.post(ALLOW, decision.clone()).await.0,
             StatusCode::NO_CONTENT

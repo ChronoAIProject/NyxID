@@ -15,10 +15,22 @@ use crate::{
 };
 
 pub(super) struct ServiceDisplay {
+    pub owner_id: String,
+    has_endpoint: bool,
     pub label: Option<String>,
     pub slug: Option<String>,
     pub catalog_service_id: Option<String>,
     pub disabled: bool,
+}
+
+impl ServiceDisplay {
+    // The connected-app list only shows a catalog label for a live endpoint.
+    // The review needs the actual catalog binding even when a label is absent.
+    pub fn display_catalog_id(&self) -> Option<&str> {
+        self.catalog_service_id
+            .as_deref()
+            .filter(|_| self.has_endpoint)
+    }
 }
 
 /// Project labels for selected services without reading credential material.
@@ -123,9 +135,11 @@ pub(super) async fn load_in_session(
         displays.insert(
             service.id,
             ServiceDisplay {
+                owner_id: service.user_id,
                 label,
                 slug,
-                catalog_service_id: endpoint.and(service.catalog_service_id),
+                has_endpoint: endpoint.is_some(),
+                catalog_service_id: service.catalog_service_id,
                 disabled: !service.is_active,
             },
         );

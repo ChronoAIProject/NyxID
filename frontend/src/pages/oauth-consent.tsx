@@ -1,5 +1,5 @@
 import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
-import { apiClient } from "@/lib/api-client";
+import { ApiError, apiClient } from "@/lib/api-client";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { MachineGrantConsent } from "@/components/shared/machine-grant-consent";
@@ -171,9 +171,21 @@ export function OAuthConsentPage({
     readIncrementalConsentRequest(new URLSearchParams(window.location.search)),
   );
   const owner = useAuthStore((state) => state.user?.id);
+  // A restored document can still hold a signed review and checked boxes.
+  const [opening, reopen] = useState(0);
+  useEffect(() => {
+    const reset = () => reopen((n) => n + 1);
+    const restore = (event: PageTransitionEvent) => { if (event.persisted) reset(); };
+    window.addEventListener("pageshow", restore);
+    window.addEventListener("popstate", reset);
+    return () => {
+      window.removeEventListener("pageshow", restore);
+      window.removeEventListener("popstate", reset);
+    };
+  }, []);
   const search = new URLSearchParams(window.location.search);
   if (!preview && search.has("app")) {
-    return <AppConsent key={JSON.stringify([owner, search.toString()])} owner={owner} search={search} />;
+    return <AppConsent key={JSON.stringify([owner, search.toString(), opening])} owner={owner} search={search} />;
   }
   if (requestHandle) return <StoredIncrementalConsent handle={requestHandle} />;
   if (incremental) return <OAuthIncrementalConsentPage {...incremental} />;
@@ -200,7 +212,9 @@ type AppReview = {
   readonly review: string;
   readonly client_name: string;
   readonly scopes: string;
-  readonly services: readonly { id: string; name: string; slug: string }[];
+  readonly services: readonly {
+    id: string; name: string; slug: string; preselected: boolean; org_name?: string;
+  }[];
 };
 
 function AppConsent({ owner, search }: {
@@ -212,7 +226,11 @@ function AppConsent({ owner, search }: {
   const email = useAuthStore((state) => state.user?.email);
   const [params] = useState(search);
   const [review, setReview] = useState<AppReview>();
-  const [status, setStatus] = useState<"ready" | "saving" | "done" | "declined" | "failed">("ready");
+  const [choices, setChoices] = useState<string[]>([]);
+  const [attempt, retry] = useState(0);
+  const [status, setStatus] = useState<
+    "ready" | "saving" | "done" | "declined" | "failed" | "unavailable" | "unchanged"
+  >("ready");
   const [back] = useState(() => appConsentReturn(document.referrer));
   useEffect(() => {
     if (!back || (status !== "done" && status !== "declined")) return;
@@ -221,35 +239,53 @@ function AppConsent({ owner, search }: {
   }, [back, status]);
   const app = params.get("app");
   const invalid = window.self !== window.top || !app || params.getAll("app").length !== 1
+    || params.getAll("service").length > 40
     || params.getAll("service").some((id) => !id.trim())
     || [...params.keys()].some((k) => k !== "app" && k !== "service");
   useEffect(() => {
     if (invalid || !owner) return;
     const abort = new AbortController();
-    void apiClient<AppReview>("/users/me/app-consent/prepare", {
+    void apiClient<AppReview | { unchanged: true }>("/users/me/app-consent/prepare", {
       method: "POST", signal: abort.signal,
       body: { client_id: app, service_ids: params.getAll("service") },
     }).then((data) => {
-      if (!abort.signal.aborted) setReview(data);
-    }).catch(() => {
-      if (!abort.signal.aborted) setStatus("failed");
+      if (abort.signal.aborted) return;
+      if ("unchanged" in data || (data.replaces_all && !data.services.length)) {
+        setStatus("unchanged");
+      } else if (data.services.some((s) => typeof s.preselected !== "boolean")) {
+        setStatus("failed");
+      } else {
+        setReview(data);
+      }
+    }).catch((error: unknown) => {
+      if (abort.signal.aborted) return;
+      const details = error instanceof ApiError ? error.errorResponse.details : null;
+      setStatus(details && typeof details === "object" && "service_unavailable" in details
+        && details.service_unavailable === true ? "unavailable" : "failed");
     });
     return () => abort.abort();
-  }, [app, params, owner, invalid]);
+  }, [app, params, owner, invalid, attempt]);
 
-  const ids = review?.services.map((s) => s.id) ?? [];
-  const { data } = useOAuthConsentDisclosure(ids, Boolean(review));
+  const services = review?.services ?? [];
+  const extras = services.filter((s) => !s.preselected);
+  const selected = services.filter((s) => s.preselected || choices.includes(s.id));
+  const emptyReplacement = Boolean(review?.replaces_all && !selected.length);
+  const { data } = useOAuthConsentDisclosure(services.map((s) => s.id), Boolean(review));
+  const disclosures = new Map(data?.services.map((s) => [s.service_id, s]));
   const scopes = review?.scopes.split(" ") ?? [];
   async function allow() {
-    if (!review || status !== "ready" || window.self !== window.top) return;
+    if (!review || emptyReplacement || status !== "ready" || window.self !== window.top) return;
     setStatus("saving");
     try {
       await apiClient<void>("/users/me/app-consent/allow", {
-        method: "POST", body: { review: review.review },
+        method: "POST", body: { review: review.review, service_ids: choices },
       });
       setStatus("done");
     } catch {
-      setStatus("failed");
+      setReview(undefined);
+      setChoices([]);
+      setStatus("ready");
+      retry((n) => n + 1);
     }
   }
 
@@ -257,6 +293,13 @@ function AppConsent({ owner, search }: {
     <ConsentShell email={email}>
       {invalid || status === "failed" ? (
         <ErrorBanner message={translateUi("Access could not be confirmed. Open a new link to review the request.")} />
+      ) : status === "unavailable" ? (
+        <div className="space-y-3">
+          <ErrorBanner message={translateUi("This link names a service that is not available to you.")} />
+          <a className="underline" href="/keys?tab=services">{translateUi("Services")}</a>
+        </div>
+      ) : status === "unchanged" ? (
+        <p role="status">{translateUi("This link names no services. Your existing authorization stays as it is.")}</p>
       ) : status === "done" ? (
         <div role="status" className="space-y-3">
           <p>{translateUi("Access granted. You can go back to what you were doing.")}</p>
@@ -269,7 +312,7 @@ function AppConsent({ owner, search }: {
       ) : (
         <div className="space-y-5">
           <h1 className="type-page-title break-words">
-            {ids.length
+            {services.length
               ? translateUi("Allow {{app}} to use these services?", { app: review.client_name })
               : translateUi("Allow access for {{app}}?", { app: review.client_name })}
           </h1>
@@ -281,16 +324,39 @@ function AppConsent({ owner, search }: {
               </li>
             ))}
           </ul>
+          {attempt > 0 && <ErrorBanner message={translateUi("Access could not be confirmed. Review the services again.")} />}
           <ConsentServiceSummary
             id="app-consent-services"
-            access={{ allow_all_services: false, allowed_service_ids: ids }}
-            services={new Map(review.services.map((s) => [s.id, {
-              ...s, orgName: null, secondary: s.name === s.slug ? undefined : s.slug,
+            access={{ allow_all_services: false, allowed_service_ids: selected.map((s) => s.id) }}
+            services={new Map(services.map((s) => [s.id, {
+              ...s, orgName: s.org_name ?? null, secondary: s.name === s.slug ? undefined : s.slug,
             }]))}
-            disclosures={new Map(data?.services.map((s) => [s.service_id, s]))}
+            disclosures={disclosures}
             inventoryState="ready"
-            provenance={() => ["required"]}
+            provenance={(id) => [choices.includes(id) ? "selected" : "preselected"]}
           />
+          {extras.length > 0 && (
+            <fieldset className="space-y-3">
+              <legend className="type-card-title">{translateUi("This link also asks for:")}</legend>
+              {extras.map((s) => (
+                <div key={s.id} className="flex items-start gap-3 break-words">
+                  <Checkbox id={`extra-${s.id}`} checked={choices.includes(s.id)}
+                    aria-describedby={`source-${s.id}`} disabled={status === "saving"}
+                    onCheckedChange={(checked) => setChoices((ids) => checked === true
+                      ? [...ids, s.id] : ids.filter((id) => id !== s.id))} />
+                  <div className="min-w-0">
+                    <Label htmlFor={`extra-${s.id}`}>{s.name}</Label>
+                    {s.slug !== s.name && <p className="text-13 text-muted-foreground">{s.slug}</p>}
+                    <ServiceConsentDetails id={`source-${s.id}`} orgName={s.org_name ?? null}
+                      disclosure={disclosures.get(s.id)} />
+                  </div>
+                </div>
+              ))}
+            </fieldset>
+          )}
+          {emptyReplacement && (
+            <p role="status">{translateUi("Select at least one service to replace access to all services.")}</p>
+          )}
           <p className="text-14">{translateUi("Your own agents can use this access too.")}</p>
           {review.replaces_all
             ? <ServiceReplacementNotice app={review.client_name} />
@@ -298,7 +364,8 @@ function AppConsent({ owner, search }: {
           <ConsentDuration disclosure={data} offline={scopes.includes("offline_access")} broker={scopes.includes("urn:nyxid:scope:broker_binding")} />
           <div className="flex flex-wrap justify-end gap-2">
             <Button disabled={status === "saving"} onClick={() => setStatus("declined")}>{translateUi("Decline")}</Button>
-            <Button variant="primary" isLoading={status === "saving"} onClick={() => void allow()}>
+            <Button variant="primary" isLoading={status === "saving"}
+              disabled={status === "saving" || emptyReplacement} onClick={() => void allow()}>
               {review.replaces_all ? translateUi("Allow only these") : translateUi("Allow access")}
             </Button>
           </div>

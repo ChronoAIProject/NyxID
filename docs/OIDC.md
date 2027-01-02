@@ -540,12 +540,24 @@ before reverting an app or server.
 
 Enable [caller bindings](#caller-binding-settings) on the app first.
 Direct the person to `/oauth-consent?app={client_id}` on the NyxID frontend.
-Append `&service={user_service_id}` for each additional connection to review.
-Omitting `service` requests no additional connections. These are the only
-parameters. The page [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
-using active, accessible connections. The registration must cover all five
-caller scopes. The page requests only `openid profile email roles proxy`.
-Machine access requires its own selection in the ordinary OAuth flow.
+Append `&service={connection_id_or_slug}` for each proposed connection.
+Only `app` and `service` are accepted. A link may mix IDs and slugs.
+The limit is 40 entries, counting duplicates. The page refuses a longer
+link in full. It [prepares a review](API.md#post-apiv1usersmeapp-consentprepare)
+for the signed-in person. NyxID checks an exact connection ID first,
+then a personal slug, a shared organization slug and finally a catalog
+slug with one matching connection. A disabled direct match blocks fallback.
+For an unknown or inaccessible service, the page links to Services and says
+“This link names a service that is not available to you.”
+
+NyxID supplies the service names and owners. It preselects only proposed
+connections whose catalog entry appears in the app's
+`default_service_catalog_slugs`. Other connections appear under
+**This link also asks for:** with empty boxes on every opening. The person
+can approve the preselected services without ticking any boxes.
+The registration must cover all five caller scopes. The page requests only
+`openid profile email roles proxy`. Machine access requires its own
+selection in the ordinary OAuth flow.
 
 The page explains that the person's own agents can use this access.
 After approval, the person makes a call with their NyxID sign-in or
@@ -553,16 +565,31 @@ presses Create in a workspace. An agent can then use the app's existing
 access. Approval alone never issues credentials to an agent.
 
 The review lasts 15 minutes and belongs to the same personal browser session.
-Allow rechecks the app, the named connections, the session and the withdrawal
-version. For an existing explicit grant, it adds the reviewed permissions
-and preserves the expiry.
+Allow rechecks the app, its defaults, all proposed connections including
+unchecked ones, the session and the withdrawal version. A failed approval
+opens a fresh review with empty boxes. An existing explicit grant keeps
+its earlier permissions and expiry and adds the approved selection.
 
-For a live grant covering all services, the page explains the change and
-offers **Allow only these**. A signed `replaces_all` decision replaces the
-service list with exactly the connections shown, including an empty list
-for an app-only link. The grant must still match its reviewed fingerprint.
-Scopes and expiry stay the same. The consent revision changes, so the app
-may ask the person to sign in again. Ordinary API keys are unaffected.
+For a live grant covering all services, a link without services leaves
+access unchanged and offers no approval. **Allow only these** requires
+a nonempty selection. The signed `replaces_all` decision replaces the
+service list with exactly the preselected connections and the checked
+extras. The grant must still match its reviewed fingerprint. Scopes and
+expiry stay the same. NyxID shows this notice before approval.
+
+> You allowed {{app}} to use all your services before. If you continue, it can use only the services listed here.
+>
+> Your earlier sign-in to {{app}} ends with this, so you may have to sign in there again.
+>
+> Keys that {{app}} already made for you, for example for a running Sandbox, keep their services until they end or you end them.
+
+Under **Services & Credentials → Agent Keys**, choose **Revoke** on a key
+to end it. Replacement changes the consent revision and grant time.
+Earlier access tokens, bound and legacy refresh tokens, and broker and
+caller handles for this person and app can no longer be used. A new
+caller exchange receives the new list. Replacement preserves existing
+keys. Withdrawing the grant ends app-issued keys.
+
 The `oauth_consent_granted` activity records whether this was a replacement.
 
 Approval returns to the originating NyxID screen when the browser supplies a known
