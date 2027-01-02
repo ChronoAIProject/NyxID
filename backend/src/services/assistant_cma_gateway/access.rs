@@ -387,7 +387,7 @@ pub(in crate::services) async fn execute(
             &[],
             Some(&key),
             Some(body.to_string().into_bytes()),
-            &PrincipalClaims::Person,
+            &PrincipalClaims::person(),
         )
         .await?;
     let status = response.status().as_u16();

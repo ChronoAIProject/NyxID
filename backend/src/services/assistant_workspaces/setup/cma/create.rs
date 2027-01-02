@@ -529,7 +529,7 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
     } else {
         "running"
     };
-    let login = if c.action.as_deref() == Some("sign_in") {
+    let login = if status == "waiting" && c.action.as_deref() == Some("sign_in") {
         crate::services::assistant_cma_gateway::credential_setup_deployment(&state.db, &h.user_id)
             .await
             .filter(|(deployment, _)| payload["facts"]["deployment"] == *deployment)

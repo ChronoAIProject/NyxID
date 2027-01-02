@@ -13,8 +13,8 @@ use super::{
     consent_service::{self, grant_changed},
     erasure_admission,
     oauth_broker_service::caller,
-    retired_service_service, security_effect_service, service_display, session_authority,
-    transaction_service,
+    retired_service_service, security_effect_service, security_readiness_service as readiness,
+    service_display, session_authority, transaction_service,
 };
 use crate::{
     AppState,
@@ -103,6 +103,7 @@ struct Selection {
     grant: Option<String>,
     #[serde(default)]
     replaces_all: bool,
+    ends_machine_access: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,16 +122,11 @@ struct Claims {
 #[derive(Serialize)]
 pub(crate) struct Review {
     replaces_all: bool,
+    ends_machine_access: bool,
     client_name: String,
     scopes: String,
     services: Vec<Service>,
     review: String,
-}
-
-fn covers_caller_scopes(scopes: &str) -> bool {
-    caller::SCOPE
-        .split_whitespace()
-        .all(|required| scopes.split_whitespace().any(|scope| scope == required))
 }
 
 async fn caller_target(
@@ -141,6 +137,7 @@ async fn caller_target(
     oauth_client::OauthClient,
     downstream_service::DownstreamService,
 )> {
+    readiness::require_serving(db, readiness::APP_CONSENT).await?;
     let client = db
         .collection::<oauth_client::OauthClient>(oauth_client::COLLECTION_NAME)
         .find_one(doc! {"_id":client_id, "is_active":true,"client_type":"confidential"})
@@ -167,11 +164,6 @@ async fn caller_target(
         .filter(|s| !retired_service_service::is_retired(s))
         .ok_or_else(grant_changed)?;
 
-    // Caller access has a fixed ceiling. A link cannot request additional
-    // permissions or opt the person into refresh, Machine or broker grants.
-    if !covers_caller_scopes(&client.allowed_scopes) {
-        return Err(grant_changed());
-    }
     Ok((client, service))
 }
 
@@ -213,17 +205,15 @@ async fn selection(
             org_name: None,
         });
     }
-    if for_page {
-        page::describe(
-            db,
-            tx,
-            &owner,
-            &client.default_service_catalog_slugs,
-            &displays,
-            &mut services,
-        )
-        .await?;
-    }
+    page::describe(
+        db,
+        tx,
+        &owner,
+        for_page.then_some(client.default_service_catalog_slugs.as_slice()),
+        &displays,
+        &mut services,
+    )
+    .await?;
     let fence = db
         .collection::<Document>(consent_service::REVOCATION_FENCES)
         .find_one(doc! {"_id":format!("{owner}:{client_id}")})
@@ -235,8 +225,14 @@ async fn selection(
         .session(&mut *tx)
         .await?
         .filter(|grant| grant.expires_at.is_none_or(|at| at > Utc::now()));
+    let replaces_all = grant.as_ref().is_some_and(|g| g.allow_all_services);
     let selected = Selection {
-        replaces_all: grant.as_ref().is_some_and(|g| g.allow_all_services),
+        replaces_all,
+        ends_machine_access: replaces_all
+            && super::machine_external_grant_service::has_active_oauth_in_session(
+                db, &owner, client_id, tx,
+            )
+            .await?,
         grant: grant
             .as_ref()
             .map(consent_service::fingerprint)
@@ -312,6 +308,7 @@ fn sign(
         .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
     let Selection {
         replaces_all,
+        ends_machine_access,
         client_name,
         scopes,
         services,
@@ -319,6 +316,7 @@ fn sign(
     } = claims.selection;
     Ok(Review {
         replaces_all,
+        ends_machine_access,
         client_name,
         scopes,
         services,
@@ -401,7 +399,7 @@ impl Approval {
             return Err(grant_changed());
         }
         // Recheck the entire proposal, including unchecked services, before
-        // applying the owner's choices to the signed defaults.
+        // applying the owner's choices.
         let (mut current, live) =
             selection(db, tx, browser, client, &ids, self.page_choices.is_some()).await?;
         if let Some(choices) = &self.page_choices {
@@ -417,6 +415,7 @@ impl Approval {
                 // Only the page can replay a completed replacement. An
                 // independent edit to the same list has a different version.
                 current.replaces_all = true;
+                current.ends_machine_access = reviewed.ends_machine_access;
                 current.grant.clone_from(&reviewed.grant);
                 if current == *reviewed
                     && grant.write_version == Some(version.to_string())
@@ -429,7 +428,15 @@ impl Approval {
             if current != *reviewed {
                 return Err(grant_changed());
             }
-            consent_service::replace_all_in_session(db, tx, grant, ids.clone(), version).await?;
+            consent_service::replace_all_in_session(
+                db,
+                tx,
+                grant,
+                &reviewed.scopes,
+                ids.clone(),
+                version,
+            )
+            .await?;
             // Ordinary broker handles check the revision. Caller handles follow
             // changes within one consent ID, so end those here as well. This
             // is not a withdrawal and must not advance the app-key cutoff.

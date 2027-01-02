@@ -369,11 +369,13 @@ pub async fn submitted(
         )
         | Err(_) => None,
     };
-    // A server-authored consent/action card proves no provider dispatch took
-    // place. Do not turn a pending human decision into a failed async event.
-    // A downstream body or status can never select this cleanup path.
-    if response.is_some_and(super::mcp_service::ToolResponse::is_policy_refusal) {
-        return Box::pin(discard_policy_refusal(db, watch)).await;
+    // A policy card precedes dispatch. A CMA consent wait can follow a
+    // dispatch but still have no operation. Only the admission guard can
+    // establish that outcome. Neither needs an asynchronous failure event.
+    if response.is_some_and(|r| {
+        r.is_policy_refusal() || (watch.cma.is_some() && r.cma_wait_without_operation())
+    }) {
+        return Box::pin(discard_without_operation(db, watch)).await;
     }
     let parsed = response
         .filter(|r| (200..300).contains(&r.status))
@@ -499,7 +501,7 @@ pub async fn submitted(
     }
 }
 
-async fn discard_policy_refusal(db: &Database, watch: &AsyncServiceOperation) -> AppResult<()> {
+async fn discard_without_operation(db: &Database, watch: &AsyncServiceOperation) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let watch = watch.clone();

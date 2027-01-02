@@ -783,6 +783,65 @@ async fn selected_services_for_org_key(
     Ok(selected)
 }
 
+/// Resolve each selected connection independently. Explicit key plans still
+/// require the entire selection to be usable.
+pub(super) async fn available_caller_routes(
+    db: &mongodb::Database,
+    user: &str,
+    selected: &[String],
+) -> AppResult<BTreeMap<String, BTreeSet<String>>> {
+    let mut routes = BTreeMap::new();
+    if selected.is_empty() {
+        return Ok(routes);
+    }
+    let memberships = org_service::list_memberships_for_member(db, user, false).await?;
+    let visible = user_service_service::list_user_services_with_sources_selected(
+        db,
+        user,
+        false,
+        false,
+        &memberships,
+        Some(selected),
+    )
+    .await?;
+    for entry in visible {
+        if !service_is_scopeable_for_actor(&entry.service.id, &entry) {
+            continue;
+        }
+        let service = entry.service;
+        let route: AppResult<_> = async {
+            let mut nodes = BTreeSet::new();
+            for node in configured_node_ids_for_service(db, &service).await? {
+                let own = service.node_id.as_ref() == Some(&node);
+                let node = BTreeSet::from([node]);
+                let usable = validate_configured_nodes(db, user, &service, &node).await;
+                match usable {
+                    Ok(()) => nodes.extend(node),
+                    // A node of a peer connection or a binding is optional here.
+                    // An unusable one is left out and the connection stays.
+                    Err(
+                        AppError::ApiKeyScopePlanRouteUnresolved(_)
+                        | AppError::ApiKeyScopePlanDenied(_),
+                    ) if !own => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(nodes)
+        }
+        .await;
+        match route {
+            Ok(nodes) => {
+                routes.insert(service.id, nodes);
+            }
+            Err(
+                AppError::ApiKeyScopePlanRouteUnresolved(_) | AppError::ApiKeyScopePlanDenied(_),
+            ) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(routes)
+}
+
 async fn configured_node_ids_for_service(
     db: &mongodb::Database,
     service: &UserService,

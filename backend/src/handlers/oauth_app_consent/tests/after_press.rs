@@ -103,6 +103,7 @@ async fn refusal_timeout_repeat_and_success_never_log_the_identity_or_downstream
         let claims = verified_assertion(&f.state, &request.headers, AUDIENCE);
         assert_eq!(claims["sub"], f.owner);
         assert_eq!(claims["principal_kind"], "person");
+        assert_eq!(claims["owner_session"].as_str().unwrap().len(), 64);
         assert!(signatures.insert(claims["jti"].as_str().unwrap().to_owned()));
         let jwt = request.headers["x-nyxid-identity-token"].to_str().unwrap();
         for part in jwt.split('.') {

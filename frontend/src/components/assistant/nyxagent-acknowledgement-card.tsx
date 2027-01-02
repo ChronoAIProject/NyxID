@@ -262,7 +262,7 @@ export function NyxAgentAcknowledgementCard({
       <h3 className="mt-2.5 whitespace-pre-wrap break-words type-assistant-request-title-compact text-foreground">{label}</h3>
       <RequestDetails row={acknowledgement} />
       {creation && <div className="my-3">
-        {access.consent ? <CmaConsentTerms consent={access.consent} /> : access.failed ? <div role="alert">
+        {access.consent ? <CmaConsentTerms consent={access.consent} t={translateUi} /> : access.failed ? <div role="alert">
           <p>{translateUi("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
           <AssistantButton variant="quiet" onClick={access.refresh}>{translateUi("Refresh")}</AssistantButton>
         </div> : <p role="status">{translateUi("Loading…")}</p>}
@@ -308,7 +308,8 @@ export function NyxAgentAcknowledgementCard({
         (the `routed` branch) is unchanged.
       */}
       {!key && <p className="my-3.5 border-y border-line py-3 type-body text-muted-foreground">
-        {acknowledgement.kind === "skills"
+        {creation ? translateUi("This creation runs once. The app permission lasts beyond this action.")
+          : acknowledgement.kind === "skills"
           ? routed
             ? translateUi("Allowing this proposal asks NyxBot to resolve the exact version. Adding or re-pinning the skill follows NyxBot's permission mode.")
             : translateUi("Allowing records your decision only; it attaches nothing by itself. Add the skill in the agent's Skills editor.")

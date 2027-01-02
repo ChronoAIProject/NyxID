@@ -1,3 +1,4 @@
+import { useCardTranslation } from "./card-language";
 import { WaitingSandbox } from "./cma-consent";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -307,7 +308,7 @@ function CmaRecordedProgress({
   readonly animate: boolean;
   readonly outcome?: CmaInitialTaskOutcome | null;
 }) {
-  useUiTranslation();
+  const { t: translateUi } = useCardTranslation();
   const observed = outcome ? initialTaskPresentation[outcome] : presentation(operation);
   const receiptPending = isCmaOperationPending(operation);
   const pending = receiptPending || outcome === "pending";
@@ -326,7 +327,7 @@ function CmaRecordedProgress({
     };
   }, [running]);
   const requirement = setupRequirement(operation);
-  if (requirement?.kind === "cma_consent") return <WaitingSandbox {...requirement} />;
+  if (requirement?.kind === "cma_consent") return <WaitingSandbox {...requirement} t={translateUi} />;
   const login = requirement?.login_url;
   if (login) {
     return (

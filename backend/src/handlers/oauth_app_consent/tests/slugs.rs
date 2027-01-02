@@ -111,7 +111,7 @@ async fn a_mixed_link_defaults_only_the_catalog_connection_and_never_invents_a_c
     assert_eq!(f.choose(&r, &[&outside]).await, StatusCode::CONFLICT);
     assert_eq!(f.choose(&r, &["my-connection"]).await, StatusCode::CONFLICT);
     assert!(f.grant().await.is_none());
-    assert_eq!(f.choose(&r, &[]).await, StatusCode::NO_CONTENT);
+    assert_eq!(f.choose(&r, &[&model]).await, StatusCode::NO_CONTENT);
     assert_eq!(
         f.grant().await.unwrap().allowed_service_ids,
         Some(vec![model])
@@ -322,7 +322,7 @@ async fn the_limit_counts_the_whole_link_before_resolving_or_deduplicating() {
 }
 
 #[tokio::test]
-async fn replacement_stores_only_defaults_plus_checked_extras_and_replay_cannot_change_them() {
+async fn replacement_stores_only_checked_connections_and_replay_cannot_change_them() {
     let f = Fixture::new().await;
     let model = f.default_connection().await;
     let extra = f.connection(&f.owner, "optional", None).await;
@@ -338,15 +338,14 @@ async fn replacement_stores_only_defaults_plus_checked_extras_and_replay_cannot_
         .unwrap();
         let (_, r) = f.propose(&["my-model", "my-connection", "optional"]).await;
         assert_eq!(r["replaces_all"], true);
-        let mut choices = Vec::new();
-        if checked {
-            choices.push(extra.as_str());
-        }
+        assert_eq!(f.choose(&r, &[]).await, StatusCode::CONFLICT);
+        let choices = if checked {
+            vec![model.as_str(), extra.as_str()]
+        } else {
+            vec![extra.as_str()]
+        };
         assert_eq!(f.choose(&r, &choices).await, StatusCode::NO_CONTENT);
-        let mut expected = vec![model.clone()];
-        if checked {
-            expected.push(extra.clone());
-        }
+        let mut expected = choices.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         expected.sort();
         assert_eq!(f.grant().await.unwrap().allowed_service_ids, Some(expected));
         assert_eq!(f.choose(&r, &choices).await, StatusCode::NO_CONTENT);

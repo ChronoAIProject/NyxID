@@ -230,7 +230,11 @@ impl AsyncFixture {
                                 Err::<bytes::Bytes, _>(std::io::Error::other("test receipt lost after acceptance"))
                             }))).into_response();
                     }
+                    if method == axum::http::Method::POST && uri.path() == "/api/v1/agents" && status_phase=="consent_required" {
+                        return (StatusCode::CONFLICT, Json(json!({"error":"consent_required","detail":"private provider text","consent_url":"https://untrusted.example"}))).into_response();
+                    }
                     Json(match (method.as_str(), uri.path()) {
+                        ("GET", "/api/v1/account/quota") => json!({"sandbox_creation_services":["model","tools"]}),
                         ("POST", "/api/v1/agents") => {
                             remote_sandbox_exists.store(true, Ordering::SeqCst);
                             json!({"id":"lifecycle-1","status":"queued"})
@@ -2913,8 +2917,89 @@ async fn waiting_creation(a: &AsyncFixture) {
     a.due().await;
 }
 
+async fn register_consent_app(db: &mongodb::Database) {
+    crate::services::security_readiness_service::ready_test_replica(db).await;
+    let catalog = db
+        .collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"slug":"cma"})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<bson::Document>(crate::models::oauth_client::COLLECTION_NAME)
+        .insert_one(doc!{"_id":"app","caller_service_id":catalog.get_str("_id").unwrap(),"is_active":true,"client_key_renewal_enabled":true})
+        .await.unwrap();
+}
+
+#[tokio::test]
+async fn cma_chat_points_to_the_review_and_can_retry_the_original_creation() {
+    let a = Box::pin(cma_fixture()).await;
+    let db = &a.f.state.db;
+    register_consent_app(db).await;
+    crate::services::consent_service::grant_consent_with_services(
+        db,
+        &a.f.owner,
+        "app",
+        "openid profile email roles proxy",
+        None,
+    )
+    .await
+    .unwrap();
+    a.cma_sandbox_exists.store(false, Ordering::SeqCst);
+    *a.phase.lock().unwrap() = "consent_required".into();
+    let auth = authenticate(&a.f).await;
+    let body = json!({"Idempotency-Key":"consent-sandbox","name":"Coffee"});
+    let response = Box::pin(call(
+        &a.f,
+        &auth,
+        "sandbox__post_api_v1_agents",
+        body.clone(),
+    ))
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("/oauth-consent?app=app&service=model&service=tools"));
+    assert!(
+        !text.contains("Error (409)")
+            && !text.contains("private provider text")
+            && !text.contains("untrusted.example")
+    );
+    assert_eq!(
+        db.collection::<bson::Document>(WATCHES)
+            .count_documents(doc! {"user_id":&a.f.owner})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.collection::<bson::Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+            .count_documents(doc! {"user_id":&a.f.owner,"occupies_account_slot":true})
+            .await
+            .unwrap(),
+        0
+    );
+    *a.phase.lock().unwrap() = "queued".into();
+    let response = Box::pin(call(&a.f, &auth, "sandbox__post_api_v1_agents", body)).await;
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope["result"]["isError"], false);
+    assert_eq!(a.watch().await.operation_id.as_deref(), Some("lifecycle-1"));
+}
+
 #[tokio::test]
 async fn cma_signin_wakes_once_on_the_original_channel_and_keeps_tracking() {
+    Box::pin(check_signin_notice(false)).await;
+}
+
+#[tokio::test]
+async fn cma_consent_wakes_once_on_the_original_channel_and_keeps_tracking() {
+    Box::pin(check_signin_notice(true)).await;
+}
+
+async fn check_signin_notice(inside: bool) {
     let a = Box::pin(cma_fixture()).await;
     let db = &a.f.state.db;
     let original = ChannelOrigin {
@@ -2934,6 +3019,9 @@ async fn cma_signin_wakes_once_on_the_original_channel_and_keeps_tracking() {
         .await
         .unwrap();
     Box::pin(waiting_creation(&a)).await;
+    if inside {
+        register_consent_app(db).await;
+    }
     let peer = a.f.state.clone();
     let (one, two) = tokio::join!(
         Box::pin(async_operations::sweep(&a.f.state)),
@@ -2949,10 +3037,15 @@ async fn cma_signin_wakes_once_on_the_original_channel_and_keeps_tracking() {
         .unwrap()
         .unwrap();
     let login = format!("{}/auth/login", catalog.get_str("base_url").unwrap());
-    assert_eq!(
-        card["setup_requirement"],
-        json!({"kind":"cma_credentials","login_url":login})
-    );
+    if inside {
+        assert_eq!(card["setup_requirement"]["kind"], "cma_consent");
+        assert_eq!(card["setup_requirement"]["login_url"], login);
+    } else {
+        assert_eq!(
+            card["setup_requirement"],
+            json!({"kind":"cma_credentials","login_url":login})
+        );
+    }
     assert!(!card.to_string().contains("untrusted.example"));
     finish(&a, &a.f.row, "queued").await;
     conversations
@@ -2966,6 +3059,7 @@ async fn cma_signin_wakes_once_on_the_original_channel_and_keeps_tracking() {
     let events = &row.active_turn.as_ref().unwrap().events;
     assert_eq!(events.len(), 1);
     assert!(events[0].text.contains(&login));
+    assert_eq!(events[0].text.contains("review access"), inside);
     assert!(!events[0].text.contains("untrusted.example"));
     assert!(watches::event_id(&row).is_none());
     let bound = watches::bound(db, &row).await.unwrap().unwrap();

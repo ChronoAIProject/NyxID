@@ -221,11 +221,10 @@ async fn cma_signin_tracks_only_the_exact_credential_wait_across_recovery_reads(
             assert!(!value.to_string().contains(private));
         }
     }
-    // The same accepted operation switches to the NyxID review without
-    // exposing a login URL or changing the reservation.
+    // The same accepted operation offers both paths on the original reservation.
     let apps =
         f.db.collection::<Document>(crate::models::oauth_client::COLLECTION_NAME);
-    apps.insert_one(doc! {"_id":"app","is_active":true,"caller_service_id":&c.cma_service_id})
+    apps.insert_one(doc! {"_id":"app","is_active":true,"client_key_renewal_enabled":true,"caller_service_id":&c.cma_service_id})
         .await
         .unwrap();
     let held = parent(&f, &c).await;
@@ -236,7 +235,7 @@ async fn cma_signin_tracks_only_the_exact_credential_wait_across_recovery_reads(
     ] {
         assert_eq!(
             json!(dto)["setup_requirement"],
-            json!({"kind":"cma_consent","sandbox_id":held.id,"generation":held.generation})
+            json!({"kind":"cma_consent","sandbox_id":held.id,"generation":held.generation,"login_url":format!("{}/auth/login",f.server.uri())})
         );
     }
     apps.delete_one(doc! {"_id":"app"}).await.unwrap();

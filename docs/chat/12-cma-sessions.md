@@ -521,7 +521,10 @@ and `sandboxes.rs` (Sandbox detail/list and mutation routes).
 When the CMA catalog service has [caller bindings](../OIDC.md#caller-binding-settings)
 enabled and the owner has a live grant covering all services for that app,
 creation follows the ordinary action policy and uses CMA's existing sign-in.
-For other owners with caller bindings enabled, the private NyxBot turn
+A named grant covering all five permissions and all connections required by
+the current quota also follows ordinary policy. A continuation of an approved
+card must still consume the exact action. With app consent available on every
+serving replica, a private NyxBot turn missing the required access
 requires a creation card even in Full access. Check the running user turn,
 owner, conversation and credential before issuing the card. A background task, schedule, webhook, guest or shared
 thread cannot offer this grant. Bind the card to the deployment, connection,
@@ -533,6 +536,16 @@ together. An ordinary reply, voice decision or automatic approval cannot
 authorize these permissions.
 
 ### Sandbox creation refusals
+
+On an initial creation attempt, HTTP 409 with `code` or `error` equal to
+`consent_required` and no resource or operation ID releases any reserved
+place. This also applies to covered requests before admission. A lost reply
+on an earlier send still requires recovery. In chat, show the owner the
+NyxID review link built from the registered app and current CMA quota.
+After approval repeat the original request with the same body, parent and
+key. Reacquire a released place before sending. A confirmed refusal has
+no operation to watch and produces no separate failure notification.
+Do not use URLs or service names from the refusal.
 
 A slot-allocating proxy request requires a JSON media type. The server checks the
 effective Content-Type, including configured defaults, before reserving or
@@ -699,14 +712,22 @@ A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
 
 With caller bindings enabled the owner list, detail and waiting chat card
 show [Allow](../API.md#cma-creation-consent) for the exact credential wait.
-The setup requirement has `kind: "cma_consent"`, `sandbox_id` and `generation`.
+The setup requirement has `kind: "cma_consent"`, `sandbox_id`, `generation` and `login_url`.
 The review checks the held reservation, creation journal, operation and
 deployment, then uses the current quota list. For an unrestricted grant,
 [Allow only these](../OIDC.md#app-consent-inside-nyxid) replaces access to
-all services with the displayed list. As on the creation card, approval
+all services with the displayed list. Approval grants access only.
+Show the required connections, five permissions, duration and replacement
+effects before approval. Below the approval, keep the verified **Sign in
+to CMA** link. For an unrestricted grant, add “Or sign in to CMA again and
+keep access to all services.” Signing in alone continues the same creation
+without changing the NyxID grant. The workspace form uses the same order
+until it records approval and then hides the sign-in link.
+Only an access wait shows both options. NyxBot sends one notice for that
+wait. Polling and timeout rules stay in force.
+As on the creation card, approval
 [asks the app to pick up access](../OIDC.md#receiving-access-after-approval)
-in the same request. Polling and timeout rules stay in force. No app URL
-is sent to the browser.
+in the same request. The browser receives no delivery URL.
 
 With caller bindings off, when the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating

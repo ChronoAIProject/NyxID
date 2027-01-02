@@ -959,7 +959,7 @@ impl CatalogCmaGateway {
                 &[],
                 None,
                 None,
-                &super::identity_service::PrincipalClaims::Person,
+                &super::identity_service::PrincipalClaims::person(),
             )
             .await
             .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
@@ -1156,7 +1156,7 @@ impl CatalogCmaGateway {
                 .revalidate(state)
                 .await
                 .map_err(|_| CmaGatewayError::Forbidden)?;
-            PrincipalClaims::Person
+            PrincipalClaims::person()
         } else if let Some((chat, _)) = &self.native_authority {
             PrincipalClaims::authenticated(
                 &crate::mw::auth::AuthMethod::ApiKey,
@@ -1237,7 +1237,10 @@ impl CatalogCmaGateway {
         let (service, owner, base) = self.resolve(owner_id).await?;
         let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
-        if matches!(caller, super::identity_service::PrincipalClaims::Person) {
+        if matches!(
+            caller,
+            super::identity_service::PrincipalClaims::Person { .. }
+        ) {
             if !service.identity_include_principal || self.watch_authority.is_some() {
                 return Err(CmaGatewayError::ConfigurationRequired);
             }

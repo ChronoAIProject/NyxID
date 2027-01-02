@@ -100,13 +100,14 @@ pub(super) async fn dispatch(
     let owner = p.user.to_string();
     let (catalog, client) = match app(state, &owner, links).await {
         Ok(Some(app)) => app,
-        Ok(None) if c.consent_stamp.is_none() => return Ok(Ordinary),
-        Ok(None) | Err(Error::Changed) => return Ok(Wait),
+        Ok(None) => return Ok(Ordinary),
+        Err(Error::Changed) => return Ok(Wait),
         Err(e) => return Err(e),
     };
-    // Only the owner's decision resumes a submission once CMA asks for consent.
-    if c.action.as_deref() == Some("sign_in") {
-        return Ok(Wait);
+    // A credential refusal before admission can be retried with exactly
+    // the same request while the owner signs in, without changing the grant.
+    if c.action.as_deref() == Some("sign_in") && c.consent_stamp.is_none() && c.credential_retry {
+        return Ok(CallerEnabled);
     }
     let ready = if let Some(stamp) = &c.consent_stamp {
         match resolve(state, &owner, links, catalog, client).await {
@@ -151,19 +152,18 @@ async fn waiting(state: &AppState, p: Person, h: &Proposal) -> Result<Option<(Pl
 pub(super) async fn present(state: &AppState, p: Person, h: &Proposal) -> Result<Value> {
     let mut view = progress(state, h).await?;
     if view["status"] == "waiting" && view["action"] == "sign_in" {
-        match waiting(state, p, h).await {
-            Ok(None) if parts(h)?.1.consent_stamp.is_none() => return Ok(view),
-            Ok(Some((plan, parent))) => {
-                if let Ok(review) = plan.review(state, browser(p), &parent).await {
-                    view["consent"] = json!(review);
-                }
-            }
-            // Keep status and cancellation available even when no complete
-            // selection can be prepared. Never offer an external fallback.
-            Ok(None) | Err(_) => {}
+        // Once approved, keep polling the same job even if registration
+        // changes or the review is temporarily unavailable.
+        if parts(h)?.1.consent_stamp.is_some() {
+            view["login_url"] = Value::Null;
+            view["action"] = json!("allow");
         }
-        view["login_url"] = Value::Null;
-        view["action"] = json!("allow");
+        if let Ok(Some((plan, parent))) = waiting(state, p, h).await
+            && let Ok(review) = plan.review(state, browser(p), &parent).await
+        {
+            view["consent"] = json!(review);
+            view["action"] = json!("allow");
+        }
     }
     Ok(view)
 }

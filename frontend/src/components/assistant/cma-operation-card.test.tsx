@@ -63,10 +63,11 @@ describe("CMA submission card", () => {
     }).mockResolvedValueOnce(undefined);
     try {
       render(<CmaOperationCard operation={cmaOperationSchema.parse({ ...waiting,
-        setup_requirement: { kind: "cma_consent", sandbox_id: "box", generation: 4 },
+        setup_requirement: { kind: "cma_consent", sandbox_id: "box", generation: 4, login_url: login },
       })} />);
       await screen.findByText("Model service");
-      expect(screen.queryByText("Sign in to CMA")).toBeNull();
+      expect(screen.getByRole("link", { name: "Sign in to CMA" })).toHaveAttribute("href", login);
+      expect(Boolean(screen.queryByText("Or sign in to CMA again and keep access to all services."))).toBe(replaces_all);
       if (replaces_all) expect(screen.getByText("Your earlier sign-in to CMA ends with this, so you may have to sign in there again.")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: replaces_all ? "Allow only these" : "Allow" }));
       await screen.findByText(/Access granted/);

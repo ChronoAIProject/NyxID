@@ -13,14 +13,31 @@ use serde_json::{Value, json};
 pub(crate) async fn registration(db: &Database, catalog: &str) -> AppResult<Option<String>> {
     let rows: Vec<Document> = db
         .collection(oauth_client::COLLECTION_NAME)
-        .find(doc! {"caller_service_id":catalog,"is_active":true})
+        .find(doc! {"caller_service_id":catalog,"is_active":true,"client_key_renewal_enabled":true})
         .projection(doc! {"_id":1})
         .limit(2)
         .await?
         .try_collect()
         .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    // Keep the original creation and sign-in flow while older readers serve.
+    match readiness::require_serving_all(
+        db,
+        &[
+            readiness::CLIENT_KEY_RENEWAL,
+            readiness::CALLER_BINDINGS,
+            readiness::APP_CONSENT,
+        ],
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(AppError::SecurityReadinessUnavailable) => return Ok(None),
+        Err(e) => return Err(e),
+    }
     match rows.as_slice() {
-        [] => Ok(None),
         [app] => Ok(Some(
             app.get_str("_id").map_err(|_| grant_changed())?.into(),
         )),
@@ -102,6 +119,25 @@ pub(super) async fn resolve_connections(
         ids.push(row.service.id.clone());
     }
     Ok(Some(ids))
+}
+
+/// Only use the configured frontend and the owner's current quota. The
+/// rejection body cannot choose a URL, client or set of connections.
+pub(crate) fn review_url(frontend: &str, client: &str, quota: &Value) -> Option<String> {
+    let services: Vec<String> =
+        serde_json::from_value(quota["sandbox_creation_services"].clone()).ok()?;
+    if !valid_access_services(&services) || !services.is_sorted() {
+        return None;
+    }
+    let mut url = url::Url::parse(frontend)
+        .ok()?
+        .join("/oauth-consent")
+        .ok()?;
+    url.query_pairs_mut().append_pair("app", client);
+    for service in services {
+        url.query_pairs_mut().append_pair("service", &service);
+    }
+    Some(url.to_string())
 }
 
 pub(crate) struct Plan {
@@ -215,7 +251,7 @@ impl Plan {
         Ok(grant.is_some_and(|g| {
             !g.allow_all_services
                 && g.expires_at.is_none_or(|e| e > Utc::now())
-                && covers_caller_scopes(&g.scopes)
+                && caller::covers_scopes(&g.scopes)
                 && g.allowed_service_ids
                     .is_some_and(|ids| self.ids.iter().all(|id| ids.contains(id)))
         }))

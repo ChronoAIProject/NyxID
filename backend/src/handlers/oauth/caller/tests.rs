@@ -75,6 +75,14 @@ impl Case {
             key: dpop::test_dpop_keypair(),
         }
     }
+    async fn signed_in(&self) -> String {
+        let session = token_service::create_session(&self.f.db, &self.f.user, None, None)
+            .await
+            .unwrap();
+        let mut auth = crate::test_utils::test_auth_user(&self.f.user);
+        auth.session_id = Some(Uuid::parse_str(&session.session_id).unwrap());
+        self.identity(PrincipalClaims::from_auth(&auth)).await
+    }
     async fn identity(&self, caller: PrincipalClaims) -> String {
         let person = test_user(&self.f.user, user::UserType::Person);
         identity_service::generate_identity_assertion(
@@ -114,7 +122,7 @@ impl Case {
     async fn send(&self, method: &str, path: &str, h: HeaderMap, data: Value) -> Response {
         let mut builder = HttpRequest::builder().method(method).uri(path);
         *builder.headers_mut().unwrap() = h;
-        let (content, body) = if path == TOKEN {
+        let (content, body) = if matches!(path, TOKEN | "/oauth/introspect" | "/oauth/revoke") {
             let mut form = url::form_urlencoded::Serializer::new(String::new());
             for (k, v) in data.as_object().unwrap() {
                 form.append_pair(k, v.as_str().unwrap());
@@ -139,7 +147,7 @@ impl Case {
         .await
     }
     async fn create(&self) -> Value {
-        let assertion = self.identity(PrincipalClaims::Person).await;
+        let assertion = self.signed_in().await;
         read(self.post(IDENTITY, &assertion).await, 201).await
     }
     async fn rotate(&self, id: &str, key: Option<&Key>) -> Response {
@@ -148,12 +156,15 @@ impl Case {
                 "subject_token_type":oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE})).await
     }
     async fn bearer(&self, token: &str, path: &str, body: Value) -> Response {
+        self.authorized(token, "POST", path, body).await
+    }
+    async fn authorized(&self, token: &str, method: &str, path: &str, body: Value) -> Response {
         let mut h = HeaderMap::new();
         h.insert(
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
         );
-        self.send("POST", path, h, body).await
+        self.send(method, path, h, body).await
     }
     async fn issued_activity(&self) -> Vec<Document> {
         use futures::TryStreamExt;
@@ -167,6 +178,44 @@ impl Case {
             .await
             .unwrap()
     }
+    async fn assert_open(&self, raw: &str, open: bool) {
+        let path = "/oauth/introspect";
+        let result = read(
+            self.send(
+                "POST",
+                path,
+                self.headers(None, "POST", path),
+                json!({"token":raw}),
+            )
+            .await,
+            200,
+        )
+        .await;
+        assert_eq!(result["active"], open);
+        let list = oauth_broker_service::list_user_bindings(&self.f.db, &self.f.user)
+            .await
+            .unwrap();
+        assert_eq!(
+            list.iter()
+                .any(|b| b.binding_hash == bindings::hash_binding_id(raw)),
+            open
+        );
+        assert_eq!(self.counts().await.0, u64::from(open));
+        let mut tx = crate::services::transaction_service::begin_journaled(&self.f.db)
+            .await
+            .unwrap();
+        let usable = caller::fence_key_issue(
+            &self.f.db,
+            &mut tx,
+            &self.f.client,
+            &self.f.user,
+            &bindings::hash_binding_id(raw),
+        )
+        .await
+        .unwrap();
+        tx.abort_transaction().await.unwrap();
+        assert_eq!(usable, open);
+    }
     async fn counts(&self) -> (u64, u64) {
         let mut tx = crate::services::transaction_service::begin_journaled(&self.f.db)
             .await
@@ -179,6 +228,16 @@ impl Case {
             .unwrap();
         tx.abort_transaction().await.unwrap();
         (b, k)
+    }
+    // The app's own address is always there, each available connection once.
+    fn addresses(&self, slugs: &[&str]) -> Vec<String> {
+        let mut all: Vec<_> = slugs
+            .iter()
+            .map(|slug| oauth_resource_service::user_service_resource_uri(&self.state.config, slug))
+            .collect();
+        all.sort();
+        all.dedup();
+        all
     }
     fn check(&self, v: &Value, services: &[String]) {
         assert_eq!(v["token_type"], "Bearer");
@@ -196,14 +255,11 @@ impl Case {
         assert_eq!(t.exp - t.iat, 300);
         assert_eq!(t.allow_all_services, Some(false));
         assert_eq!(t.allowed_service_ids.as_deref(), Some(services));
-        assert!(
-            t.resources
-                .unwrap()
-                .contains(&oauth_resource_service::user_service_resource_uri(
-                    &self.state.config,
-                    &self.service.slug
-                ))
-        );
+        let mut slugs = vec![self.service.slug.as_str()];
+        if !services.is_empty() {
+            slugs.push("demo");
+        }
+        assert_eq!(t.resources, Some(self.addresses(&slugs)));
     }
     async fn grant(&self, ids: Vec<String>) {
         consent_service::grant_consent_with_services(
@@ -231,7 +287,7 @@ async fn read(response: Response, status: u16) -> Value {
 #[tokio::test]
 async fn one_signed_identity_commits_once_and_parallel_rotations_keep_the_live_grant() {
     let t = Box::pin(Case::new()).await;
-    let token = t.identity(PrincipalClaims::Person).await;
+    let token = t.signed_in().await;
     let (a, b) = tokio::join!(t.post(IDENTITY, &token), t.post(IDENTITY, &token));
     let (yes, no) = if a.status() == StatusCode::CREATED {
         (a, b)
@@ -288,7 +344,7 @@ async fn one_signed_identity_commits_once_and_parallel_rotations_keep_the_live_g
 #[tokio::test]
 async fn creation_records_one_redacted_activity_and_refusal_and_exchange_record_none() {
     let t = Box::pin(Case::new()).await;
-    let identity = t.identity(PrincipalClaims::Person).await;
+    let identity = t.signed_in().await;
     t.withdraw().await;
     assert_eq!(
         read(t.post(IDENTITY, &identity).await, 409).await["error"],
@@ -373,7 +429,7 @@ async fn proof_is_required_on_every_exchange_and_return_and_does_not_end_the_bin
 async fn consent_absent_missing_list_and_empty_list_are_distinct_and_a_refusal_does_not_spend_the_identity()
  {
     let t = Box::pin(Case::new()).await;
-    let token = t.identity(PrincipalClaims::Person).await;
+    let token = t.signed_in().await;
     t.withdraw().await;
     let answer = read(t.post(IDENTITY, &token).await, 409).await;
     assert_eq!(answer["error"], "consent_required");
@@ -421,14 +477,14 @@ async fn consent_absent_missing_list_and_empty_list_are_distinct_and_a_refusal_d
 #[tokio::test]
 async fn client_and_replica_switches_and_subject_errors_are_disjoint() {
     let t = Box::pin(Case::new()).await;
-    let token = t.identity(PrincipalClaims::Person).await;
+    let token = t.signed_in().await;
     let mut wrong = t.service.clone();
     wrong.id = Uuid::new_v4().to_string();
     let foreign = identity_service::generate_identity_assertion(
         &t.state.jwt_keys,
         &t.state.config,
         &Principal::from(&test_user(&t.f.user, user::UserType::Person)),
-        &PrincipalClaims::Person,
+        &PrincipalClaims::person(),
         &wrong,
         &t.f.db,
     )
@@ -757,6 +813,7 @@ async fn one_hour_without_exchange_then_idle_and_account_disable_all_end_access(
     for exchanged in [false, true] {
         let v = t.create().await;
         let raw = v["binding_id"].as_str().unwrap();
+        t.assert_open(raw, true).await;
         let mut change =
             doc! {"created_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::hours(1))};
         if exchanged {
@@ -778,7 +835,7 @@ async fn one_hour_without_exchange_then_idle_and_account_disable_all_end_access(
             read(t.rotate(raw, Some(&t.key)).await, 400).await["error"],
             "invalid_grant"
         );
-        assert_eq!(t.counts().await, (0, 1));
+        t.assert_open(raw, false).await;
     }
     let v = t.create().await;
     for active in [false, true] {
@@ -978,8 +1035,14 @@ async fn an_explicit_organization_key_keeps_its_ordinary_owner_and_policy() {
         .await
         .unwrap();
     let first = t.create().await;
-    let response=read(t.bearer(first["access_token"].as_str().unwrap(),"/api/v1/api-keys",
-        json!({"name":"Organization","target_org_id":org,"scopes":"write","allowed_service_ids":[],"allowed_node_ids":[],"allow_all_services":false,"allow_all_nodes":false})).await,200).await;
+    let token = first["access_token"].as_str().unwrap();
+    let path = "/api/v1/api-keys";
+    let list = format!("{path}?org_id={org}");
+    let plan = "/api/v1/api-keys/scope-plan";
+    let selection = json!({"target_org_id":org,"selected_service_ids":[]});
+    let create = json!({"name":"Organization","target_org_id":org,"scopes":"write","allowed_service_ids":[],"allowed_node_ids":[],"allow_all_services":false,"allow_all_nodes":false});
+    read(t.bearer(token, plan, selection.clone()).await, 200).await;
+    let response = read(t.bearer(token, path, create.clone()).await, 200).await;
     let row =
         t.f.db
             .collection::<api_key::ApiKey>(api_key::COLLECTION_NAME)
@@ -991,5 +1054,597 @@ async fn an_explicit_organization_key_keeps_its_ordinary_owner_and_policy() {
     assert!(row.client_ownership.is_none());
     assert_eq!(row.scopes, "write");
     assert_eq!(t.counts().await, (1, 1));
+    let detail = format!("{path}/{}", row.id);
+    for url in [&list, &detail] {
+        read(t.authorized(token, "GET", url, Value::Null).await, 200).await;
+    }
+    let flags =
+        t.f.db
+            .collection::<Document>(crate::models::feature_flag_override::COLLECTION_NAME);
+    let now = bson::DateTime::now();
+    flags.insert_one(doc!{"_id":Uuid::new_v4().to_string(),"flag_key":"auth:app-token-management-v1",
+        "target_kind":"global","enabled":true,"updated_by":&t.f.user,"created_at":now,"updated_at":now}).await.unwrap();
+    for (method, url, data) in [
+        ("POST", path, create),
+        ("POST", plan, selection),
+        ("GET", &list, Value::Null),
+        ("GET", &detail, Value::Null),
+        ("DELETE", &detail, Value::Null),
+    ] {
+        let denied = read(t.authorized(token, method, url, data).await, 403).await;
+        assert_eq!(denied["details"]["credential_type"], "oauth_client");
+    }
+    read(t.authorized(token, "GET", path, Value::Null).await, 200).await;
+    flags
+        .delete_one(doc! {"flag_key":"auth:app-token-management-v1"})
+        .await
+        .unwrap();
+    read(
+        t.authorized(token, "DELETE", &detail, Value::Null).await,
+        200,
+    )
+    .await;
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn signed_person_follows_the_exact_current_sign_in() {
+    use crate::models::session;
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let login = token_service::create_session(db, &t.f.user, None, None)
+        .await
+        .unwrap();
+    let sid = &login.session_id;
+    let mut auth = crate::test_utils::test_auth_user(&t.f.user);
+    auth.session_id = Some(Uuid::parse_str(sid).unwrap());
+    let caller = PrincipalClaims::from_auth(&auth);
+    let wire = serde_json::to_value(&caller).unwrap();
+    assert_eq!(wire["principal_kind"], "person");
+    assert_eq!(wire["owner_session"].as_str().unwrap().len(), 64);
+    assert!(!wire.to_string().contains(sid.as_str()));
+    let ordinary = identity_service::signed_test_claims(&t.state, &t.f.user, &caller).await;
+    assert!(ordinary.get("owner_session").is_none());
+    let signed = t.identity(caller).await;
+    auth.oauth_client_id = Some("another-app".into());
+    auth.auth_method = crate::mw::auth::AuthMethod::AccessToken;
+    for principal in [PrincipalClaims::person(), PrincipalClaims::from_auth(&auth)] {
+        let proof = t.identity(principal).await;
+        assert_eq!(
+            read(t.post(IDENTITY, &proof).await, 403).await["error"],
+            "person_required"
+        );
+    }
+
+    let sessions = db.collection::<Document>(session::COLLECTION_NAME);
+    let users = db.collection::<Document>(user::COLLECTION_NAME);
+    users
+        .update_one(doc! {"_id":&t.f.user}, doc! {"$set":{"mfa_enabled":true}})
+        .await
+        .unwrap();
+    let _other = token_service::create_session_with_transaction_and_assurance(
+        db, &t.f.user, None, None, None, true,
+    )
+    .await
+    .unwrap();
+    for change in [
+        doc! {"mfa_assured":false},
+        doc! {"mfa_assured":true,"revoked":true},
+        doc! {"revoked":false,"expires_at":bson::DateTime::now()},
+        doc! {"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::hours(1)),"user_id":Uuid::new_v4().to_string()},
+    ] {
+        sessions
+            .update_one(doc! {"_id":sid}, doc! {"$set":change})
+            .await
+            .unwrap();
+        assert_eq!(
+            read(t.post(IDENTITY, &signed).await, 403).await["error"],
+            "person_required"
+        );
+    }
+    sessions
+        .update_one(doc! {"_id":sid}, doc! {"$set":{"user_id":&t.f.user}})
+        .await
+        .unwrap();
+    assert_eq!(
+        t.post(IDENTITY, &signed).await.status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        read(t.post(IDENTITY, &signed).await, 409).await["error"],
+        "proof_used"
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_and_delegated_callers_keep_their_original_kind() {
+    let t = Box::pin(Case::new()).await;
+    let user = Uuid::parse_str(&t.f.user).unwrap();
+    let state = &t.state;
+    let delegated = jwt::generate_delegated_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &user,
+        "proxy",
+        "demo",
+        60,
+        None,
+    )
+    .unwrap();
+    let relay = jwt::generate_relay_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &user,
+        "proxy",
+        None,
+        &jwt::RelayAgentScope {
+            api_key_id: t.f.old.id.clone(),
+            api_key_name: "Demo".into(),
+            allowed_service_ids: vec![],
+            allowed_node_ids: vec![],
+            allow_all_services: false,
+            allow_all_nodes: false,
+        },
+    )
+    .unwrap();
+    for token in [delegated, relay] {
+        assert_eq!(
+            read(t.post(ACCESS, &token).await, 403).await["error"],
+            "person_required"
+        );
+    }
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn exchanges_track_available_personal_and_organization_connections() {
+    use crate::models::{
+        org_membership::{self, OrgMembership, OrgRole},
+        user_service::{self, UserService},
+    };
+    use crate::test_utils::{test_membership, test_user_service};
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let org = Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&org, user::UserType::Org))
+        .await
+        .unwrap();
+    let members = db.collection::<OrgMembership>(org_membership::COLLECTION_NAME);
+    let member = test_membership(&org, &t.f.user, OrgRole::Admin, None);
+    members.insert_one(&member).await.unwrap();
+    let connections = db.collection::<UserService>(user_service::COLLECTION_NAME);
+    let extra = Uuid::new_v4().to_string();
+    let team = Uuid::new_v4().to_string();
+    connections
+        .insert_many([
+            test_user_service(&extra, &t.f.user, "extra", "endpoint", None, None),
+            test_user_service(&team, &org, "team", "team-endpoint", None, None),
+        ])
+        .await
+        .unwrap();
+    let all = vec![t.f.service.clone(), extra.clone(), team.clone()];
+    t.grant(all.clone()).await;
+    let first = t.create().await;
+    let handle = first["binding_id"].as_str().unwrap();
+    let mut expected = all.clone();
+    expected.sort();
+    let mut issued: Vec<String> = serde_json::from_value(first["services"].clone()).unwrap();
+    issued.sort();
+    assert_eq!(issued, expected);
+    connections
+        .update_one(
+            doc! {"_id":&extra},
+            doc! {"$set":{"deleted_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    members.delete_one(doc! {"_id":&member.id}).await.unwrap();
+    t.check(
+        &read(t.rotate(handle, Some(&t.key)).await, 200).await,
+        std::slice::from_ref(&t.f.service),
+    );
+    connections
+        .update_one(
+            doc! {"_id":&extra},
+            doc! {"$set":{"deleted_at":null,"is_active":false}},
+        )
+        .await
+        .unwrap();
+    t.check(
+        &read(t.rotate(handle, Some(&t.key)).await, 200).await,
+        std::slice::from_ref(&t.f.service),
+    );
+    connections
+        .update_one(
+            doc! {"_id":&extra},
+            doc! {"$set":{"is_active":true,"node_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    t.check(
+        &read(t.rotate(handle, Some(&t.key)).await, 200).await,
+        std::slice::from_ref(&t.f.service),
+    );
+    // Both connections now belong to one catalog service. The direct one stays
+    // although the other one still names a node that does not exist.
+    let mut shared = t.service.clone();
+    shared.id = Uuid::new_v4().to_string();
+    shared.slug = "shared".to_string();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&shared)
+        .await
+        .unwrap();
+    connections
+        .update_many(
+            doc! {"_id":{"$in":[&t.f.service, &extra]}},
+            doc! {"$set":{"catalog_service_id":&shared.id}},
+        )
+        .await
+        .unwrap();
+    let direct = read(t.rotate(handle, Some(&t.key)).await, 200).await;
+    t.check(&direct, std::slice::from_ref(&t.f.service));
+    let claims = jwt::verify_token(
+        &t.state.jwt_keys,
+        &t.state.config,
+        direct["access_token"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims.allow_all_nodes, Some(false));
+    assert_eq!(claims.allowed_node_ids, Some(vec![]));
+    members.insert_one(&member).await.unwrap();
+    connections
+        .update_one(doc! {"_id":&extra}, doc! {"$unset":{"node_id":""}})
+        .await
+        .unwrap();
+    let restored = read(t.rotate(handle, Some(&t.key)).await, 200).await;
+    let claims = jwt::verify_token(
+        &t.state.jwt_keys,
+        &t.state.config,
+        restored["access_token"].as_str().unwrap(),
+    )
+    .unwrap();
+    let mut ids = claims.allowed_service_ids.unwrap();
+    ids.sort();
+    assert_eq!(ids, expected);
+    assert_eq!(
+        claims.resources.unwrap(),
+        t.addresses(&[t.service.slug.as_str(), "demo", "extra", "team"])
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_shorter_window_applies_now_and_a_longer_window_starts_at_exchange() {
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let clients = db.collection::<OauthClient>(oauth_client::COLLECTION_NAME);
+    let tokens = db.collection::<refresh_token::RefreshToken>(refresh_token::COLLECTION_NAME);
+    let first = t.create().await;
+    let raw = first["binding_id"].as_str().unwrap();
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    let binding = caller::find(db, raw).await.unwrap().unwrap();
+    db.collection::<Document>(bindings::COLLECTION_NAME).update_one(doc!{"_id":&binding.id},
+        doc!{"$set":{"last_used_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::days(2))}}).await.unwrap();
+    t.assert_open(raw, true).await;
+    clients
+        .update_one(
+            doc! {"_id":&t.f.client.id},
+            doc! {"$set":{"binding_idle_days":1}},
+        )
+        .await
+        .unwrap();
+    t.assert_open(raw, false).await;
+    read(t.rotate(raw, Some(&t.key)).await, 400).await;
+
+    // A later increase cannot extend a stored deadline that has passed.
+    tokens
+        .update_one(
+            doc! {"jti":&binding.refresh_token_jti},
+            doc! {"$set":{"expires_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    let next = t.create().await;
+    let other = next["binding_id"].as_str().unwrap();
+    read(t.rotate(other, Some(&t.key)).await, 200).await;
+    clients
+        .update_one(
+            doc! {"_id":&t.f.client.id},
+            doc! {"$set":{"binding_idle_days":14}},
+        )
+        .await
+        .unwrap();
+    read(t.rotate(raw, Some(&t.key)).await, 400).await;
+    t.assert_open(other, true).await;
+    read(t.rotate(other, Some(&t.key)).await, 200).await;
+    let binding = caller::find(db, other).await.unwrap().unwrap();
+    let token = tokens
+        .find_one(doc! {"jti":binding.refresh_token_jti})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        token.expires_at - token.created_at,
+        chrono::Duration::days(14)
+    );
+    db.drop().await.unwrap();
+}
+
+impl Case {
+    async fn save_service(
+        &self,
+        id: &str,
+        scopes: Option<&str>,
+    ) -> crate::errors::AppResult<OauthClient> {
+        use crate::services::{
+            audit_service::required,
+            oauth_client_service::{self, AdminSettings, AdminUpdateClient},
+        };
+        let settings = AdminSettings {
+            caller_service_id: Some(id),
+            binding_idle_days: None,
+            first_party_management: None,
+            organization_directory_enabled: None,
+            client_key_renewal_enabled: None,
+            receiver: None,
+            intent: required::intent(None, "admin_oauth_client_updated", None)?,
+        };
+        oauth_client_service::admin_update_client(
+            &self.f.db,
+            &self.f.client.id,
+            AdminUpdateClient {
+                settings: Some(settings),
+                allowed_scopes: scopes,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn service_changes_end_each_exchanged_binding_and_queue_one_notice() {
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let mut replacement = test_auto_connected_catalog_service();
+    replacement.slug = "replacement".into();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&replacement)
+        .await
+        .unwrap();
+    for id in ["", replacement.id.as_str()] {
+        let first = t.create().await;
+        let raw = first["binding_id"].as_str().unwrap();
+        read(t.rotate(raw, Some(&t.key)).await, 200).await;
+        let row = caller::find(db, raw).await.unwrap().unwrap();
+        t.save_service(id, None).await.unwrap();
+        t.save_service(&t.service.id, None).await.unwrap();
+        assert!(caller::find(db, raw).await.unwrap().unwrap().revoked);
+        let backing = db
+            .collection::<refresh_token::RefreshToken>(refresh_token::COLLECTION_NAME)
+            .find_one(doc! {"jti":&row.refresh_token_jti})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(backing.revoked && backing.revoked_at.is_some());
+        let notices = db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+            .count_documents(doc!{"kind":"cae","binding_id":&row.id,"client_id":&t.f.client.id,"revoke_source":"admin"}).await.unwrap();
+        assert_eq!(notices, 1);
+        assert_eq!(
+            read(t.rotate(raw, Some(&t.key)).await, 400).await["error"],
+            "invalid_grant"
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn client_scope_changes_use_the_registered_scope_set() {
+    let t = Box::pin(Case::new()).await;
+    let first = t.create().await;
+    let raw = first["binding_id"].as_str().unwrap();
+    let clients =
+        t.f.db
+            .collection::<OauthClient>(oauth_client::COLLECTION_NAME);
+    for omitted in caller::SCOPE.split_whitespace() {
+        let partial = caller::SCOPE
+            .split_whitespace()
+            .filter(|s| *s != omitted)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(matches!(
+            t.save_service(&t.service.id, Some(&partial)).await,
+            Err(AppError::ValidationError(_))
+        ));
+        clients
+            .update_one(
+                doc! {"_id":&t.f.client.id},
+                doc! {"$set":{"allowed_scopes":&partial}},
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            t.save_service(&t.service.id, None).await,
+            Err(AppError::ValidationError(_))
+        ));
+        assert_eq!(
+            read(t.rotate(raw, Some(&t.key)).await, 403).await["error"],
+            "exchange_not_allowed"
+        );
+        t.save_service(&t.service.id, Some(caller::SCOPE))
+            .await
+            .unwrap();
+    }
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reserved_client_gets_the_standard_client_response() {
+    let t = Box::pin(Case::new()).await;
+    let mut h = t.headers(None, "POST", CREATE);
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode("nyxid-workspaces-example:fixture");
+    h.insert(
+        header::AUTHORIZATION,
+        format!("Basic {basic}").parse().unwrap(),
+    );
+    assert_eq!(
+        read(t.send("POST", CREATE, h, json!({})).await, 401).await["error"],
+        "invalid_client"
+    );
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_proof_is_used_once_and_secret_rotation_keeps_the_binding_and_new_key() {
+    let mut t = Box::pin(Case::new()).await;
+    let h = t.headers(Some(&t.key), "POST", CREATE);
+    let assertion = t.signed_in().await;
+    let first = read(
+        t.send(
+            "POST",
+            CREATE,
+            h.clone(),
+            json!({"subject_token_type":IDENTITY,"subject_token":assertion}),
+        )
+        .await,
+        201,
+    )
+    .await;
+    let raw = first["binding_id"].as_str().unwrap();
+    let second = t.signed_in().await;
+    assert_eq!(
+        read(
+            t.send(
+                "POST",
+                CREATE,
+                h,
+                json!({"subject_token_type":IDENTITY,"subject_token":second})
+            )
+            .await,
+            400
+        )
+        .await["error"],
+        "invalid_proof"
+    );
+    let token = first["access_token"].as_str().unwrap();
+    let fresh = read(
+        t.bearer(token, "/api/v1/api-keys", t.selection()).await,
+        200,
+    )
+    .await;
+    let (client, secret) = crate::services::oauth_client_service::rotate_client_secret_for_creator(
+        &t.f.db,
+        &t.f.client.id,
+        &t.f.user,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(t.rotate(raw, Some(&t.key)).await, 401).await["error"],
+        "invalid_client"
+    );
+    t.f.secret = secret;
+    t.f.client = client;
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    assert!(
+        key_service::validate_api_key(&t.f.db, fresh["full_key"].as_str().unwrap())
+            .await
+            .is_ok()
+    );
+    assert_eq!(t.counts().await, (1, 2));
+    t.f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn twenty_people_can_start_access_for_the_same_client_together() {
+    let t = Box::pin(Case::new()).await;
+    let db = &t.f.db;
+    let mut people = Vec::new();
+    for _ in 0..20 {
+        let id = Uuid::new_v4();
+        let user = id.to_string();
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&user, user::UserType::Person))
+            .await
+            .unwrap();
+        consent_service::grant_consent_with_services(
+            db,
+            &user,
+            &t.f.client.id,
+            caller::SCOPE,
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let session = token_service::create_session(db, &user, None, None)
+            .await
+            .unwrap();
+        let claims = jwt::RbacClaimData {
+            roles: None,
+            groups: None,
+            permissions: None,
+            sid: Some(session.session_id),
+        };
+        people.push(
+            jwt::generate_access_token(
+                &t.state.jwt_keys,
+                &t.state.config,
+                &id,
+                caller::SCOPE,
+                Some(&claims),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let responses =
+        futures::future::join_all(people.iter().map(|token| t.post(ACCESS, token))).await;
+    let mut handles = std::collections::HashSet::new();
+    for response in responses {
+        let value = read(response, 201).await;
+        assert!(handles.insert(value["binding_id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(handles.len(), 20);
+    assert_eq!(t.counts().await.0, 20);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_handles_use_the_proof_bound_return_route_with_or_without_a_hint() {
+    let t = Box::pin(Case::new()).await;
+    let first = t.create().await;
+    let raw = first["binding_id"].as_str().unwrap();
+    let path = "/oauth/revoke";
+    for data in [
+        json!({"token":raw}),
+        json!({"token":raw,"token_type_hint":oauth_broker_service::BROKER_SUBJECT_TOKEN_TYPE}),
+    ] {
+        let result = read(
+            t.send("POST", path, t.headers(None, "POST", path), data)
+                .await,
+            400,
+        )
+        .await;
+        assert_eq!(result, json!({"error":"unsupported_token_type"}));
+    }
+    read(t.rotate(raw, Some(&t.key)).await, 200).await;
+    let path = format!("{CREATE}/{raw}");
+    let closed = t
+        .send(
+            "DELETE",
+            &path,
+            t.headers(Some(&t.key), "DELETE", &path),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(closed.status(), StatusCode::NO_CONTENT);
+    t.assert_open(raw, false).await;
     t.f.db.drop().await.unwrap();
 }
