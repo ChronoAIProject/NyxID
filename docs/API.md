@@ -11199,12 +11199,29 @@ keeps completed appointments and shares.
 
 A private NyxBot proposal for an existing workspace can additionally set
 `plan.coordinator` to a single agent ref. That agent has no `department_id`.
-Use `new_specialist` with `name` or `specialist` with a personal inventory
-`id`. The resolved row includes `appointment.replaces` (previous name or
-null) and `sharing.tools=read_and_create`. When there is an incumbent but
-no readable name, `appointment.replaces_unnamed=true` distinguishes the
-replacement from a vacancy. The same signed-in team confirmation
-authorizes sharing and the `coordinator` step, which checks the reviewed
+For a personal specialist use `new_specialist` with `name` or `specialist`
+with a personal inventory `id`. The resolved row includes
+`sharing.tools=read_and_create`.
+
+For an active, enabled agent already in that workspace, send only
+`{ref, kind: "workspace_agent", id, job}`. Use the exact workspace agent ID
+from `nyxid__guild_list_agents`. The card shows `job` without changing the
+agent's description. Recording the appointment also fills an open
+[template coordinator role](chat/14-guild.md#workspace-templates) when
+`ref` and `job` match exactly. The row has no `sharing` or `access` change.
+Its `payer` is the person's ID for their own agent and `agent_owner`
+otherwise. On a signed card, `owner.type` identifies `you`, another
+`member` or the `workspace`. A member's display name, when available, is
+in `owner.name`. The card omits unsafe owner names and uses null for an
+unsafe agent name. The `workspace_agent` step verifies the existing
+registration. An archived or disabled candidate sets `needs_review` and
+prevents confirmation. The person can still decline.
+
+In both cases `appointment.replaces` gives the previous name or null.
+When there is an incumbent but no readable name,
+`appointment.replaces_unnamed=true` distinguishes the replacement from a
+vacancy. The signed-in owner or administrator confirms the team and
+appointment together. The `coordinator` step checks the reviewed
 incumbent and workspace revision. The final appointment check matches the
 live workspace and coordinator IDs even after a rename or later revision.
 Connected app submissions keep the department-only shape.
