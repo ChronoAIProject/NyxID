@@ -83,6 +83,7 @@ pub(crate) fn owner_auth(owner: &str) -> AppResult<AuthUser> {
         api_key_name: None,
         api_key_credential_id: None,
         api_key_purpose: Default::default(),
+        api_key_client_id: None,
         rate_limit_per_second: None,
         rate_limit_burst: None,
         ip_address: None,

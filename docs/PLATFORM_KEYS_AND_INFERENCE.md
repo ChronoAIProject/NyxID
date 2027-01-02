@@ -46,9 +46,10 @@ the credential used for execution.
 
 ## Authorization, routing, and precedence
 
-A platform key configuration, even when disabled, excludes the private
-[`app_access` setting](SECURITY.md#app-access-to-private-services). Catalog
-writes enforce this in either order.
+A platform key excludes both the private
+[`app_access` setting](SECURITY.md#app-access-to-private-services) and a nonempty
+`refused_app_ids` list. This includes disabled keys and keys inferred from a
+credential. Catalog writes enforce this in either order.
 
 Platform credential availability requires an active HTTP service, enabled configuration, and
 nonempty encrypted master credential. Providers requiring a user gateway URL cannot

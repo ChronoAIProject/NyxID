@@ -22,31 +22,72 @@ pub(crate) fn calling_app<'a>(
     method: &AuthMethod,
     oauth: Option<&'a str>,
     acting: Option<&'a str>,
+    key_client: Option<&'a str>,
 ) -> Option<&'a str> {
     match method {
         AuthMethod::Delegated => Some(acting.unwrap_or_default()),
         AuthMethod::AccessToken => oauth,
+        AuthMethod::ApiKey => key_client,
         _ => None,
     }
 }
 
 pub(crate) fn validate(
     visibility: &str,
-    app_access: Option<AppAccess>,
-    refused_app_ids: &[String],
+    service_type: &str,
+    slug: &str,
+    provider_config_id: Option<&str>,
     has_platform_key: bool,
 ) -> AppResult<()> {
-    if app_access.is_some() && has_platform_key {
+    if has_platform_key {
         return Err(AppError::ValidationError(
-            "app_access and platform_key cannot be combined".into(),
+            "Neither app_access nor refused_app_ids can be combined with platform_key".into(),
         ));
     }
-    if visibility != "private" && (app_access.is_some() || !refused_app_ids.is_empty()) {
+    if visibility != "private"
+        || service_type != "http"
+        || super::llm_gateway_service::gateway_provider(slug, provider_config_id).is_some()
+    {
         return Err(AppError::ValidationError(
-            "app_access and refused_app_ids require a private service".into(),
+            "app_access and refused_app_ids require a private HTTP service outside the LLM gateway"
+                .into(),
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_with_provider(
+    service: &DownstreamService,
+    provider_config_id: Option<&str>,
+) -> AppResult<()> {
+    if service.app_access.is_none() && service.refused_app_ids.is_empty() {
+        return Ok(());
+    }
+    validate(
+        &service.visibility,
+        &service.service_type,
+        &service.slug,
+        provider_config_id,
+        service.platform_key.is_some(),
+    )
+}
+
+pub(crate) async fn require_ready(db: &Database) -> AppResult<()> {
+    use super::{feature_flag_service as flags, security_readiness_service};
+    if !flags::app_token_management_enforced(db).await? {
+        return Err(AppError::ValidationError(format!(
+            "Enable {} globally before configuring app access",
+            flags::APP_TOKEN_MANAGEMENT_FLAG_KEY
+        )));
+    }
+    security_readiness_service::require_serving(db, READINESS)
+        .await
+        .map_err(|error| match error {
+            AppError::SecurityReadinessUnavailable => AppError::ValidationError(format!(
+                "Wait for all servers to support {READINESS} before configuring app access"
+            )),
+            other => other,
+        })
 }
 
 #[derive(Default)]

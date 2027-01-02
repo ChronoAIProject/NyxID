@@ -340,6 +340,7 @@ mod tests {
     #[test]
     fn rest_and_mcp_tool_generation_share_the_same_operation_set() {
         let services = vec![McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,

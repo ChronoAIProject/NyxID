@@ -7946,6 +7946,7 @@ mod tests {
             ..Default::default()
         };
         let service = crate::services::mcp_service::McpToolService {
+            checks_app_access: false,
             service_id: service_id.clone(),
             service_slug: "cameras".into(),
             service_name: "Cameras".into(),

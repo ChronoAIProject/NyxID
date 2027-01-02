@@ -840,6 +840,12 @@ A private service can use a person's sign-in decision about whether an app may
 access their workspaces. The server reads saved answers. The sign-in screen
 does not collect them yet. No service enables this policy by default.
 
+Only private HTTP services outside the LLM gateway can have an app access
+setting or a nonempty refusal list. A service with both an `llm-` slug prefix
+and a linked provider belongs to the gateway. SSH services and services with
+a platform key are also ineligible. The setting needs account management for
+apps and [every server ready](security/OAUTH_AUTHORITY_ROLLOUT.md#private-service-decisions).
+
 For a private service, a live consent for a listed client in `developer_app_ids`
 qualifies the person for automatic connection. With `app_access` set, a yes for
 that catalog row from an active client outside `refused_app_ids` also qualifies.
@@ -848,9 +854,10 @@ the automatic connection when the last qualifying grant goes away. A new
 connection can have a different ID without changing the person's answer.
 
 REST proxy and MCP discovery and execution also check the calling app.
-A delegated token uses the acting client. The token must already permit the
-target. A refused client cannot call even if listed. Other listed clients
-need no answer. The setting determines how the server treats other apps.
+Keys issued to an app carry that app's name. A delegated token must name its
+acting client. The credential must already permit the target. A refused client
+cannot call even if listed. Other listed clients need no answer. The setting
+determines how the server treats other apps.
 
 | `app_access` | Effect |
 |---|---|
@@ -858,7 +865,7 @@ need no answer. The setting determines how the server treats other apps.
 | `people_choose` | Require a live yes for this person, app and catalog row. |
 | `closed` | Deny unlisted apps. Preserve answers and connection eligibility so reopening restores access. |
 
-Sessions, keys and service accounts retain their own checks. A call that waits
+Calls without an app retain their own checks. A call that waits
 for approval must pass the app check again before dispatch. Removing the
 setting restores the original rules and can remove connections supported
 only by answers. Use `closed` to suspend unlisted apps.

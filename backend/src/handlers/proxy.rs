@@ -6145,15 +6145,17 @@ async fn execute_resolved_proxy_inner<'a>(
                 )
             })
             .await?;
-            box_proxy_future(|| {
-                crate::services::catalog_app_access::recheck_after_approval(
-                    &state.db,
-                    &user_id_str,
-                    &target.service.id,
-                    auth_user.calling_app(),
-                )
-            })
-            .await?;
+            if target.service.app_access.is_some() || auth_user.auth_method != AuthMethod::ApiKey {
+                box_proxy_future(|| {
+                    crate::services::catalog_app_access::recheck_after_approval(
+                        &state.db,
+                        &user_id_str,
+                        &target.service.id,
+                        auth_user.calling_app(),
+                    )
+                })
+                .await?;
+            }
             if let Some(chat) = auth_user.assistant_chat.as_deref() {
                 crate::services::assistant_activity_decision::approval(
                     &state.db,
@@ -14655,6 +14657,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             api_key_name: None,
             api_key_credential_id: None,
             api_key_purpose: crate::models::api_key::ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,
@@ -14692,6 +14695,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             api_key_name: None,
             api_key_credential_id: None,
             api_key_purpose: crate::models::api_key::ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,

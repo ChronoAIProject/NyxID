@@ -174,6 +174,7 @@ mod tests {
             api_key_name: Some("Agent".to_string()),
             api_key_credential_id: None,
             api_key_purpose: ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,

@@ -112,6 +112,7 @@ pub struct AuthUser {
     /// Immutable security class copied from the verified API key. Non-API-key
     /// authentication contexts use `general`.
     pub api_key_purpose: ApiKeyPurpose,
+    pub(crate) api_key_client_id: Option<String>,
     /// Per-agent rate limit (from ApiKey), None = use user-level defaults
     pub rate_limit_per_second: Option<u32>,
     pub rate_limit_burst: Option<u32>,
@@ -320,6 +321,7 @@ impl AuthUser {
             &self.auth_method,
             self.oauth_client_id.as_deref(),
             self.acting_client_id.as_deref(),
+            self.api_key_client_id.as_deref(),
         )
     }
 
@@ -1331,6 +1333,10 @@ async fn api_key_auth_user_inner(
         api_key_name: Some(key.name.clone()),
         api_key_credential_id: credential_id,
         api_key_purpose: key.purpose,
+        api_key_client_id: key
+            .client_ownership
+            .as_ref()
+            .map(|app| app.client_id.clone()),
         rate_limit_per_second: key.rate_limit_per_second,
         rate_limit_burst: key.rate_limit_burst,
         ip_address,
@@ -1411,6 +1417,7 @@ pub(crate) async fn machine_external_gateway_auth_user(
                 api_key_name: None,
                 api_key_credential_id: None,
                 api_key_purpose: ApiKeyPurpose::General,
+                api_key_client_id: None,
                 rate_limit_per_second: None,
                 rate_limit_burst: None,
                 ip_address: None,
@@ -1743,6 +1750,7 @@ impl AuthUser {
                             api_key_name: None,
                             api_key_credential_id: None,
                             api_key_purpose: ApiKeyPurpose::General,
+                            api_key_client_id: None,
                             rate_limit_per_second: None,
                             rate_limit_burst: None,
                             ip_address: request_ip.clone(),
@@ -1963,6 +1971,7 @@ impl AuthUser {
                         api_key_name,
                         api_key_credential_id: None,
                         api_key_purpose: ApiKeyPurpose::General,
+                        api_key_client_id: None,
                         rate_limit_per_second: None,
                         rate_limit_burst: None,
                         ip_address: request_ip.clone(),
@@ -2076,6 +2085,7 @@ impl AuthUser {
                                     api_key_name: None,
                                     api_key_credential_id: None,
                                     api_key_purpose: ApiKeyPurpose::General,
+                                    api_key_client_id: None,
                                     rate_limit_per_second: None,
                                     rate_limit_burst: None,
                                     ip_address: request_ip.clone(),
@@ -2841,6 +2851,7 @@ mod tests {
             api_key_name: None,
             api_key_credential_id: None,
             api_key_purpose: ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,
@@ -4810,6 +4821,7 @@ mod tests {
             api_key_name: Some("coding-agent".to_string()),
             api_key_credential_id: None,
             api_key_purpose: ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,

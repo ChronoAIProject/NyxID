@@ -2043,6 +2043,7 @@ mod tests {
         slug: &str,
     ) -> mcp_service::McpToolService {
         mcp_service::McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,
@@ -2697,6 +2698,7 @@ mod tests {
     #[test]
     fn exact_view_membership_rejects_only_delegated_generic_targets() {
         let generic_service = mcp_service::McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,
@@ -2854,6 +2856,7 @@ mod tests {
     fn delegated_out_of_view_error_precedence_preserved() {
         let delegated = caller();
         let generic_service = mcp_service::McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,

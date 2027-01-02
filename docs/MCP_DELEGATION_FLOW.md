@@ -180,11 +180,14 @@ guard before tool execution or delegation-token generation.
 
 ### Private service decisions
 
-For services with [app access](SECURITY.md#app-access-to-private-services)
-configured, MCP checks the app before listing a tool and again at execution.
-A delegated token uses the acting client in `act.sub`. An answer from a
-different app cannot authorize it. Exact approval redemption checks the
-original requester against the live policy. Token selection still applies.
+Only private HTTP services outside the LLM gateway support
+[app access](SECURITY.md#app-access-to-private-services). This excludes SSH
+services and services with both an `llm-` slug prefix and a linked provider.
+MCP checks the app before listing a tool, at execution and after an approval
+wait. Keys issued to an app carry that app's name. A delegated token must
+name the acting client in `act.sub`. An answer from a different app cannot
+authorize it. Exact approval redemption checks the original requester against
+the live policy. Token selection still applies.
 
 ### Caller bearer and provider-credential parity
 

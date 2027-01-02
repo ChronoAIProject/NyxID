@@ -724,6 +724,7 @@ mod tests {
 
     fn service() -> super::super::mcp_service::McpToolService {
         super::super::mcp_service::McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             service_id: "catalog".into(),
             service_name: "Lark".into(),

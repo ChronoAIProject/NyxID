@@ -22,8 +22,9 @@ use crate::models::ws_frame_injection::WsFrameInjection;
 use crate::mw::auth::{AuthUser, SERVICE_DELEGATION_SCOPES};
 use crate::services::url_validation::{validate_base_url, validate_optional_spec_url};
 use crate::services::{
-    anonymous_endpoint_service, api_docs_service, audit_service, catalog_identity_service,
-    catalog_spec_sync, oauth_client_service, ssh_service, user_service_service,
+    anonymous_endpoint_service, api_docs_service, audit_service, catalog_app_access,
+    catalog_identity_service, catalog_spec_sync, oauth_client_service, ssh_service,
+    user_service_service,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 
@@ -1519,12 +1520,16 @@ async fn create_service_inner(
     if body.app_access.is_some() || body.refused_app_ids.is_some() {
         let refused = body.refused_app_ids.as_deref().unwrap_or_default();
         validate_developer_app_ids(&state, &auth_user, "refused_app_ids", refused).await?;
-        crate::services::catalog_app_access::validate(
-            &visibility,
-            body.app_access,
-            refused,
-            body.platform_key.is_some() || has_credential,
-        )?;
+        if body.app_access.is_some() || !refused.is_empty() {
+            catalog_app_access::validate(
+                &visibility,
+                &service_type,
+                &slug,
+                body.provider_config_id.as_deref(),
+                body.platform_key.is_some() || has_credential,
+            )?;
+            Box::pin(catalog_app_access::require_ready(&state.db)).await?;
+        }
     }
 
     let new_issuer = state.config.issuer_url().map(str::to_owned);
@@ -3530,12 +3535,18 @@ pub(crate) async fn update_service_at_revision(
     let managed_proposed: DownstreamService =
         bson::from_document(managed_proposed).map_err(|e| AppError::Internal(e.to_string()))?;
     crate::services::telnyx_platform_service::validate_catalog(&managed_proposed)?;
-    crate::services::catalog_app_access::validate(
-        &managed_proposed.visibility,
-        managed_proposed.app_access,
-        &managed_proposed.refused_app_ids,
-        managed_proposed.platform_key.is_some(),
+    catalog_app_access::validate_with_provider(
+        &managed_proposed,
+        managed_proposed.provider_config_id.as_deref(),
     )?;
+    if body.app_access.flatten().is_some()
+        || body
+            .refused_app_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        Box::pin(catalog_app_access::require_ready(&state.db)).await?;
+    }
     crate::services::platform_key_service::validate_model_purpose(&managed_proposed)?;
 
     let identity_fields = identity_update_fields(&body);

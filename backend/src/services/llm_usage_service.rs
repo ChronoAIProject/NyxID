@@ -1020,7 +1020,11 @@ pub(crate) fn inference_service(
     service: &crate::models::downstream_service::DownstreamService,
 ) -> bool {
     service.inference.is_some()
-        || (service.slug.starts_with("llm-") && service.provider_config_id.is_some())
+        || super::llm_gateway_service::gateway_provider(
+            &service.slug,
+            service.provider_config_id.as_deref(),
+        )
+        .is_some()
 }
 
 pub(crate) fn model_execution(

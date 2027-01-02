@@ -1757,6 +1757,7 @@ fn async_catalog() -> crate::services::mcp_service::McpToolService {
         },
     ];
     McpToolService {
+        checks_app_access: false,
         workspace_destinations_pending: false,
         service_id: "test-service".into(),
         service_name: "Test service".into(),

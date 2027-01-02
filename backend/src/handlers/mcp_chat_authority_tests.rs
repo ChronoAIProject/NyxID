@@ -1729,6 +1729,7 @@ async fn specialist_guest_turns_never_use_owner_tools_or_ssh() {
     // to the usual checks (what guests may do with a service is decided
     // before, from the owner's guest access).
     let target = crate::services::mcp_approval::McpApprovalTarget {
+        checks_app_access: false,
         connection_id: None,
         service_id: uuid::Uuid::new_v4().to_string(),
         service_name: "Example".into(),

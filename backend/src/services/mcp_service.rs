@@ -219,6 +219,7 @@ pub struct McpExecContext<'a> {
 /// A downstream service with its active endpoints, ready for MCP tool generation.
 #[derive(Clone)]
 pub struct McpToolService {
+    pub(crate) checks_app_access: bool,
     pub workspace_destinations_pending: bool,
     pub service_id: String,
     pub service_name: String,
@@ -2016,6 +2017,7 @@ async fn load_user_tools_with_grants(
             };
 
         result.push(McpToolService {
+            checks_app_access: catalog_policy.is_some_and(|service| service.app_access.is_some()),
             workspace_destinations_pending: catalog_policy
                 .is_some_and(super::destination_routing::workspace_destinations_pending),
             recommended_skill_refs,
@@ -2078,6 +2080,7 @@ async fn load_user_tools_with_grants(
             service_endpoint_durable_metadata(&endpoint_rows, Some(svc.slug.as_str()));
 
         result.push(McpToolService {
+            checks_app_access: svc.app_access.is_some(),
             workspace_destinations_pending:
                 super::destination_routing::workspace_destinations_pending(svc),
             recommended_skill_refs: svc.recommended_skill_refs.clone(),
@@ -3559,6 +3562,7 @@ pub async fn load_public_tools(db: &mongodb::Database) -> AppResult<Vec<McpToolS
         }
 
         public_services.push(McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,
@@ -11655,6 +11659,7 @@ mod tests {
             })
             .collect();
         McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,

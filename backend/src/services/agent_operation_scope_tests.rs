@@ -1443,6 +1443,7 @@ async fn receipt_bot_recipe_saves_real_lark_operations_and_checks_final_inputs()
         .unwrap()
         .clone();
     let managed_service = mcp_service::McpToolService {
+        checks_app_access: false,
         workspace_destinations_pending: false,
         service_id: service.clone(),
         service_name: "Receipt Lark".into(),
@@ -1836,6 +1837,7 @@ fn literal_rule_reveals_matching_templated_spec_endpoint_and_hides_mismatches() 
             },
         );
         McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             service_id: "cameras-svc".into(),
             service_name: "Cameras".into(),
@@ -2229,6 +2231,7 @@ fn multiple_applicable_scopes_require_every_scope_to_allow_templated_endpoint() 
         response: Default::default(),
     };
     let service = McpToolService {
+        checks_app_access: false,
         workspace_destinations_pending: false,
         service_id: "conn-1".into(),
         service_name: "Cameras".into(),

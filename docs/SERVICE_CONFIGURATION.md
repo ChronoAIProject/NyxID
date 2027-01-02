@@ -40,6 +40,9 @@ links and legacy provider requirements. `PUT` on
 service creation accepts `provider_config_id`. Creation and linking are atomic.
 Links to another provider, incompatible requirements, SSH/OIDC services, and
 enabled platform keys on gateway-URL providers are rejected.
+Before linking a provider to a service whose slug starts with `llm-`, clear
+both [app access](SECURITY.md#app-access-to-private-services) and the refusal
+list. The link would make the service available through the LLM gateway.
 
 Direct-auth services (including `api-telnyx`) store the canonical provider ID and
 their injection method on the service. Linking does not create a

@@ -345,7 +345,7 @@ access token stays restricted to zero services.
 
 When a named service has no active connection, authorization and code exchange
 fail. Refresh also fails unless the app's live consent holds any service answer
-(yes or no), or the missing slug identifies a catalog row with
+(yes or no), or the missing slug identifies an active catalog row with
 [`app_access`](SECURITY.md#app-access-to-private-services) set. Refresh then
 drops that resource from the access token and keeps the surviving original
 services. The answer covers renamed connections whose slug no longer identifies

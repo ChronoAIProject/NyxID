@@ -11,6 +11,22 @@ Deploy all authorization replicas with the global `auth:oauth-exact-redirects-v1
 
 Inspect `oauth_redirect_policy_observation` by registered client ID, reason, host class and path match. Each replica logs the first request immediately, then aggregates additional requests per minute. Counts are grouped by scheme as well. Scheme names longer than 64 bytes and new scheme groups above the 4,096-window threshold are reported as `other`. Obtain complete callback registrations from the client owner or client configuration. Register missing callbacks, including each supported loopback host. Legacy empty registrations stay available during observation. Once registrations and fleet coverage are confirmed, a first-party administrator can enable the global flag. A public callback must then match its registration with only its loopback port allowed to vary. A changed or previously unrecorded callback requires a fresh review.
 
+## Private service decisions
+
+The setting needs account management for apps and every server ready.
+
+1. Deploy the readers to every serving replica. Check that
+   `oauth:catalog-service-answers-v1` reports `serving_ready: true` in
+   [fleet readiness](../SECURITY_ROLLOUT_READINESS.md).
+2. Enable `auth:app-token-management-v1` globally after the
+   [account management rollout](../API.md#registered-apps-and-account-management).
+3. Configure `app_access` or a nonempty `refused_app_ids` on eligible
+   [private services](../SECURITY.md#app-access-to-private-services).
+
+If either prerequisite is missing, catalog writes that set either field
+return a validation error. Administrators can still clear the fields with
+`app_access: null` and `refused_app_ids: []`.
+
 ## Compatibility boundary
 
 The new online gate requires the original protected consent revision for

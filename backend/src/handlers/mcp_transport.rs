@@ -1281,6 +1281,7 @@ struct McpAuthContext {
     auth_method: AuthMethod,
     acting_client_id: Option<String>,
     oauth_client_id: Option<String>,
+    api_key_client_id: Option<String>,
     api_key_credential_id: Option<String>,
     approval_owner_user_id: Option<String>,
     /// True when auth was via `x-api-key`. API-key requests are stateless: each
@@ -1318,6 +1319,7 @@ impl McpAuthContext {
         context.scope = auth.scope;
         context.is_api_key = true;
         context.api_key_id = auth.api_key_id;
+        context.api_key_client_id = auth.api_key_client_id;
         context.api_key_name = auth.api_key_name;
         context.allow_all_services = auth.allow_all_services;
         context.allow_all_nodes = auth.allow_all_nodes;
@@ -1359,6 +1361,7 @@ impl McpAuthContext {
             auth_method,
             acting_client_id: None,
             oauth_client_id: None,
+            api_key_client_id: None,
             api_key_credential_id: None,
             approval_owner_user_id: None,
             is_api_key: false,
@@ -1442,6 +1445,7 @@ impl McpAuthContext {
             &self.auth_method,
             self.oauth_client_id.as_deref(),
             self.acting_client_id.as_deref(),
+            self.api_key_client_id.as_deref(),
         )
     }
 
@@ -1737,6 +1741,10 @@ async fn authenticate_request(
                     auth_method: AuthMethod::ApiKey,
                     acting_client_id: None,
                     oauth_client_id: None,
+                    api_key_client_id: api_key
+                        .client_ownership
+                        .as_ref()
+                        .map(|app| app.client_id.clone()),
                     api_key_credential_id: credential_id,
                     approval_owner_user_id: None,
                     is_api_key: true,
@@ -5941,14 +5949,16 @@ async fn wait_for_mcp_approval(
     )
     .await
     .map_err(|error| approval_wait_error("", error))?;
-    crate::services::catalog_app_access::recheck_after_approval(
-        &state.db,
-        &auth.user_id,
-        &target.service_id,
-        auth.calling_app(),
-    )
-    .await
-    .map_err(|error| approval_wait_error("", error))?;
+    if target.checks_app_access || auth.auth_method != AuthMethod::ApiKey {
+        crate::services::catalog_app_access::recheck_after_approval(
+            &state.db,
+            &auth.user_id,
+            &target.service_id,
+            auth.calling_app(),
+        )
+        .await
+        .map_err(|error| approval_wait_error("", error))?;
+    }
 
     if let Some(chat) = auth.chat.as_ref() {
         crate::services::assistant_activity_decision::approval(
@@ -6523,6 +6533,7 @@ fn build_permission_dispatch_auth(
         // binding through `diagnostic_dispatch_auth`.
         api_key_credential_id,
         api_key_purpose: Default::default(),
+        api_key_client_id: auth.api_key_client_id.clone(),
         rate_limit_per_second: auth.rate_limit_per_second,
         rate_limit_burst: auth.rate_limit_burst,
         ip_address: auth.ip_address.clone(),
@@ -6712,6 +6723,7 @@ async fn handle_account_tool(
         api_key_name: auth.api_key_name.clone(),
         api_key_credential_id: None,
         api_key_purpose: Default::default(),
+        api_key_client_id: auth.api_key_client_id.clone(),
         rate_limit_per_second: auth.rate_limit_per_second,
         rate_limit_burst: auth.rate_limit_burst,
         ip_address: auth.ip_address.clone(),
@@ -9504,6 +9516,7 @@ async fn handle_mcp_ssh_exec(
         state,
         auth,
         crate::services::mcp_approval::McpApprovalTarget {
+            checks_app_access: service.app_access.is_some(),
             connection_id: Some(connection.id.clone()),
             service_id: service_id.clone(),
             service_name: service.name.clone(),
@@ -10748,6 +10761,7 @@ mod tests {
             auth_method: AuthMethod::ApiKey,
             acting_client_id: None,
             oauth_client_id: None,
+            api_key_client_id: None,
             api_key_credential_id: None,
             approval_owner_user_id: None,
             is_api_key: true,
@@ -10837,6 +10851,7 @@ mod tests {
 
     fn user_managed(id: &str) -> McpToolService {
         McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,
@@ -10864,6 +10879,7 @@ mod tests {
 
     fn platform(id: &str) -> McpToolService {
         McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,
@@ -11432,6 +11448,7 @@ mod tests {
         .await
         .unwrap();
         let target = crate::services::mcp_approval::McpApprovalTarget {
+            checks_app_access: false,
             connection_id: None,
             service_id: uuid::Uuid::new_v4().to_string(),
             service_owner_user_id: f.owner.clone(),
@@ -11597,6 +11614,7 @@ mod tests {
             api_key_name: Some("approval-parity-agent".to_string()),
             api_key_credential_id: None,
             api_key_purpose: crate::models::api_key::ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,

@@ -545,6 +545,7 @@ pub async fn virtual_service_with_computer(
 
 fn account_service() -> McpToolService {
     McpToolService {
+        checks_app_access: false,
         workspace_destinations_pending: false,
         service_id: "nyxid".into(),
         service_name: "NyxID account".into(),

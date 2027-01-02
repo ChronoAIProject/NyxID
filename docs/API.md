@@ -1810,9 +1810,13 @@ curl "http://localhost:3001/api/v1/services?category=connection" \
 #### POST /api/v1/services
 
 Only administrators can configure [app access](SECURITY.md#app-access-to-private-services)
-on private catalog rows. Both create and update accept `app_access` and
-`refused_app_ids`. An app access setting and a platform key cannot coexist,
-including a disabled key. Clear the setting and refusals before making a row public.
+on private HTTP services outside the LLM gateway. A service with both an
+`llm-` slug prefix and a linked provider belongs to the gateway. Neither SSH
+services nor services with a platform key (including a disabled key or a key
+inferred from a credential) can have `app_access` or a nonempty
+`refused_app_ids`. Create and update validate the resulting service.
+The setting needs account management for apps and [every server ready](security/OAUTH_AUTHORITY_ROLLOUT.md#private-service-decisions).
+Administrators can clear the setting and refusals at any time.
 
 Register a new downstream service. The credential is encrypted with AES-256-GCM before storage.
 
@@ -2680,7 +2684,7 @@ Contract guarantees for `contract_version: "1.0"`:
 - `is_generic_proxy: true` means the service exposes only NyxID's generic HTTP request operation. It is not a declared OpenAPI operation and must not be admitted as one.
 - Only currently executable operations are in `services`. Credential-unavailable services are counted in diagnostics but omitted. Service and node scope restrictions are applied before publication.
 - `service_scope_restricted` and `node_scope_restricted` report that caller scope is active. `node_scope_exclusions_present` may explain an omission only after service authorization has established that the service is caller-visible; it is a boolean and never enumerates excluded nodes or services. Diagnostics never include excluded-resource counts, IDs, node topology, credential material, tokens, or internal routing details.
-- [App access](SECURITY.md#app-access-to-private-services) filters private services before publication. Both MCP tool discovery and invocation check the acting app and its token selection.
+- [App access](SECURITY.md#app-access-to-private-services) filters private HTTP services outside the LLM gateway before publication. Both MCP tool discovery and invocation check the calling app and its service selection. Keys issued to an app carry that app's name.
 - REST `/mcp/config` and stateless MCP `tools/list` use the same scoped catalog loader, including auto-connected service expansion. Assistant chat keys discover services before acknowledgement on both surfaces; platform grants and account acknowledgement gate execution, not discovery. MCP adds its protocol-specific account/meta-tools separately. Stateful MCP sessions may show only the subset activated for that session.
 - Service selection applies authority before same-slug collision resolution. Organization specialist catalogs contain only connections from the bound organization that the live member ACL permits; an ungranted row may be listed with `chat_access: acknowledgement_required` and is then handled by the existing service gate. `nyx__list_connected_services` rows for user services include `owner_kind` (`personal` or `organization`), and `nyx__search_tools` accepts an exact connection ID query and includes `service_id` in each full service match.
 
@@ -6673,6 +6677,8 @@ Both provider/service endpoints require admin access:
 provider requirements. `PUT /api/v1/providers/{provider_id}/services/{service_id}` links an existing catalog
 service; `POST /api/v1/services` also accepts `provider_config_id` for atomic
 creation/linking. A service already linked to another provider is not rebound.
+Linking a provider to an `llm-` service requires clearing `app_access` and
+`refused_app_ids` first.
 Direct-auth services retain their authentication method without adding provider
 requirements.
 

@@ -191,12 +191,13 @@ pub async fn get_llm_status(
     let mut statuses = Vec::new();
 
     for service in &services {
-        let provider_config_id = match &service.provider_config_id {
-            Some(id) => id,
-            None => continue,
+        let Some(provider_config_id) =
+            gateway_provider(&service.slug, service.provider_config_id.as_deref())
+        else {
+            continue;
         };
 
-        let provider = match providers.iter().find(|p| &p.id == provider_config_id) {
+        let provider = match providers.iter().find(|p| p.id == provider_config_id) {
             Some(p) => p,
             None => continue,
         };
@@ -218,7 +219,7 @@ pub async fn get_llm_status(
             // Legacy fallback: actor's own UserProviderToken.
             if let Some(token) = legacy_tokens
                 .iter()
-                .find(|t| t.provider_config_id == *provider_config_id)
+                .find(|t| t.provider_config_id == provider_config_id)
             {
                 let legacy = match token.status.as_str() {
                     "active" => LlmStatusRank::Ready,
@@ -366,6 +367,13 @@ async fn lookup_user_service_status(
         "expired" | "refresh_failed" => LlmStatusRank::Expired,
         _ => LlmStatusRank::NotConnected,
     })
+}
+
+pub(crate) fn gateway_provider<'a>(
+    slug: &str,
+    provider_config_id: Option<&'a str>,
+) -> Option<&'a str> {
+    provider_config_id.filter(|_| slug.starts_with(LLM_SERVICE_SLUG_PREFIX))
 }
 
 fn build_llm_service_filter(provider_config_id: Option<&str>) -> mongodb::bson::Document {

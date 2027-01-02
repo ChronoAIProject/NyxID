@@ -417,7 +417,9 @@ async fn resolve_single_resource(
                 && (!consent.service_answers.is_empty()
                     || db
                         .collection::<mongodb::bson::Document>(CATALOG)
-                        .find_one(mongodb::bson::doc! {"slug": slug, "app_access": {"$ne": null}})
+                        .find_one(mongodb::bson::doc! {
+                            "slug": slug, "is_active": true, "app_access": {"$ne": null}
+                        })
                         .projection(mongodb::bson::doc! {"_id": 1})
                         .await?
                         .is_some())

@@ -173,6 +173,7 @@ pub(super) async fn link_in_session(
             "Service is already linked to another provider".into(),
         ));
     }
+    super::catalog_app_access::validate_with_provider(&service, Some(provider_id))?;
     if provider.apex_profile.is_some() {
         super::apex_oauth_service::validate_catalog(&provider, &service)?;
     }

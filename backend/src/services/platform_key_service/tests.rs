@@ -730,6 +730,7 @@ async fn platform_key_http_llm_gateway_and_mcp_use_server_credential_and_live_ac
         ..Default::default()
     };
     let tool = mcp_service::McpToolService {
+        checks_app_access: false,
         workspace_destinations_pending: false,
         service_id: result.service.id.clone(),
         service_name: "xAI".into(),

@@ -5,6 +5,7 @@ use crate::services::{mcp_service, proxy_service};
 
 #[derive(Clone, Debug)]
 pub(crate) struct McpApprovalTarget {
+    pub(crate) checks_app_access: bool,
     pub(crate) connection_id: Option<String>,
     pub(crate) service_id: String,
     pub(crate) service_name: String,
@@ -68,6 +69,7 @@ pub(crate) async fn approval_target_for_tool(
     };
 
     Ok(McpApprovalTarget {
+        checks_app_access: service.checks_app_access,
         connection_id: match &service.source {
             mcp_service::McpToolSource::UserManaged {
                 user_service_id, ..
@@ -99,6 +101,7 @@ mod tests {
 
     fn loaded_user_service(id: &str, owner_id: &str, slug: &str) -> mcp_service::McpToolService {
         mcp_service::McpToolService {
+            checks_app_access: false,
             workspace_destinations_pending: false,
             recommended_skill_refs: None,
             skills_revision: None,

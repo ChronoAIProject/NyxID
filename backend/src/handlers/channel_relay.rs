@@ -4743,6 +4743,10 @@ mod tests {
             api_key_name: Some(api_key.name.clone()),
             api_key_credential_id: None,
             api_key_purpose: api_key.purpose,
+            api_key_client_id: api_key
+                .client_ownership
+                .as_ref()
+                .map(|app| app.client_id.clone()),
             rate_limit_per_second: api_key.rate_limit_per_second,
             rate_limit_burst: api_key.rate_limit_burst,
             ip_address: None,
@@ -4780,6 +4784,7 @@ mod tests {
             api_key_name: Some("agent".to_string()),
             api_key_credential_id: None,
             api_key_purpose: crate::models::api_key::ApiKeyPurpose::General,
+            api_key_client_id: None,
             rate_limit_per_second: None,
             rate_limit_burst: None,
             ip_address: None,
