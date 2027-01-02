@@ -25,15 +25,15 @@ async fn fixture() -> Database {
     db
 }
 
-// CI starts mongod with zero retained snapshot history. Serialize the small
-// set of history-dependent tests and restore the server setting on unwind.
-pub(in crate::services) async fn with_history(
-    db: &Database,
-    seconds: i32,
-    body: impl Future<Output = ()>,
-) {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = LOCK.lock().await;
+// Snapshot retention is server-wide, including across separate test processes.
+pub(crate) async fn with_history(db: &Database, seconds: i32, body: impl Future<Output = ()>) {
+    let _guard = tokio::task::spawn_blocking(|| {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        file.lock().unwrap();
+        file
+    })
+    .await
+    .unwrap();
     with_parameter(db, "minSnapshotHistoryWindowInSeconds", seconds, body).await;
 }
 

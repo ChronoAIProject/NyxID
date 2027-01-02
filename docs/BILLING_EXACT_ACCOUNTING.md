@@ -340,6 +340,45 @@ normal deduplicated grant journal event. A missing ledger marker leaves
 the grant pending and unavailable to holds until journal recovery. Disabling
 claims leaves existing receipts, balances and grant recovery intact.
 
+### Schedule refills
+
+A [refill](API.md#credit-schedule-refills) stores a job per creator and
+request ID and a ceiling per eligible person at a single cluster snapshot.
+Calendar jobs use the issuer's UTC clock and frozen period terms. When
+the period record is absent, the preview uses the schedule and execution
+opens the ordinary period. All recipient preview pages calculate windows
+at job creation time from the stored anchor. New enrollments use creation
+time as the anchor. For either timing an existing base grant supplies the
+amount, absolute expiry, scope and service limits, even if the period
+record is missing. A missing base gets only the ordinary deterministic
+grant. The issuer and refill worker agree on its ID. A seed that arrives
+between steps cancels that quote.
+
+Fill subtracts remaining credits and transfers out across the base and its
+refills from the full amount, with a floor of zero. Remaining includes holds
+and pending issuance. Fill pays the smaller of this live shortfall and
+the person's preview ceiling, including when spending increases the
+shortfall. Add pays the full amount again. Consumed bases count as
+received. Expired, revoked or pending-reclaim bases block both modes.
+A positive `reclaim_revision` also blocks both modes on a consumed base.
+A new grant carries `refill_origin`, the original scope and absolute expiry,
+fresh limit counters and ceilings capped at its amount. Readers that ignore
+the new fields can spend ledgered credits. The false transfer permission and
+absent schedule origin prevent organization transfers and schedule counting.
+
+The worker rechecks eligibility, window, expiry and the individual ceiling.
+If the calendar period changes before the payment write, the job becomes
+stale. A changed recipient window counts as a skip and the job continues.
+These checks also apply to grants without expiry.
+Each transaction advances the schedule and grant `refill_seq` counters to
+conflict with overlapping writes. Active settlements defer payment.
+The transaction commits the grant, audit intent and running job cursor
+together. The final payment or skip completes the job in that transaction.
+Only the stored grant supplies the amount for the deduplicated
+issuance posting. Journal recovery handles interrupted postings.
+Database time governs job timestamps, confirmation deadlines, grant creation
+and expiry checks. Primary majority reads supply progress and retries.
+
 ### Recipient credit schedules
 
 Schedules may specify immutable `timing: recipient` instead of the legacy default `calendar`. Calendar schedule periods and their identities are preserved. Recipient schedules continuously discover new eligible owners and keep one durable `credit_schedule_recipients` row per schedule/owner, with an immutable UTC `anchor_at` and indexed `next_due_at`. Recipient reads and writes use primary/majority concerns so anchors survive failover before grants use them. These anchors are financial identity metadata and must be retained alongside their grants and journal history; only `credit_schedule_recipient_scans` is disposable progress. Leaving and rejoining does not reset an anchor. Discovery pages are bounded by the existing disbursement budget; account creation, successful human sign-in and organization/group joins can enroll and issue directly, while discovery repairs missed enrollment writes. Eligibility is checked live before each issuance. Ineligible rows stop being due until discovery, sign-in or a qualifying join restores eligibility. Organization and group joins advance an eligibility version even when the row still appears eligible; workers compare the version before marking a row ineligible, preserving concurrent rejoins. Joining while paused records the original anchor but issues nothing until resume. Discovery anchors use the page observation time. Older all-users and org members, selected users, and missed hooks may take a complete discovery cursor pass (population divided by available per-tick budget); a tick with exhausted issuance budget defers discovery. The signup, sign-in and join hooks avoid that cursor delay for the person they process.

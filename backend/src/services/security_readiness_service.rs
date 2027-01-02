@@ -179,6 +179,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::approval_service::RULES_READINESS,
     super::device_code_service::USER_CODE_READINESS,
     super::billing::offers::READINESS,
+    super::billing::refills::READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
     super::guild::READINESS,

@@ -404,6 +404,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "consents" => roundtrip::<crate::models::consent::Consent>(row),
         "credit_grants" => roundtrip::<crate::models::credit_grant::CreditGrant>(row),
         "credit_offer_claims" => roundtrip::<crate::models::credit_offer::CreditOfferClaim>(row),
+        "credit_refill_items" => roundtrip::<crate::models::credit_refill::CreditRefillItem>(row),
         "credit_schedule_recipients" => {
             roundtrip::<crate::models::credit_schedule_recipient::CreditScheduleRecipient>(row)
         }
@@ -770,6 +771,56 @@ async fn credit_offer_export_only_includes_own_claims_newest_first() {
     );
     assert!(!export.sections["billing"].contains_key(COLLECTION_NAME));
     for name in [COLLECTION_NAME, CLAIMS_COLLECTION_NAME] {
+        assert_eq!(
+            personal_data_registry::find(name).unwrap().erasure,
+            personal_data_registry::Erasure::Retained(
+                personal_data_registry::RetainedCategory::FinancialBilling
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn credit_refill_export_only_includes_own_items_newest_first() {
+    const ITEMS: &str = "credit_refill_items";
+    const JOBS: &str = "credit_refills";
+    let db = crate::test_utils::connect_transaction_test_database("export_credit_refill").await;
+    let owner = uuid::Uuid::new_v4().to_string();
+    db.collection("users")
+        .insert_one(crate::test_utils::test_user(
+            &owner,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let own = |id: &str, time: i64| {
+        let mut item = model_fixture(ITEMS);
+        item.insert("_id", id);
+        item.insert("refill_id", format!("refill-{id}"));
+        item.insert("user_id", &owner);
+        item.insert("created_at", bson::DateTime::from_millis(time));
+        item
+    };
+    let mut other = model_fixture(ITEMS);
+    other.insert("_id", "other");
+    db.collection(ITEMS)
+        .insert_many([own("z", 1), own("a", 2), own("b", 2), other])
+        .await
+        .unwrap();
+    let export = build(&db, &owner).await.unwrap();
+    let items = &export.sections["billing"][ITEMS];
+    assert_eq!(items.total_count, 3);
+    assert!(items.items.iter().all(|item| item["user_id"] == owner));
+    assert_eq!(
+        items
+            .items
+            .iter()
+            .map(|c| c["refill_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["refill-b", "refill-a", "refill-z"]
+    );
+    assert!(!export.sections["billing"].contains_key(JOBS));
+    for name in [JOBS, ITEMS] {
         assert_eq!(
             personal_data_registry::find(name).unwrap().erasure,
             personal_data_registry::Erasure::Retained(
