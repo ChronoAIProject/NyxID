@@ -108,7 +108,8 @@ activities become `error`.
 
 Failed replies include an `action_outcome` summary, a `complete` flag, actions
 keyed by activity ID, and an optional `retry_warning`. The activity count must
-match the list and the total cannot exceed its length. An upstream
+match the list, the total cannot exceed its length, and a full 40-entry
+list is incomplete for both the report and Retry. An upstream
 `outcome_unknown` can follow any failed stored reply, even if no tool ran.
 It makes the record incomplete only if a call was still running. Failed
 turns mark unfinished calls as errors and leave their end time absent.
@@ -118,8 +119,9 @@ A complete empty record says “No actions were taken.” A complete record
 with only reads or proven refusals says “Nothing was changed. You can try
 again.” Neither has a retry warning. Otherwise the warning lists only
 completed changes or asks the person to check the results if an effect is
-uncertain or the record is incomplete. The web failure notice omits review
-instructions when the record is complete and has no warning.
+uncertain or the record is incomplete. The web failure notice describes
+the error in the current language while it waits for history. It omits
+review instructions when the record is complete and has no warning.
 
 Each action keeps its metadata-only label. A completed call stays
 `completed`. Completed schedule creation says “Created a scheduled
@@ -235,18 +237,26 @@ owner-only. The browser refreshes it before posting the exact original text;
 attachment-only requests send empty text and no new attachment IDs. An
 unavailable or stale read offers a non-executing status check and request review.
 
-Admission rechecks the same evidence in its claim transaction and consumes the
+History, focused recovery and admission refresh open decisions before
+assessing the same evidence, including earlier replies in a retry chain.
+A call that requested a decision can run in another turn. Only a confirmed
+completion resolves its effect. On mobile, an explicit recovery decision
+controls Retry even for `outcome_unknown`. Without that decision the phone
+keeps the warning and withholds Retry for this error.
+
+Admission rechecks the evidence in its claim transaction and consumes the
 failed reply once. It restores only original, still-bound uploads. Missing or
 expired uploads, destroyed agents, active turns, consumed replies, uncertain
 effects, incomplete records, completed calls without a digest, capped activity
 history and missing or overlong retry ancestry require review. Failed calls
 known to have no effect do not block Retry. Completed reads retain the same
-duplicate protection as other completed calls. A full 40-entry activity
-list is also treated as incomplete during rollout. Legacy turns without a
-complete activity count also require review; no backfill can infer omitted
-effects. Upgrade every serving replica before relying on these retry claims and
-evidence checks, since old replicas do not enforce them. A retry of a retry inherits every
-ancestor's completed-action digest; a completed chat-key `tools/call` with the
+duplicate protection as other completed calls. A blocked repeat keeps
+the original read class when the stored identity establishes it. Legacy
+turns without a complete activity count also require review because no
+backfill can infer omitted effects. Upgrade every serving replica before
+relying on these retry claims and evidence checks, since old replicas do
+not enforce them. A retry of a retry inherits every ancestor's completed-action
+digest. A completed chat-key `tools/call` with the
 same canonical tool and arguments is refused as `retry_duplicate_action` before
 execution. This is a fence for known completed calls, not an exactly-once
 guarantee for unknown outcomes. Ordinary turns are unaffected. Pending
@@ -3593,15 +3603,20 @@ The optional `TurnActivity.action_class` is `read` or `change`. Native
 calls record the class from the tool and arguments at start, including the
 decoded target of `nyx__call_tool`. A connected call stores the prepared
 operation's class, including method overrides, with its final outcome.
-A program records `read` for zero changes and `change` for any change sent
-or possibly sent. Without a counter the class stays absent unless the
-request failed before admission. Labels and error text never supply a class.
+Cancelling an image draft records a change even though it needs no write
+approval. A program records `read` only when it reports zero changes and
+is not waiting. Otherwise its class stays absent. Failure to decode native
+arguments or validate a team tool's arguments records `invalid_request`
+before dispatch and clears any provisional read class. Labels and error
+text never supply a class.
 
 Reads have no effect. A completed call with an unknown class counts as a
 change for compatibility. A failed call has no effect if its recorded stage
 proves it never reached the provider or a complete provider response proves
-refusal. A lost response body cannot prove refusal. An unfinished change
-or unclassified call remains uncertain regardless of the turn error.
+refusal. A downstream 4xx requires a recorded class because older writes
+could follow redirects. A lost response body cannot prove refusal. An
+unfinished change or unclassified call remains uncertain regardless of the
+turn error.
 
 Service tool calls made with a chat credential record an optional, metadata-only
 `service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
@@ -3617,9 +3632,9 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
   refusals, `AssistantPolicy` responses, and no-response transport errors always
   omit `downstream_status`. Post-status body read, size, UTF-8, synthetic file
   receipt, and retention failures use `stage: "response_body"` while preserving
-  the received wire `downstream_status`. An unconfirmed supervisor-write response
-  also uses `response_body` with `response_validation_failed`, retaining the
-  wire status even when a provider returns HTTP 200 without confirming the write.
+  the received wire `downstream_status`. An unconfirmed image publication or
+  supervisor write with a wire response also uses `response_body` with
+  `response_validation_failed`, even when the provider returned HTTP 200.
   The same classification preserves the final status of an unsuccessful
   redirect chain for a change. A later hop cannot prove the original change
   was refused. A failed connection after a redirect or a service result
@@ -3659,10 +3674,10 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
   recorded in `service_outcome`.
 - `turn_stopped` is recorded only when a call's own completion observes the stop;
   turn settlement does not invent `service_outcome` for still-running activities.
-- All new fields are additive with serde defaults and omit-when-absent
-  serialization so old and new replicas interoperate safely; an older replica
-  that settles a turn may drop `service_outcome` from that turn's activities
-  without affecting behavior.
+- Optional fields use serde defaults and are omitted when absent. Older
+  replicas can drop `service_outcome` at settlement, which can leave the
+  effect uncertain and require review before Retry. A failed reply says
+  “Nothing was changed” only when the stored record proves it.
 
 ### Suggested setup and title language (#2312 / #2313)
 

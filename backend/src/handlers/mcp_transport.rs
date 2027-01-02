@@ -3441,6 +3441,7 @@ async fn refuse_retry_duplicate(
     request: &JsonRpcRequest,
     params: &serde_json::Value,
     digest: &str,
+    action_class: Option<ActivityClass>,
 ) -> Response {
     let label = chat_activity_label(params);
     let service_outcome = retry_has_service_outcome(&label).then(|| {
@@ -3461,6 +3462,7 @@ async fn refuse_retry_duplicate(
         digest,
         Some(&retry_identity::legacy_writer_digest(params)),
         Some(&chat_retry_digest(params)),
+        action_class,
         service_outcome.as_ref(),
     )
     .await
@@ -3503,10 +3505,16 @@ async fn refuse_retry_duplicate(
 tokio::task_local! {
     static GENERATED_ARTIFACTS_ENABLED: tokio::sync::OnceCell<bool>;
     static DISPATCH_CLASS: std::cell::Cell<Option<ActivityClass>>;
+    static DISPATCH_STAGE: std::cell::Cell<Option<crate::services::service_tool_outcome::ServiceToolStage>>;
 }
 
 fn record_dispatch_class(class: Option<ActivityClass>) {
     let _ = DISPATCH_CLASS.try_with(|slot| slot.set(class));
+}
+
+pub(super) fn invalid_tool_arguments() {
+    use crate::services::service_tool_outcome::ServiceToolStage;
+    let _ = DISPATCH_STAGE.try_with(|slot| slot.set(Some(ServiceToolStage::InvalidRequest)));
 }
 
 async fn artifacts_enabled(
@@ -3665,13 +3673,16 @@ async fn handle_tools_call(
                     box_tool_future(|| {
                         DISPATCH_CLASS.scope(
                             Default::default(),
-                            handle_tools_call_inner(
-                                state,
-                                auth,
-                                session_id,
-                                request,
-                                client_accepts_sse,
-                                billing_egress_permit,
+                            DISPATCH_STAGE.scope(
+                                Default::default(),
+                                handle_tools_call_inner(
+                                    state,
+                                    auth,
+                                    session_id,
+                                    request,
+                                    client_accepts_sse,
+                                    billing_egress_permit,
+                                ),
                             ),
                         )
                     }),
@@ -3768,6 +3779,7 @@ async fn handle_tools_call_inner(
         let identity = chat_retry_digest(params);
         let legacy = chat_activity_digest(params);
         let review_tool = retry_identity::review_tool(params);
+        use crate::services::assistant_nyxagent::RetryCheck;
         match crate::services::assistant_nyxagent::retry_duplicate_any(
             &state.db,
             &chat.user_id,
@@ -3779,9 +3791,10 @@ async fn handle_tools_call_inner(
         )
         .await
         {
-            Ok(false) => {}
-            Ok(true) => {
-                return refuse_retry_duplicate(state, auth, chat, request, params, &legacy).await;
+            Ok(RetryCheck::Proceed) => {}
+            Ok(RetryCheck::Duplicate(class)) => {
+                return refuse_retry_duplicate(state, auth, chat, request, params, &legacy, class)
+                    .await;
             }
             Err(crate::errors::AppError::Conflict(message)) => {
                 let text = serde_json::json!({
@@ -3986,6 +3999,11 @@ async fn handle_tools_call_inner(
             .get::<crate::models::assistant_conversation::ServiceToolOutcome>()
             .cloned()
             .or_else(|| {
+                DISPATCH_STAGE.with(std::cell::Cell::get).map(|stage| {
+                    sto::build(stage, None, Some("invalid_tool_arguments"), None, None)
+                })
+            })
+            .or_else(|| {
                 // Early RPC refusals (for example a changed binding) can
                 // leave before there is any service metadata to attach.
                 (!ok && !pending.load(std::sync::atomic::Ordering::Relaxed)
@@ -4044,15 +4062,12 @@ async fn dispatch_tools_call(
     if programs::target(params) {
         let output =
             programs::execute(state, auth, session_id, params, billing_egress_permit).await;
-        if let Some(changes) = output.changes() {
-            record_dispatch_class(Some(if changes == 0 {
-                ActivityClass::Read
-            } else {
-                ActivityClass::Change
-            }));
-        }
+        let waiting = output.waiting();
+        record_dispatch_class(
+            (!waiting && output.changes() == Some(0)).then_some(ActivityClass::Read),
+        );
         let mut response = rpc_success(request.id.clone(), output.result());
-        if output.waiting() {
+        if waiting {
             response
                 .extensions_mut()
                 .insert(ToolOutcome::DecisionRequired);
@@ -4993,7 +5008,7 @@ fn dispatch_service_tool<'a>(
                 };
             }
         };
-        record_dispatch_class(Some(prepared.action_facts().class.into()));
+        record_dispatch_class(Some(prepared.activity_class()));
         if let Err(error) =
             prepared.authorize_agent_operations(&auth.assistant_operation_scopes, service, endpoint)
         {
@@ -7174,6 +7189,7 @@ async fn handle_meta_call_tool(
                     ),
                 );
             }
+            invalid_tool_arguments();
             if let Some(chat) = auth.chat.as_ref() {
                 let _ =
                     crate::services::assistant_nyxagent::workspace_no_change(&state.db, chat).await;
@@ -7500,7 +7516,7 @@ async fn handle_meta_call_tool(
             };
         }
     };
-    record_dispatch_class(Some(prepared.action_facts().class.into()));
+    record_dispatch_class(Some(prepared.activity_class()));
     if !programs::agrees(service, endpoint, &prepared) {
         program::authority_changed();
         return tool_result(request_id, "The operation changed before dispatch", true);

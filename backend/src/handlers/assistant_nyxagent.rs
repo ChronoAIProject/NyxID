@@ -779,10 +779,13 @@ impl ActionOutcomeResponse {
             return None;
         }
         use engine::ActionEffect;
-        let complete =
-            !engine::unknown_with_unfinished_action(row.error_code.as_deref(), &row.activities)
-                && row.activity_count == Some(row.activities.len() as i64)
-                && row.activity_total <= row.activities.len() as i64;
+        let complete = engine::check_activity_record(
+            row.error_code.as_deref(),
+            row.activity_count,
+            row.activity_total,
+            &row.activities,
+        )
+        .is_ok();
         let actions: Vec<_> = row
             .activities
             .iter()
@@ -1606,7 +1609,7 @@ async fn history_page(
     if let Some(turn) = conversation.active_turn.as_mut() {
         linked_activities.extend(turn.activities.iter_mut());
     }
-    crate::services::assistant_activity_decision::refresh(
+    crate::services::assistant_activity_decision::refresh_open(
         &state.db,
         &user_id,
         &id,

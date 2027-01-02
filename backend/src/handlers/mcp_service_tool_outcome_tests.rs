@@ -1359,6 +1359,7 @@ async fn digest_coexistence_and_retry_duplicate_invariants() {
             &request,
             &params,
             &digest,
+            None,
         )
         .await;
         let body: Value =

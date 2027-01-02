@@ -359,7 +359,7 @@ pub enum ActivityClass {
 pub struct TurnActivity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_class: Option<ActivityClass>,
-    /// Trusted decision linkage, presentation only; never execution authority.
+    /// Trusted decision linkage, never execution authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ActivityDecision>,
     #[serde(default)]
@@ -507,6 +507,8 @@ pub struct ToolProgress {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RetryMatch {
     pub identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
     pub historical_digests: Vec<String>,
     pub historical_provider_tools: Vec<String>,
     #[serde(default)]

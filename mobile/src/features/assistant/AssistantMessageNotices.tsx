@@ -78,7 +78,7 @@ export function AssistantMessageNotices({
             maxFontSizeMultiplier={1.4}
             style={[styles.errorText, { color: colors.danger }]}
           >
-            {storedError(message.error_code, detail?.capacity_wait_ms)}
+            {storedError(message.error_code, detail?.capacity_wait_ms, message.recovery?.status)}
           </Label>
         </View>
       ) : null}

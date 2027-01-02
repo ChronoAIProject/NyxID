@@ -1813,6 +1813,7 @@ async fn execute_authorized_tool_impl(
         }
         if let Err(error) = assistant_team_tools::check_against(name, args, &schema) {
             use crate::services::assistant_workspaces::setup;
+            super::mcp_transport::invalid_tool_arguments();
             let _ = engine::workspace_no_change(&state.db, chat).await;
             if setup::TOOLS.contains(&name) {
                 return Ok((setup::invalid_shape(name, args), true));

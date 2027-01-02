@@ -351,8 +351,8 @@ async fn typed_provider(f: &Fixture, server: &MockServer) -> &'static str {
 #[tokio::test]
 async fn retry_provider_literal_argument_types_survive_activity_finalization() {
     let f = orchestrator_fixture("retry_provider_literal_types").await;
-    assert!(
-        !engine::retry_duplicate_any(
+    assert!(matches!(
+        engine::retry_duplicate_any(
             &f.state.db,
             &f.owner,
             &f.row.id,
@@ -362,8 +362,9 @@ async fn retry_provider_literal_argument_types_survive_activity_finalization() {
             || panic!("ordinary turn must not expand legacy hashes")
         )
         .await
-        .unwrap()
-    );
+        .unwrap(),
+        engine::RetryCheck::Proceed
+    ));
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/typed"))

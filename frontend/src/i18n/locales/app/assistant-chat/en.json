@@ -172,6 +172,7 @@
   "NyxID event: {{value1}}": "NyxID event: {{value1}}",
   "NyxID knowledge": "NyxID knowledge",
   "NyxID refused this call.": "NyxID refused this call.",
+  "NyxID rejected the assistant credential during this turn.": "NyxID rejected the assistant credential during this turn.",
   "NyxID rejected the assistant credential during this turn. Review completed actions before retrying.": "NyxID rejected the assistant credential during this turn. Review completed actions before retrying.",
   "NyxID updates": "NyxID updates",
   "Only relay bots can forward verified events. Native bots receive events at the gateway.": "Only relay bots can forward verified events. Native bots receive events at the gateway.",
