@@ -3,13 +3,19 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { exactCredits, formatExactCredits } from "@/lib/credits";
 import { billingTargetLabel } from "@/lib/billing-targets";
-import { AlertTriangle, Pencil } from "lucide-react";
+import { AlertTriangle, MoreHorizontal, Pencil } from "lucide-react";
 import type {
   CreditExpiryPolicy,
   CreditSchedule,
 } from "@/schemas/billing-credits";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import {
   Table,
@@ -32,12 +38,14 @@ export function SchedulesTable({
   onEdit,
   onToggle,
   onSeed,
+  onRefill,
 }: {
   readonly schedules: readonly CreditSchedule[];
   readonly canWrite: boolean;
   readonly updatePending: boolean;
   readonly onEdit: (schedule: CreditSchedule) => void;
   readonly onToggle: (schedule: CreditSchedule) => void;
+  readonly onRefill?: (id: string) => void;
   readonly onSeed?: (schedule: CreditSchedule) => void;
 }) {
   useUiTranslation();
@@ -128,30 +136,51 @@ export function SchedulesTable({
               {canWrite ? (
                 <TableCell className="text-right">
                   <div className="flex items-center justify-end gap-3">
-                    {onSeed &&
-                    schedule.is_active &&
-                    schedule.timing !== "recipient" ? (
+                    {schedule.is_active &&
+                    (onRefill ||
+                      (onSeed && schedule.timing !== "recipient")) ? (
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={updatePending}
+                            aria-label={translateUi("Schedule actions")}
+                          >
+                            <MoreHorizontal />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          {onRefill && (
+                            <DropdownMenuItem
+                              onSelect={() => onRefill(schedule.id)}
+                            >
+                              {translateUi("Refill")}
+                            </DropdownMenuItem>
+                          )}
+                          {onSeed && schedule.timing !== "recipient" && (
+                            <DropdownMenuItem onSelect={() => onSeed(schedule)}>
+                              {translateUi("Grant missing credits")}
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuItem onSelect={() => onEdit(schedule)}>
+                            {translateUi("Edit schedule")}
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    ) : (
                       <Button
                         type="button"
-                        size="sm"
-                        variant="outline"
+                        size="icon"
+                        variant="ghost"
+                        title={translateUi("Edit schedule")}
+                        aria-label={translateUi("Edit schedule")}
                         disabled={updatePending}
-                        onClick={() => onSeed(schedule)}
+                        onClick={() => onEdit(schedule)}
                       >
-                        {translateUi("Grant missing credits")}
+                        <Pencil className="h-4 w-4" />
                       </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      title={translateUi("Edit schedule")}
-                      aria-label={translateUi("Edit schedule")}
-                      disabled={updatePending}
-                      onClick={() => onEdit(schedule)}
-                    >
-                      <Pencil className="h-4 w-4" />
-                    </Button>
+                    )}
                     <Switch
                       checked={schedule.is_active}
                       disabled={updatePending}

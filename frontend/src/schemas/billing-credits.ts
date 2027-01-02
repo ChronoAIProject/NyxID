@@ -377,7 +377,7 @@ export type UserAllowanceBalance = z.infer<typeof userAllowanceBalanceSchema>;
 
 export type BillingTargetKind = z.infer<typeof billingTargetKindSchema>;
 
-function refineBillingTargets(
+export function refineBillingTargets(
   value: {
     target_kind: BillingTargetKind;
     allow_org_transfer?: boolean;

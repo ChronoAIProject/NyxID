@@ -16,7 +16,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useOfferPage, useSaveOffer } from "@/hooks/use-admin-credit-offers";
+import {
+  useAdminCreditPage,
+  useSaveOffer,
+} from "@/hooks/use-admin-credit-offers";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { offerUrl } from "@/lib/credit-offer-url";
 import { formatCreditAmount } from "@/lib/credits";
@@ -34,7 +37,7 @@ type Action =
 
 export function CreditOffers(services: OfferServices) {
   const { t } = useUiTranslation();
-  const page = useOfferPage(adminOffersSchema);
+  const page = useAdminCreditPage(adminOffersSchema);
   const { query } = page;
   const [action, setAction] = useState<Action>();
   const update = useSaveOffer();
@@ -216,7 +219,7 @@ export function CreditOffers(services: OfferServices) {
   );
 }
 
-function Pagination({
+export function Pagination({
   previous,
   next,
 }: {
@@ -239,7 +242,10 @@ function Pagination({
 
 function Claims({ id }: { id: string }) {
   const { t } = useUiTranslation();
-  const page = useOfferPage(offerClaimsSchema, id);
+  const page = useAdminCreditPage(
+    offerClaimsSchema,
+    `/admin/credits/offers/${id}/claims`,
+  );
   const { query } = page;
   return (
     <DialogBody className="space-y-4">

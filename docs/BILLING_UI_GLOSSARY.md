@@ -265,7 +265,7 @@ Amounts are canonical decimal-credit strings with up to 12 exact places. These b
 
 ### Credit offers
 
-An **offer** gives each eligible person a one-time credit grant. The global `billing:claims-refills` flag defaults to off. Allocation authoring, exact accounting and `billing:claims-refills-v1` readiness are also required. Personal **Billing & Usage** and **Admin Credits** check `GET /api/v1/billing/offers` for `enabled`. An older server's missing route hides offers. Personal **Billing & Usage** links to each claimable offer. Organization views omit them.
+An **offer** gives each eligible person a one-time credit grant. The global `billing:claims-refills` flag defaults to off. Allocation authoring, exact accounting and `billing:claims-refills-v1` readiness are also required. Personal **Billing & Usage** and **Admin Credits** wait for `GET /api/v1/billing/offers` to return `enabled: true` on each visit before showing offers. An older server's missing route hides offers. Personal **Billing & Usage** links to each claimable offer. Organization views omit them.
 
 A link or QR code opens `/credits/offers/$id`. The page loads the offer or its receipt directly from `GET /api/v1/billing/offers/{id}` without fetching the list. If the ID is not a UUID, the page shows **Offer not found** without an offer request.
 
@@ -274,6 +274,16 @@ A link or QR code opens `/credits/offers/$id`. The page loads the offer or its r
 Only **Claim** submits the displayed version. Opening the page, returning from sign-in and retrying a read never claim credits. An uncertain result requires a fresh read before another attempt. Busy responses delay the next attempt. A **receipt** shows the amount and expiry even after the offer ends. Pending credits are saved and become available when posting finishes. The page checks pending receipts and refreshes balances when the credits arrive.
 
 Administrators save a draft, then start, pause or end it. Ending is final and preserves issued credits. **Maximum cost** multiplies the exact credits per claim by the claim limit. The limit cannot fall below the number of claims. The first claim fixes the amount and expiry. Credits expire on a fixed date or after a whole number of 24-hour days from each claim. The account creation cutoff defaults to the start time. The later group includes accounts created exactly at the cutoff. Service limits follow the same shared ceilings as allocations.
+
+### Credit schedule refills
+
+Platform administrators see **Refill** in the actions menu of each active schedule under **Admin Credits** → **Schedules**. Each visit waits for `GET /api/v1/billing/offers` to return both `enabled: true` and `refills: true` before showing controls or sending refill requests. A missing route or an unavailable feature keeps them hidden. The administrator’s account detail page opens **Refill credits** with the person or the organization's members selected. Choose an active schedule there.
+
+**Everyone**, **Selected people**, **Organization members** and **Group members** include only active people eligible for the schedule. Credits go to personal wallets. When a schedule includes a current period, the refill uses that period's frozen amount. **Fill up to the full amount** tops up the current period's remaining credits. Each person gets at most the amount calculated for them in this preview. **Add the full amount again** gives another full grant. In either mode, people who have yet to receive this period's first grant receive just that grant.
+
+**Preview** shows how many people qualify, how many receive their first credits this period, how many need nothing and the highest possible total, including first grants. Retrying the same preview uses the same request ID. Only its creator can **Confirm** before the displayed deadline. Each action requires a separate press. After a request succeeds or fails, the dialog briefly disables the actions to prevent accidental double taps. An expired or out-of-date preview needs a new preview with a new ID.
+
+**Refills** lists jobs page by page. **View refill** reopens a job after a reload. Both views show a short refill ID and the selected people, organizations or groups. Large selections show a count and up to three names. An unresolved name appears as an ID. Closing the dialog stops refreshing that job. The list refreshes every five seconds while it shows unfinished jobs. The processed count includes skipped people. Credits given so far include pending entries. **Stop** ends an unfinished job and leaves credits already given in place.
 
 ### Credit-benefit recipients
 
