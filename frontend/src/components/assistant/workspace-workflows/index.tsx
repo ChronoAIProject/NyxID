@@ -162,7 +162,7 @@ function Paths({ version: v, template }: { version: Version; template: boolean }
 
 type Mode = "approve" | "start" | "revoke" | "add";
 type Pending = { mode: Mode; assign?: string };
-type Destination = { place: string; assign?: string; success: (kind: Mode, target?: string) => void; failure: (e: unknown) => void };
+type Destination = { place: string; assign?: string; success: (kind: Mode, target?: string) => void; failure: (kind: Mode, e: unknown) => void };
 
 // A live approval revision, another page or the list can replace Detail while
 // its request is still in flight. `place` names the workspace, person, workflow
@@ -189,7 +189,7 @@ function useChanges(change: WorkflowService["change"]) {
       sent();
       current()?.success(action.kind, target);
     } catch (e) {
-      current()?.failure(e);
+      current()?.failure(action.kind, e);
     } finally {
       locks.current.delete(place);
       show(new Map(locks.current));
@@ -200,7 +200,7 @@ function useChanges(change: WorkflowService["change"]) {
 
 function Detail({ service, version: v, contract: c, access, open, page, draft, save, keepVersion, changes, place }: {
   changes: ReturnType<typeof useChanges>; place: string;
-  draft?: Draft; save: (changes: Draft) => void; keepVersion: (number: number) => void;
+  draft?: Draft; save: (changes: Draft, submitted?: Draft) => void; keepVersion: (number: number) => void;
   service: WorkflowService; version: Version; contract?: Workflow; access: Access; open: Open; page: Page;
 }) {
   const { people, versions, recent } = service.data!;
@@ -214,6 +214,8 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
   const [mode, edit] = useState<Mode | undefined>(pending && pending.assign === page.assign
     ? pending.mode : prepared ? "approve" : undefined);
   function begin(mode: Mode) {
+    setError(undefined);
+    setField(undefined);
     if (page.id && !page.version) keepVersion(v.number);
     edit(mode);
   }
@@ -223,7 +225,7 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
   const valid = c && approved(c, v);
   const archived = c && c.state !== "active";
   // Someone else can approve another version or archive the workflow meanwhile.
-  if (!busy && ((mode === "start" && !valid) || (mode === "approve" && !canApprove))) edit(undefined);
+  if (!busy && ((mode === "start" && (!valid || !access.write)) || (mode === "approve" && !canApprove))) edit(undefined);
   const template = fromLibrary(service.data!.library, v.hash);
   const name = c && c.name !== v.outline.name ? c.name : labels(template)(v.outline.name);
   const choices = versions.filter(row => row.contract_id === c?.id);
@@ -243,8 +245,8 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
     setError(undefined);
     setField(undefined);
     await changes.send(place, page.assign, action, () => {
-      if (action.kind === "approve") save({ approve: undefined, assign: undefined });
-      if (action.kind === "start") save({ start: undefined });
+      if (action.kind === "approve" && draft?.approve && draft.assign === draftSource) save({ approve: undefined, assign: undefined }, draft);
+      if (action.kind === "start" && draft?.start) save({ start: undefined }, draft);
     });
   }
   useLayoutEffect(() => changes.listen({
@@ -252,7 +254,8 @@ function Detail({ service, version: v, contract: c, access, open, page, draft, s
     success(kind, target) {
       close(!target ? undefined : kind === "start" ? { id: c!.id, run: target, version: v.number } : { id: target });
     },
-    failure(e) {
+    failure(kind, e) {
+      if (kind !== mode) return;
       const error = e instanceof ApiError ? e : undefined;
       const problems = error && "problems" in error.errorResponse ? error.errorResponse.problems : undefined;
       if (Array.isArray(problems) && typeof problems[0]?.path === "string") {
@@ -444,7 +447,11 @@ function WorkflowContent({ service, page, open, access, workspace, live, changes
       : detail ? v && (selected || builtin) ? <Detail service={service} version={v} page={page} open={open}
         contract={selected} access={access} draft={drafts[draftKey]} keepVersion={keepVersion} changes={changes}
         place={JSON.stringify([workspace, service.board?.user, page.id, page.builtin, v.number])}
-        save={changes => setDrafts(all => ({ ...all, [draftKey]: { ...all[draftKey], ...changes } }))}
+        save={(changes, submitted) => setDrafts(all => {
+          const current = all[draftKey];
+          if (submitted && submitted !== current) return all;
+          return { ...all, [draftKey]: { ...current, ...changes } };
+        })}
         key={JSON.stringify([v.number, v.hash, v.approval?.revision, selected?.state, page.assign])} /> : unavailable
       : <>
         <div className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_19rem]">
