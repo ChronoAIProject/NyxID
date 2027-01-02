@@ -551,8 +551,9 @@ and the **Access & Authorizations** destination at `/settings/consents`. Use the
 card language for the full explanation. Whenever creation waits for the
 owner's access, including an expired CMA sign-in, show the verified sign-in
 link below the review until approval is recorded. Signing in preserves
-all-services access. A changed service list or withdrawn permission
-requires another review to continue.
+all-services access. Until CMA accepts a creation request approved for
+named services, the owner must review the list again if the required
+services change or permission is withdrawn.
 Only an open page repeats the
 [access request](../API.md#post-apiv1usersmeapp-consentretry).
 A retry never repeats an approval or creation. A missed reply leaves
@@ -1528,13 +1529,39 @@ A signed-in person with `assistant:workspace-requests` opens
 `/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
 The page shows the same missing page for an unknown ID, another person’s
 ID or a disabled feature. It names the app or agent key that asks, or NyxID
-itself, and lists the requests in order. Each entry explains the change and
-shows its targets and every body field as plain text. The page pairs each
+itself, and lists the requests in order. Both review surfaces say that
+the requester can read each response, including any new signing secret.
+Each entry explains the change and shows its targets and every body
+field as plain text. The page pairs each
 workspace ID and direct computer ID with its name. For an external computer
 ID, the connection names the new or existing computer it refers to.
 The page shows permissions in words, push addresses and instructions in
 full, and unfamiliar fields by name with their original values. It receives
 no signing secrets or workspace responses.
+
+A coordinator change names the agent and explains that it and the service
+that runs it can read all work in the workspace. Removal leaves the
+workspace without a coordinator. Each workspace limit shows the current
+and proposed values and marks a default. A schedule shows the time and
+zone, the next start in the person's own zone from the server instant,
+the title, goal and recipient. Show the current and proposed settings on
+a change, including who set it up. A restart can leave another person's
+stop in force. Explain that possibility and omit the next start until the
+service confirms the schedule is on. Show retained failure settings,
+roles and unfamiliar fields under **Stays as it is**. Show defaults for
+omitted fields. Without an assignee, explain whether a coordinator will
+assign the work after all changes in this list. Distinguish an archived
+workspace from a department this list archives. An earlier restore
+makes an archived department available for the schedule. Name any
+agent chosen for work or review that takes no work. A stored target
+does not prevent switching the schedule off, renaming it or changing
+its time. If a replacement drops a limit or required review, name each
+missing setting. Show the name and both values of each raised limit
+and say when the required review changes. In each case, explain that
+the app needs to send a corrected list.
+For an agent that signs in by itself, show its name, description, key
+name, access and permissions. Department access includes the owner,
+direct members and people who own an agent in the same department.
 
 Department limits use readable labels with units for time and spending.
 Creating a department without a simultaneous run limit shows the default
@@ -1542,18 +1569,25 @@ of 10. An update shows only the changes requested, including explicit
 `null` values that remove limits.
 
 While the request waits, **Approve** and **Decline** apply to the entire
-list. Waiting requests expire after 24 hours. If a workspace, computer or
-department cannot be read, the affected request identifies each unreadable
-target by ID. A missing registration shows the external computer ID.
+list. Waiting requests expire after 24 hours. If a workspace, computer,
+department, agent, member, schedule or key cannot be read, the affected
+request names the kind of target and shows its ID when available.
+A missing registration shows the external computer ID.
 In either case, or whenever the review has no digest, the page offers
-**Reload** and **Decline** only. A confirmed change to a department’s
-revision ends the request as **Failed** with neither decision available.
+**Reload** and **Decline** only. A confirmed change to a workspace,
+schedule or department revision ends the request as **Failed** with
+neither decision available.
 
 Approval sends the digest of the visible review. Both buttons stay disabled
 while the decision is in flight. A changed review loads again and needs a
 new decision. The page follows delivery while NyxID sends the requests and
 shows the status of each entry. A failure distinguishes a refusal, a changed
-revision, an unknown outcome and an expired approval. If approval expires,
+revision, an unknown outcome and an expired approval. Explain which
+requests took effect, which were refused or left unsent and that the app
+can send a new list. Direct people to workspace settings for a raised
+or removed workspace limit. When Workspaces refuses a schedule with
+`person_required`, explain that this page cannot approve the change
+and the person can edit the schedule on the workspace page. If approval expires,
 the page says whether anything was sent and asks for a new request only
 for the unsent entries. After a decision, a valid `return_to` offers
 **Return to the connected app**. Only a press leaves the page.

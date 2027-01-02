@@ -726,12 +726,24 @@ all services with the displayed list. Approval grants access only.
 Show the required connections, five permissions, duration and replacement
 effects before approval. Below the approval, keep the verified **Sign in
 to CMA** link. For an unrestricted grant, add “Or sign in to CMA again and
-keep access to all services.” Signing in alone preserves the NyxID grant
-and continues the same creation if the required services and permission
-are unchanged. If the list changes or the owner withdraws permission in
-the meantime, signing in alone cannot resume creation. The owner reviews
-the current list again. NyxBot sends one notice for the wait. Polling and
-timeout rules stay in force.
+keep access to all services.” Signing in preserves the NyxID grant.
+
+If the owner approved named services and CMA has not yet accepted the
+creation request, signing in lets creation continue as long as the required
+services are unchanged and the grant still covers them. If the list changes
+or the owner withdraws permission before CMA accepts that request, the
+owner must review the current list again.
+
+In two other cases, signing in alone is enough.
+
+- If CMA has already accepted the creation request, NyxID keeps polling
+  the same operation.
+- If the creation form returns `consent_required` for an owner with access
+  to all services and the job has no earlier approval stamp for named
+  services, NyxID can retry the same request without replacing the grant.
+
+NyxBot sends one notice for the wait. Polling and timeout rules stay in force.
+
 Once the workspace job records approval, the form and the corresponding
 Sandbox both hide the sign-in link. NyxID matches the owner, creation step
 key and Sandbox generation. A review can still be offered without a link.

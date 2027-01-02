@@ -833,10 +833,11 @@ The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
 deadline, operation and creation key. Continue polling accepted operations.
 Show the [sign-in link](12-cma-sessions.md#owner-approval-for-cma-creation)
 below the access decision on every such wait, including an expired CMA
-sign-in, until approval is recorded. Signing in preserves the grant. If the required list changed or
-permission was withdrawn, the owner must review the list again before
-creation can continue. With caller bindings or key renewal off, only the
-sign-in link remains for these jobs.
+sign-in, until approval is recorded. Signing in preserves the grant. Until
+CMA accepts a creation request approved for named services, the owner must
+review the list again if the required services change or permission is
+withdrawn. With caller bindings or key renewal off, only the sign-in link
+remains for these jobs.
 Once approval is recorded, hide the sign-in link even if the setting changes.
 If no review is available, show ordinary progress and keep polling the same job.
 
@@ -1410,11 +1411,38 @@ A routing answer names an individual agent. No assignment accepts a person ID.
 ### Workspace setup requests
 
 The personal `assistant:workspace-requests` flag follows `assistant:guild`.
-Require Workspaces, setup, NyxAgent, Guild, the
+Require Workspaces, setup, NyxAgent, the workspace service, the
 [request client](../ENV.md#workspaces) and
 [fleet readiness](../SECURITY_ROLLOUT_READINESS.md). The
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
 one person. No conversation, model turn or agent decision is involved.
+
+Only new submissions that include `updateWorkspace`, `createTrigger`,
+`updateTrigger` or `createAgent` require the expanded serving capability
+and a compatible Workspaces contract at version 1.1.0 or later. If either is missing, reject
+the first new operation as unknown. A workspace update with limits also
+requires contract 1.2.0 or later. Otherwise reject `requests[i].body.limits`.
+The five original operations retain their sealed form, page fields and
+digest during upgrades.
+
+Allow one update per workspace, trigger or department with its revision.
+Combine coordinator and limit changes for a workspace. An appointment
+requires `coordinator_reads_all: true`. Null removes the coordinator.
+Reject a read grant on removal, an acknowledgement alone, other fields,
+empty changes and empty limits. Each limit must be a number in the contract range.
+Reject null even though a direct workspace edit can remove a ceiling.
+Allow only schedules with five cron fields, a known time zone, at least
+five minutes between starts and a future start. Apply the [workspace day
+and clock rules](../API.md#workspace-setup-requests) to submissions and
+previews. A schedule edit needs at least one field. Reject a template
+that assigns work and its review to the same person or agent. Leader
+review needs a department assignment or an explicit department ID.
+A self-calling agent needs the approving person's user ID as its person
+owner and a single-line key ID. Reject a second registration with the
+same key in the same workspace at the second key ID.
+Check nested fields and enum values against the contract. Every submitted
+field must survive a typed round trip unchanged. Keep omitted defaults out
+of the sealed body.
 
 For a missing or invalid body field, the app receives its indexed path
 and the operation's type, choices or limits in `expected`. When an optional
@@ -1431,19 +1459,45 @@ field alongside it still points to `requests[i].body`. For
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns
 and newlines in reviewed text. Check nested extension keys and values,
-external IDs, URLs before parsing and names returned by Guild. Keep the
+external IDs, URLs before parsing and names returned by Workspaces. Keep the
 stricter single-line checks for names. The shared check also covers setup
 plan department descriptions and instructions, direct instruction edits
 and template attribution.
 
-Bind the caller’s kind, ID and name at submission. Seal the targets, exact
-body bytes, return link and later results together in `workspace_requests`.
+Bind the caller’s kind, ID and name at submission. Serialize each submitted
+body as compact JSON. Seal the targets, those exact bytes, the return link
+and later results together in `workspace_requests`.
 Render the review from the sealed bytes. Resolve external IDs only from a
 preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
-Read each workspace once and all other targets concurrently.
-Bind the names and current department revision into the review digest.
-An unreadable target blocks approval until a fresh review succeeds. Only
+Read each workspace once and resolve the entries concurrently.
+Use that sign-in to resolve both coordinators, schedule originators,
+departments and anyone named to do or review the work. Block changes
+to archived workspaces.
+An archive anywhere in the list blocks scheduled work for that department.
+A restore makes the department available only to later schedules in
+the same workspace. Keep current names visible when available. Only a
+request to switch a schedule on without a new template requires the
+stored targets. Always check the schedule originator. When choosing a
+new agent for work or review, block an agent that takes no work. A pause
+alone allows the assignment. Keeping the same agent in the same role
+does not require a fresh check of whether it takes work.
+Block a replacement that drops or raises a stored limit or removes or
+changes a required review. Name each omission and show both values for
+each increase. Compare leader reviews after retaining an omitted role
+when the department stays the same. Use the department assigned the
+work or, if there is none, the template's department ID.
+Bind the full stored template and the originator, including settings
+unknown to the pinned client. For unassigned work, use the coordinator
+in place after all changes to that workspace. Verify the key against
+the owner's personal agent key inventory.
+An unreadable key or a trigger whose current source is not a schedule
+blocks approval. Bind names, current workspace, trigger and department
+revisions, schedule settings and each requested limit's current value
+and default status into the review digest. Use `WorkspaceLimits::DEFAULTS`
+for absent limits. Compute the next schedule instant after the digest on
+every read so time alone cannot change the decision.
+An unreadable required target blocks approval until a fresh review succeeds. Only
 a verified revision mismatch ends review. Resolve the targets again and
 compare the digest at approval. Fence the decision against erasure and recheck the
 owner’s session in the same transaction. Audit the caller, decision maker
@@ -1497,8 +1551,14 @@ seven days after approval. Issue each first token before that cutoff and
 save the in-progress entry before sending it. A restart resumes
 the first unresolved entry with a fresh token, identical bytes and key.
 A transport failure, HTTP 401 or 429, server failure or `idempotency_in_flight`
-leaves the entry in progress. Reserve the final hour of the seven-day
-replay window to avoid sending a repeat after Guild forgets the key.
+leaves the entry in progress. A 401 uses the ordinary retry interval.
+Honor `Retry-After` for 429, 5xx and `idempotency_in_flight`. After those
+checks a known refusal needs its matching 4xx status. An unknown code
+with a 4xx status other than 401 or 429 ends delivery with entry error
+`unknown`. A revision mismatch ends the list with `revision_changed`.
+Other definite refusals end it with `request_refused`.
+Reserve the final hour of the seven-day replay window to avoid sending
+a repeat after Workspaces forgets the key.
 Keep the entry in progress until the full seven days from its first
 token have elapsed, then stop with an unknown outcome. If the cutoff
 passes before the next entry starts, keep all completed answers and
@@ -1508,10 +1568,21 @@ without the original deployment or an active owner. Set the TTL deadline
 seven days after the active deadline, completion or an owner stop. An
 answer that arrives after the cutoff counts as completion.
 Late cleanup never restarts retention. Never dispatch later entries after
-a refusal or an unknown outcome. Guild checks access at each attempt.
+a refusal or an unknown outcome. Workspaces checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,
-and creation with more than ten concurrent runs. Account erasure removes
-the document even during delivery. A late response cannot recreate it.
+and creation with more than ten concurrent runs. Workspaces compares each
+workspace limit with the stored value or its default at delivery. A first
+ceiling above the default or a shorter `period_seconds` counts as a raise.
+NyxID displays the values and leaves that decision to Workspaces. Raising or
+removing a limit returns 403 `person_required` for the entire update,
+including any coordinator change. Workspaces also refuses the entire
+schedule edit if a replacement omits or raises a stored limit or removes
+or changes a required review. A `person_required` refusal on a schedule
+directs the person to the workspace page. Workspaces does not retain
+that refusal under the delivery key. NyxID leaves
+later entries `not_sent` and keeps the failure in the receipt.
+Account erasure removes the document even during delivery. A late
+response cannot recreate it.
 
 ### Workspace setup in chat
 
@@ -2538,9 +2609,9 @@ the destination is omitted and there is more than one choice.
 
 Each agent has a separate assignment choice in each workspace. **Only me**
 (`owner`) is the default for a personal agent and for missing stored fields.
-**People with an agent in the same department** (`department`) requires
-`assistant:workspace-live-v1`. The service counts department members and
-people who own a non-archived agent in the department. **Everyone in this workspace**
+**The owner, department members and people who own an agent in the same department**
+(`department`) requires `assistant:workspace-live-v1`. Only non-archived
+agents count toward department access. **Everyone in this workspace**
 (`workspace`) allows all active participants. Display the choice beside
 permission mode in sharing and setup. Work from others can use the agent's
 existing services and charges its owner. For NyxBot, explain in sharing

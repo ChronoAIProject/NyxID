@@ -10586,8 +10586,9 @@ When creation waits for the owner's access, including an expired CMA sign-in,
 show the approval and **Sign in to CMA** together until the workspace job
 records approval. From then on the [Sandbox setup requirement](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
 omits `login_url` and disappears if the caller service is cleared. Signing in keeps the
-existing grant. If the required services change or the owner withdraws
-permission, the owner must review the list again to continue.
+existing grant. Until CMA accepts a creation request approved for named
+services, the owner must review the list again if the required services
+change or permission is withdrawn.
 
 If a connection required by CMA is unavailable, the chat card route
 returns HTTP 403 (`missing_access`) with `details.reason` set to
@@ -11060,7 +11061,7 @@ For body fields, [`expected`](chat/14-guild.md#workspace-setup-requests)
 lists the type, choices or limits from the operation's contract.
 
 Each entry takes an `operation`, the fields below and a `body` object that
-matches the corresponding Guild contract. Text, including external IDs, push
+matches the corresponding Workspaces contract. Text, including external IDs, push
 URLs and nested extension keys and values, must pass the
 [workspace text checks](chat/14-guild.md#workspace-setup-requests).
 Integers anywhere in the body, including nested extension values, must
@@ -11074,6 +11075,10 @@ so the review page can display them exactly.
 | `putConnection` | `workspace_id`, `runtime_id` |
 | `createDepartment` | `workspace_id` |
 | `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
+| `updateWorkspace` | `workspace_id`, `revision` for If-Match |
+| `createTrigger` | `workspace_id` |
+| `updateTrigger` | `workspace_id`, `trigger_id`, `revision` for If-Match |
+| `createAgent` | `workspace_id` |
 
 A connected app can instead submit **one specialist operation** with the
 person’s OAuth access token and `proxy`. Send the same key and optional
@@ -11134,9 +11139,113 @@ changing that result. NyxID withdraws a new share and reports
 `registration_refused` on refusal or after seven days without confirmation.
 Compatible work and questions wait for registration before resuming.
 
-The following delivery rules apply to the five setup operations in the
-table above. A list can update a department only once, even with different revisions.
-A repeat returns 400 at the later entry’s `requests[i].department_id`.
+#### Setup delivery rules
+
+Each update needs the current revision (1–9,007,199,254,740,991). Update
+each workspace, department or trigger only once per list. A repeat returns
+400 at the later `workspace_id`, `department_id` or `trigger_id`.
+
+The last four operations require [all serving replicas](SECURITY_ROLLOUT_READINESS.md)
+to support `assistant:workspace-requests-expanded-v1` and the workspace service
+to report a compatible contract version of at least 1.1.0. Otherwise a new
+submission returns 400 at the first such `requests[i].operation`.
+Workspace limits require contract 1.2.0 or later. On 1.1.0, an update
+can change only the coordinator. Limits return 400 at
+`requests[i].body.limits`. Lists with only the first five operations keep the
+same format and readiness checks.
+
+* `updateWorkspace` changes the coordinator, limits or both. Send the
+  agent ID in `coordinator` together with `coordinator_reads_all: true`,
+  or send `coordinator: null` to remove the coordinator. Only an
+  appointment accepts `coordinator_reads_all: true`. The only other field
+  is `limits`, a nonempty set of numeric ceilings or `period_seconds` from
+  `UpdateWorkspaceLimits`. Null limits are invalid.
+* `createTrigger` requires a name, a schedule source (five cron fields
+  and a known IANA time zone) and a work template. `updateTrigger`
+  changes one or more of `name`, `enabled`, `source` and `template`.
+  Both the current and replacement sources must be schedules. Starts
+  must be at least five minutes apart and have a future occurrence.
+  If either day field starts with `*`, both must match. Otherwise
+  either can match. Skipped times run at the end of the clock gap.
+  Repeated times run only at the first occurrence.
+  In a new or replacement template, a person or agent cannot review
+  their own assigned work (400 at the ID in `body.template.review`).
+  Leader review needs a department, either as the assignee or in
+  `department_id` (400 at `body.template.review.type`).
+  A replacement must keep or lower each stored limit and keep the same
+  required review. A review of type `none` imposes no requirement.
+  Omitted `on_failure` and `blocker_failed` stay in force. A department
+  assignment keeps an omitted role for the same department. Leader review
+  keeps an omitted role when the department and review type stay the same.
+  The review page blocks the whole list if any requirement is missing,
+  a limit rises or a required review changes. The app sends a corrected list.
+* `createAgent` registers an agent that signs in by itself. Supply a
+  single-line `key_id` for the person's own agent key and an `agent` whose
+  `owner` is exactly `{"type":"person","id":"<your user ID>"}`. Send
+  the key ID only. Reusing the same key in the same workspace returns
+  400 at the later `requests[i].body.key_id`. Different workspaces can
+  use the same key. Unknown fields and unsupported enum values are invalid.
+
+#### Example setup list
+
+The coordinator, every department leader and the agent that gets the
+scheduled work must already exist and be active before submission.
+An agent or department created in this list cannot be named elsewhere
+in it because its ID is not known yet. Replace the sample IDs and
+revision with the current ones. Keep or lower each ceiling and keep
+or lengthen the period. Compare against the default for an unset value.
+
+```json
+{
+  "requests": [
+    {
+      "operation": "updateWorkspace",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "revision": 3,
+      "body": {
+        "coordinator": "agt_00000000000000000000000000",
+        "coordinator_reads_all": true,
+        "limits": { "max_depth": 2, "max_runs_per_period": 100 }
+      }
+    },
+    {
+      "operation": "createDepartment",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "body": {
+        "name": "Research",
+        "external_id": "research",
+        "leader": { "type": "agent", "id": "agt_00000000000000000000000001" },
+        "routing": "leader"
+      }
+    },
+    {
+      "operation": "createDepartment",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "body": {
+        "name": "Editing",
+        "external_id": "editing",
+        "leader": { "type": "agent", "id": "agt_00000000000000000000000002" },
+        "routing": "open"
+      }
+    },
+    {
+      "operation": "createTrigger",
+      "workspace_id": "wsp_00000000000000000000000000",
+      "body": {
+        "name": "Daily report",
+        "source": { "type": "schedule", "cron": "0 9 * * *", "time_zone": "Asia/Singapore" },
+        "template": {
+          "title": "Report",
+          "goal": "Summarize the day",
+          "assignee": { "type": "agent", "id": "agt_00000000000000000000000000" }
+        }
+      }
+    }
+  ]
+}
+```
+
+#### Computer references and receipts
 
 Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
 It selects an earlier `createRuntime` with that external ID, otherwise
@@ -11176,6 +11285,17 @@ the next entry) or `outcome_unknown` (an entry in progress timed out).
 Previously sent entries keep their answers. Unstarted entries
 stay `not_sent`. Poll the same ID while sending, including during retries.
 
+A lost answer or 401 retries at the ordinary interval. For 429, 5xx or
+`idempotency_in_flight`, delivery also respects the reported `Retry-After`.
+A definite refusal stops delivery. An unfamiliar 4xx code other than a
+401 or 429 is stored as `unknown`. The workspace service compares each proposed
+limit with its stored value or the default when unset. A first ceiling
+above the default and a shorter `period_seconds` both count as raises.
+NyxID checks the input range and shows the comparison. The service
+decides at delivery. Raising or removing a limit returns 403
+`person_required` for the entire update, including any coordinator change
+in it. The list fails with `request_refused`.
+
 ### Review and decision
 
 The signed-in owner opens `/assistant/workspace-requests/{id}`.
@@ -11191,8 +11311,45 @@ Only a first-party human session can use these private, uncached routes.
   `missing` means the owner has no such runtime. If the lookup itself
   fails, `runtime` is absent.
   Department updates include `current_revision` and `department_name`.
-  If a target cannot be read safely, the entry lists its kind in
-  `unreadable` (`workspace`, `runtime` or `department`, omitted when empty).
+  Workspace updates include `current_revision`, the proposed
+  `coordinator_name` and, when present, `current_coordinator` and
+  `current_coordinator_name`. For each proposed limit, `current_limits`
+  gives the stored value or contract default. `default_limits` lists
+  the keys that used defaults.
+  Schedule templates include `assignee_name`, `reviewer_name` and
+  `department_name` beside the body when applicable. Updates include `trigger_name`,
+  `current_revision` and `current` with the existing enabled state, source,
+  full template, resolved names, `originator`, `originator_name` and any
+  `switched_off` reason. `has_coordinator` reflects the coordinator after
+  the whole list, while `current.has_coordinator` describes the workspace
+  before the changes. A replacement that drops a stored limit or required
+  review lists each missing field in `missing_template_fields` as
+  `limits.<key>` or `review`. Each increase appears in `raised_template_limits`
+  with its `key`, `before` and `after` values. A change to a different
+  required review sets `template_review_changed` to true. Each of these
+  findings blocks approval and leaves the list without a digest.
+  The digest covers the stored template, including fields the client
+  does not recognize. For enabled schedules, `next_start`
+  is recalculated in UTC after the digest. A restart that could leave
+  another stop in force has no predicted start. After delivery,
+  `delivered_enabled` is present only if the service confirms the state.
+  A workspace limit refusal sets `limit_refused` on the refused entry.
+  A schedule refusal with `person_required` sets `schedule_refused` to true.
+  Agent creation includes `key_name`.
+  `inactive` names each destination that blocks approval. Reasons include
+  `archived`, `paused` and `left`, plus `workspace_archived` for an archived
+  workspace and `will_archive` for a department the list archives in any
+  position. Restoring an archived department with `state: "active"`
+  makes it available to later schedules in that workspace only.
+  A new or replacement template needs available targets. Choosing an
+  agent with `takes_work: false` for work or review adds `takes_no_work`.
+  Keeping the same agent in the same role does not trigger this check.
+  Switching a schedule on without replacing its template checks the stored
+  targets. Switching it off, renaming it or changing only the time does
+  not require those targets. The schedule owner must still be a member.
+  If a required target cannot be read safely, the entry lists its kind in
+  `unreadable` (`workspace`, `runtime`, `department`, `agent`, `member`,
+  `trigger` or `key`, omitted when empty).
   Names are read with the owner's own sign-in. A workspace
   administrator can use another member's private computer by its ID here only
   if it is already connected to a workspace they belong to.
@@ -11203,9 +11360,10 @@ Only a first-party human session can use these private, uncached routes.
   returns the same review shape. One decision covers the whole list.
   NyxID schedules delivery immediately after storing approval. Poll the
   result route for completion.
-  Approve requires a digest and a fresh resolution of every target under
-  the owner’s sign-in. A name change invalidates the digest. A verified
-  department revision mismatch at review or approval ends the request as
+  Approve requires a digest and a fresh resolution of every required target under
+  the owner’s sign-in. Changes to names or current values invalidate the
+  digest. A verified workspace, trigger or department revision mismatch
+  at review or approval ends the request as
   `failed` with `revision_changed`. Unknown and other owners’ IDs return 404.
 
 For a specialist operation the same owner routes show the current and

@@ -3,6 +3,7 @@ import { appI18n } from "@/i18n";
 import {
   agentHandle,
   agentTitle,
+  assignmentLabels,
   channelChatTitle,
   splitChannelThreads,
   describeChannelBot,
@@ -508,4 +509,13 @@ it.each([
 ])("translates the agent setup event in %s", async (language, expected) => {
   await appI18n.changeLanguage(language);
   expect(describeEventNotice("Follow agent setup in the workspace.").summary).toBe(expected);
+});
+
+it.each([
+  ["en", "The owner, department members and people who own an agent in the same department"],
+  ["zh-CN", "所有者、部门成员和在同一部门拥有智能体的人"],
+  ["zh-TW", "擁有者、部門成員和在同一部門擁有代理程式的人"],
+] as const)("names everyone who can assign department work in %s", async (language, label) => {
+  await appI18n.changeLanguage(language);
+  expect(assignmentLabels().department).toBe(label);
 });

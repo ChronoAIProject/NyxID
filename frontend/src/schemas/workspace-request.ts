@@ -9,7 +9,8 @@ const runtime = z.discriminatedUnion("source", [
 ]);
 
 const entry = z.strictObject({
-  operation: z.enum(["createRuntime", "rotateRuntimeSecret", "putConnection", "createDepartment", "updateDepartment"]),
+  operation: z.enum(["createRuntime", "rotateRuntimeSecret", "putConnection", "createDepartment", "updateDepartment",
+    "updateWorkspace", "createTrigger", "updateTrigger", "createAgent"]),
   workspace_id: z.string().optional(),
   workspace_name: z.string().optional(),
   runtime_id: z.union([z.string(), z.strictObject({ external_id: z.string() })]).optional(),
@@ -19,7 +20,42 @@ const entry = z.strictObject({
   department_name: z.string().optional(),
   revision: z.number().int().positive().optional(),
   current_revision: z.number().int().positive().optional(),
-  unreadable: z.array(z.enum(["workspace", "runtime", "department"])).max(3).optional(),
+  coordinator_name: z.string().optional(),
+  current_coordinator: z.string().optional(),
+  current_coordinator_name: z.string().optional(),
+  current_limits: z.record(z.string(), z.number().int()).optional(),
+  default_limits: z.array(z.string()).optional(),
+  trigger_id: z.string().optional(),
+  trigger_name: z.string().optional(),
+  assignee_name: z.string().optional(),
+  next_start: z.iso.datetime().optional(),
+  has_coordinator: z.boolean().optional(),
+  delivered_enabled: z.boolean().optional(),
+  reviewer_name: z.string().optional(),
+  inactive: z.array(z.strictObject({
+    name: z.string(), reason: z.enum(["archived", "left", "paused", "takes_no_work", "will_archive", "workspace_archived"]),
+  })).optional(),
+  missing_template_fields: z.array(z.union([z.literal("review"), z.string().startsWith("limits.")])).min(1).optional(),
+  raised_template_limits: z.array(z.strictObject({
+    key: z.string().min(1), before: z.number().int().nonnegative(), after: z.number().int().nonnegative(),
+  })).min(1).optional(),
+  template_review_changed: z.literal(true).optional(),
+  limit_refused: z.literal(true).optional(),
+  schedule_refused: z.literal(true).optional(),
+  current: z.strictObject({
+    enabled: z.boolean(),
+    originator: z.string().optional(),
+    originator_name: z.string().optional(),
+    switched_off: z.string().optional(),
+    has_coordinator: z.boolean().optional(),
+    reviewer_name: z.string().optional(),
+    source: z.record(z.string(), z.unknown()),
+    template: z.record(z.string(), z.unknown()),
+    assignee_name: z.string().optional(),
+    department_name: z.string().optional(),
+  }).optional(),
+  key_name: z.string().optional(),
+  unreadable: z.array(z.enum(["workspace", "runtime", "department", "agent", "trigger", "key", "member"])).max(7).optional(),
   body: z.record(z.string(), z.unknown()),
   status: z.enum(["not_sent", "in_progress", "sent", "refused", "outcome_unknown"]),
 });
@@ -55,6 +91,10 @@ const sharing = z.discriminatedUnion("operation", [
 ]);
 export type SpecialistRequest = z.infer<typeof sharing>;
 export type SetupEntry = z.infer<typeof entry>;
+
+export function hasTemplateProblem(entry: SetupEntry) {
+  return !!(entry.missing_template_fields || entry.raised_template_limits || entry.template_review_changed);
+}
 
 export function isSpecialistRequest(item: SpecialistRequest | SetupEntry): item is SpecialistRequest {
   return item.operation === "shareSpecialist" || item.operation === "changeSpecialistTools";
