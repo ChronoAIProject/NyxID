@@ -1191,7 +1191,9 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
     // A row without its fields cannot be read, which looks like any other failed read.
     let break_row = async |collection: &str, id: &str| {
         let rows = db.collection::<bson::Document>(collection);
-        rows.insert_one(doc! {"_id": id}).await.unwrap();
+        rows.insert_one(doc! {"_id": id, "client_id": &f.client})
+            .await
+            .unwrap();
     };
 
     let person = f.oauth_token(&f.client, &f.grant().await);

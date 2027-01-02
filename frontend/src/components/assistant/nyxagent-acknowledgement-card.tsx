@@ -263,7 +263,9 @@ export function NyxAgentAcknowledgementCard({
       <RequestDetails row={acknowledgement} />
       {creation && <div className="my-3">
         {access.consent ? <CmaConsentTerms consent={access.consent} t={translateUi} /> : access.failed ? <div role="alert">
-          <p>{translateUi("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
+          <p className="[overflow-wrap:anywhere]">{access.missing
+            ? translateUi("CMA needs the {{service}} connection. Check it in Services, then refresh.", { service: access.missing })
+            : translateUi("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
           <AssistantButton variant="quiet" onClick={access.refresh}>{translateUi("Refresh")}</AssistantButton>
         </div> : <p role="status">{translateUi("Loading…")}</p>}
       </div>}

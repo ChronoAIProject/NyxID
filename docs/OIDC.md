@@ -484,7 +484,8 @@ bound the session or revalidation interval to the acceptable delay.
 ### Caller binding settings
 
 Only a platform admin in a first-party session can [configure caller bindings](API.md#patch-apiv1adminoauth-clientsclient_id)
-for an active confidential app with a secret. Select one active catalog service
+for an active confidential app with a secret. For a disabled app the admin
+can only clear its service. Select one active catalog service
 by ID in `caller_service_id`. It identifies the service whose callers the app
 acts for. Only one active app can name a given service. Saving the setting
 or reactivating the app checks this in the same transaction. An absent or
@@ -634,6 +635,14 @@ redirects to the app or issues an authorization code or token.
 consent. Review and withdrawal are available under **Access & Authorizations**
 at `/settings/consents`. The app keeps this permission after creation,
 including a failed creation, until withdrawal or expiry.
+
+Whenever a [CMA creation](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
+waits for the person's access, even if only the CMA sign-in expired, the
+owner can approve the displayed connections in NyxID or sign in to CMA
+again. The form, card and Sandboxes page show both choices together.
+Signing in preserves the existing grant. If the required services changed
+or the owner withdrew permission, the owner must review the list again
+before creation can continue.
 
 ### Receiving access after approval
 

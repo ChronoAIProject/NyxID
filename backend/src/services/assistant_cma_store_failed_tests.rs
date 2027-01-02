@@ -324,6 +324,14 @@ async fn chat_creation_returns_a_trusted_review_and_reuses_the_released_request(
         if covered {
             f.config.cma_creation_outcome_epoch = Some("e".repeat(32));
         }
+        f.db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&f.catalog.id},
+                doc! {"$set":{"identity_include_principal":true}},
+            )
+            .await
+            .unwrap();
+        f.target.service.identity_include_principal = true;
         f.db.collection::<bson::Document>(crate::models::oauth_client::COLLECTION_NAME)
             .insert_one(doc!{"_id":"app","is_active":true,"caller_service_id":&f.catalog.id,"client_key_renewal_enabled":true}).await.unwrap();
         Mock::given(method("GET"))

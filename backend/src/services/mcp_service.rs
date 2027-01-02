@@ -6283,7 +6283,9 @@ enum ToolResponseBodyError {
 #[derive(Debug)]
 enum ToolResponseOrigin {
     Downstream,
-    CmaConsent { no_operation: bool },
+    CmaConsent {
+        refused_submission: Option<(String, String)>,
+    },
     PublicationReceipt,
     PublicationUnconfirmed,
     LarkRefusal,
@@ -6382,11 +6384,13 @@ impl ToolResponse {
         self.body_error == Some(ToolResponseBodyError::MalformedUtf8)
     }
 
-    pub(crate) fn cma_wait_without_operation(&self) -> bool {
-        matches!(
-            self.origin,
-            ToolResponseOrigin::CmaConsent { no_operation: true }
-        )
+    pub(crate) fn refused_cma_binding(&self, watch: &str) -> Option<&str> {
+        match &self.origin {
+            ToolResponseOrigin::CmaConsent {
+                refused_submission: Some((id, binding)),
+            } if id == watch => Some(binding),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_policy_refusal(&self) -> bool {
@@ -7425,6 +7429,7 @@ async fn execute_tool_resolved_inner(
         None
     };
     let mut assistant_admission = None;
+    let mut submission_binding = None;
     let mut funded_action = None;
     let mut assistant_auto = None;
     let facts = prepared.action_facts();
@@ -7615,7 +7620,8 @@ async fn execute_tool_resolved_inner(
         if let Some(mut admission) = decision.admission {
             admission.bind_supervisor(supervisor_permit);
             if let Some(watch) = prepared.async_submission.as_deref() {
-                admission.bind_async_submission(db, watch, &target).await?;
+                submission_binding =
+                    Some(admission.bind_async_submission(db, watch, &target).await?);
             }
             admission
                 .materialize_http(
@@ -9050,7 +9056,12 @@ async fn execute_tool_resolved_inner(
             }
         }
         if let Some(advice) = consent_advice {
-            response.origin = ToolResponseOrigin::CmaConsent { no_operation: advice.no_operation };
+            let refused_submission = if advice.no_operation {
+                async_submission.zip(submission_binding)
+            } else {
+                None
+            };
+            response.origin = ToolResponseOrigin::CmaConsent { refused_submission };
             response.text = advice.text;
         } else if response.body_error.is_none() {
             if let Some(receipt) = super::cma_operation::agent_lifecycle_receipt(

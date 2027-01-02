@@ -7999,7 +7999,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
-| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Only one active app may name each service. Selecting a service requires all five client scopes (`openid profile email roles proxy`). Removing any later stops exchanges with `exchange_not_allowed`. Defaults to off. An empty string disables new exchanges. Clearing or replacing the service permanently ends existing caller bindings. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and an active confidential client with a secret. All serving replicas must support activation. NyxID audits each change. |
+| `caller_service_id` | string | Active catalog service ID whose callers this app acts for. Only one active app may name each service. Selecting a service requires all five client scopes (`openid profile email roles proxy`). Removing any later stops exchanges with `exchange_not_allowed`. Defaults to off. An empty string disables new exchanges. Clearing or replacing the service permanently ends existing caller bindings. Both [caller binding settings](OIDC.md#caller-binding-settings) require a platform admin in a first-party session and a confidential client with a secret. For a disabled app the only permitted caller setting change is clearing the service. All serving replicas must support activation. NyxID audits each change. |
 | `binding_idle_days` | integer | Idle limit since the last exchange, 1–90 days inclusive. Defaults to 7. |
 | `client_key_renewal_enabled` | boolean | Allows [client keys](OIDC.md#client-keys). Off by default. Only a platform admin in a first-party session can change this setting. The client must be confidential and have a secret. Enabling requires support on all serving replicas. NyxID audits each change. Turning it off stops creation, renewal and explicit confirmation immediately. Ordinary use and ending a key still work. |
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
@@ -10581,6 +10581,16 @@ These POST routes under `/api/v1/assistant/nyxagent` require the owner's
 browser session and trusted Origin. Preparation returns the same fields as
 [app consent](#post-apiv1usersmeapp-consentprepare). All required services are fixed and preselected. Keep the review in memory.
 A changed selection or expired proof requires a fresh review.
+
+When creation waits for the owner's access, including an expired CMA sign-in,
+show the approval and **Sign in to CMA** together. Signing in keeps the
+existing grant. If the required services change or the owner withdraws
+permission, the owner must review the list again to continue.
+
+If a connection required by CMA is unavailable, the chat card route
+returns HTTP 403 (`missing_access`) with `details.reason` set to
+`cma_connection_required`. The card shows the name from CMA's quota in
+`details.target`. Check the connection in Services and refresh the review.
 
 | Route | Prepare | Allow |
 | --- | --- | --- |

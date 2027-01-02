@@ -1,6 +1,7 @@
 import { ServiceReplacementNotice } from "@/components/shared/service-replacement-notice";
 import { Button } from "@/components/ui/button";
 import { useEffect, useState } from "react";
+import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
 import { z } from "zod";
@@ -57,10 +58,15 @@ export function useCmaReview(conversation?: string, card?: string) {
   return useApproval(endpoint);
 }
 
+const missingConnection = z.object({
+  reason: z.literal("cma_connection_required"),
+  target: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+});
+
 function useApproval(endpoint?: string, generation?: number) {
   const owner = useAuthStore(state => state.user?.id);
   const [attempt, retry] = useState(0);
-  const [result, setResult] = useState<{ key: string; consent?: z.infer<typeof cmaConsent> }>();
+  const [result, setResult] = useState<{ key: string; consent?: Consent; missing?: string }>();
   const key = JSON.stringify([owner, endpoint, generation, attempt]);
   useEffect(() => {
     if (!owner || !endpoint) return;
@@ -68,13 +74,18 @@ function useApproval(endpoint?: string, generation?: number) {
     void assistantJson(endpoint, { method: "POST", body: { generation }, signal: abort.signal, reportErrors: false })
       .then(value => {
         if (!abort.signal.aborted) setResult({ key, consent: cmaConsent.parse(value) });
-      }).catch(() => {
-        if (!abort.signal.aborted) setResult({ key });
+      }).catch((error: unknown) => {
+        if (abort.signal.aborted) return;
+        const details = error instanceof ApiError && error.status === 403
+          && error.errorResponse.error === "missing_access"
+          ? missingConnection.safeParse(error.errorResponse.details) : undefined;
+        setResult({ key, missing: details?.data?.target });
       });
     return () => abort.abort();
   }, [key, owner, endpoint, generation]);
   return {
     consent: key === result?.key ? result.consent : undefined,
+    missing: key === result?.key ? result.missing : undefined,
     failed: !endpoint || !owner || (key === result?.key && !result.consent),
     refresh: () => retry(n => n + 1),
   };

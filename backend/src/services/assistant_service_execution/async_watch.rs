@@ -468,7 +468,7 @@ impl Admission {
         db: &Database,
         watch: &str,
         target: &crate::services::proxy_service::ProxyTarget,
-    ) -> AppResult<()> {
+    ) -> AppResult<String> {
         let shared = self.shared_execution()?;
         if let Some(binding) = &shared {
             crate::services::shared_agent_transport::revalidate_permission_submission(
@@ -540,6 +540,6 @@ impl Admission {
         if updated.matched_count != 1 {
             return Err(denied());
         }
-        Ok(())
+        Ok(self.binding.clone())
     }
 }

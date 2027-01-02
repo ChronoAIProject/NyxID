@@ -101,6 +101,7 @@
   "CMA continues automatically after you sign in.": "登入後，CMA 將自動繼續。",
   "CMA couldn’t start this agent. It wasn’t linked to this workspace.": "CMA 無法啟動此代理程式。它並未連結到此工作區。",
   "CMA declined the request. Check your account in CMA.": "CMA 拒絕了請求。請在 CMA 中檢查你的帳戶。",
+  "CMA needs the {{service}} connection. Check it in Services, then refresh.": "CMA 需要使用 {{service}} 連線。請在「服務」中檢查此連線，然後重新整理。",
   "CMA reported an agent. Linking stopped.": "CMA 已傳回代理程式資訊。已停止連結。",
   "Cannot take work yet": "暫時無法接收任務",
   "Capabilities unspecified": "未指定功能",

@@ -530,6 +530,9 @@ owner, conversation and credential before issuing the card. A background task, s
 thread cannot offer this grant. Bind the card to the deployment, connection,
 method, path and body digest, including the requested parent. Use the same
 [quota and connection checks](14-guild.md#personal-cma-agents) as the form.
+If a required connection is unavailable, NyxBot or the card names it
+using the current quota and directs the owner to Services. The owner can
+refresh the review after connecting the service.
 The owner can [approve in the browser](../API.md#cma-creation-consent) after
 the originating turn ends. The single-use action and explicit consent commit
 together. An ordinary reply, voice decision or automatic approval cannot
@@ -710,8 +713,10 @@ that no Sandbox exists. Hold the place until confirmed and report
 `cma_sandbox_slot_held` on the job and choice.
 A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
 
-With caller bindings enabled the owner list, detail and waiting chat card
-show [Allow](../API.md#cma-creation-consent) for the exact credential wait.
+With caller bindings and key renewal enabled, every wait for the person's
+access offers two ways forward, even when only the CMA sign-in has expired.
+The Sandboxes page, chat card and workspace form show
+[Allow](../API.md#cma-creation-consent) above **Sign in to CMA**.
 The setup requirement has `kind: "cma_consent"`, `sandbox_id`, `generation` and `login_url`.
 The review checks the held reservation, creation journal, operation and
 deployment, then uses the current quota list. For an unrestricted grant,
@@ -720,12 +725,14 @@ all services with the displayed list. Approval grants access only.
 Show the required connections, five permissions, duration and replacement
 effects before approval. Below the approval, keep the verified **Sign in
 to CMA** link. For an unrestricted grant, add “Or sign in to CMA again and
-keep access to all services.” Signing in alone continues the same creation
-without changing the NyxID grant. The workspace form uses the same order
-until it records approval and then hides the sign-in link.
-Only an access wait shows both options. NyxBot sends one notice for that
-wait. Polling and timeout rules stay in force.
-As on the creation card, approval
+keep access to all services.” Signing in alone preserves the NyxID grant
+and continues the same creation if the required services and permission
+are unchanged. If the list changes or the owner withdraws permission in
+the meantime, signing in alone cannot resume creation. The owner reviews
+the current list again. NyxBot sends one notice for the wait. Polling and
+timeout rules stay in force.
+The workspace form uses the same order until it records approval and then
+hides the sign-in link. As on the creation card, approval
 [asks the app to pick up access](../OIDC.md#receiving-access-after-approval)
 in the same request. The browser receives no delivery URL.
 

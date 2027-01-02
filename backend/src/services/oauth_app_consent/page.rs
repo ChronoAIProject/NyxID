@@ -30,7 +30,10 @@ pub(crate) async fn prepare(
     {
         return Err(AppError::ValidationError("Select up to 40 services".into()));
     }
-    let ids = cma::resolve_connections(&state.db, &browser.user.to_string(), names).await?;
+    let ids = match cma::resolve_connections(&state.db, &browser.user.to_string(), names).await? {
+        cma::Connections::Ready(ids) => Some(ids),
+        cma::Connections::Unavailable(_) => None,
+    };
     // Check the browser and registration even when resolution failed.
     let selection = read_selection(
         state,

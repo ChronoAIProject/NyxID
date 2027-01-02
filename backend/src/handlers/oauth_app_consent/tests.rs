@@ -177,7 +177,10 @@ async fn simultaneous_allow_records_one_grant_and_one_activity_without_code_or_r
     assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
     let grant = f.grant().await.unwrap();
     assert!(!grant.allow_all_services);
-    assert_eq!(grant.allowed_service_ids, Some(vec![f.service.clone()]));
+    assert_eq!(
+        grant.allowed_service_ids.as_deref(),
+        Some(std::slice::from_ref(&f.service))
+    );
     assert_eq!(grant.scopes, "email openid profile proxy roles");
     assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);
     assert_eq!(f.grant().await.unwrap().write_version, grant.write_version);
@@ -424,7 +427,10 @@ async fn replacement_adds_missing_scopes_keeps_expiry_and_replays_only_its_own_w
     assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
     let after = f.grant().await.unwrap();
     assert!(!after.allow_all_services);
-    assert_eq!(after.allowed_service_ids, Some(vec![f.service.clone()]));
+    assert_eq!(
+        after.allowed_service_ids.as_deref(),
+        Some(std::slice::from_ref(&f.service))
+    );
     assert_eq!(after.id, before.id);
     assert_ne!(after.revision, before.revision);
     assert_eq!(
@@ -736,7 +742,7 @@ async fn one_active_app_per_caller_service_including_concurrent_saves_and_reacti
             .is_active
     );
     admin_update_client(db, other, service("")).await.unwrap();
-    admin_update_client(
+    let active = admin_update_client(
         db,
         first,
         AdminUpdateClient {
@@ -746,5 +752,43 @@ async fn one_active_app_per_caller_service_including_concurrent_saves_and_reacti
     )
     .await
     .unwrap();
+    assert_eq!(active.caller_service_id.as_deref(), Some(id.as_str()));
+
+    admin_update_client(
+        db,
+        first,
+        AdminUpdateClient {
+            is_active: Some(false),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(admin_update_client(db, first, service(&id)).await.is_err());
+    let mut with_idle = service("");
+    with_idle.settings.as_mut().unwrap().binding_idle_days = Some(7);
+    assert!(admin_update_client(db, first, with_idle).await.is_err());
+    admin_update_client(db, other, service(&id)).await.unwrap();
+    let cleared = admin_update_client(db, first, service("")).await.unwrap();
+    assert!(!cleared.is_active && cleared.caller_service_id.is_none());
+    assert_eq!(
+        oauth_client_service::get_client(db, other)
+            .await
+            .unwrap()
+            .caller_service_id
+            .as_deref(),
+        Some(id.as_str())
+    );
+    let enabled = admin_update_client(
+        db,
+        first,
+        AdminUpdateClient {
+            is_active: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(enabled.is_active && enabled.caller_service_id.is_none());
     db.drop().await.unwrap();
 }

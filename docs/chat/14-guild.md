@@ -806,9 +806,10 @@ CMA catalog service, **Create and link agent** first checks for a live grant
 covering all services for this owner and app. In that case, creation uses
 CMA's existing sign-in without a consent review, grant change or job stamp.
 A synchronous `409 consent_required` with no resource or operation ID pauses
-submission. The owner reviews the named connections and presses **Allow only
-these** to [replace the grant](../OIDC.md#app-consent-inside-nyxid) and
-resume the same job with the same key and request body.
+submission. The owner can press **Allow only these** to
+[replace the grant](../OIDC.md#app-consent-inside-nyxid) or sign in to CMA
+again to keep access to all services. Both paths use the same job, key and
+request body.
 
 Otherwise creation grants the registered app access to the displayed
 connections. Exactly one active client must match.
@@ -830,10 +831,12 @@ send no such request. Before submitting, recheck the mapping and live consent. F
 grant or credential wait, show **Allow** in NyxID using the same requirements.
 The [waiting decision](../API.md#cma-creation-consent) keeps the parent, job,
 deadline, operation and creation key. Continue polling accepted operations.
-Until approval is recorded, keep the
-[sign-in link](12-cma-sessions.md#sandbox-creation-refusals) below
-the access decision. Signing in alone preserves the grant. With caller
-bindings or key renewal off, only the sign-in link remains for these jobs.
+Show the [sign-in link](12-cma-sessions.md#owner-approval-for-cma-creation)
+below the access decision on every such wait, including an expired CMA
+sign-in, until approval is recorded. Signing in preserves the grant. If the required list changed or
+permission was withdrawn, the owner must review the list again before
+creation can continue. With caller bindings or key renewal off, only the
+sign-in link remains for these jobs.
 Once approval is recorded, hide the sign-in link even if the setting changes.
 
 The existing leased job uses a distinct `cma_create` pointer. It seals the

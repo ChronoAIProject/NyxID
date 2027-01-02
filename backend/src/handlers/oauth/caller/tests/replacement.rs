@@ -307,7 +307,10 @@ async fn replacement_keeps_the_apps_existing_key_and_its_original_service() {
         .unwrap();
     assert_eq!(after.id, before.id);
     assert!(!after.allow_all_services);
-    assert_eq!(after.allowed_service_ids, vec![t.f.service.clone()]);
+    assert_eq!(
+        after.allowed_service_ids,
+        std::slice::from_ref(&t.f.service)
+    );
     assert!(!after.allowed_service_ids.contains(&next));
     key_service::delete_api_key(&t.f.db, &t.f.user, &after.id)
         .await

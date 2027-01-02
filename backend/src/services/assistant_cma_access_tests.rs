@@ -691,6 +691,13 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
     .await;
     assert_eq!(view["services"][0]["id"], model);
     let proof = view["review"].as_str().unwrap();
+    *services.lock().unwrap() = json!(["model", "storage"]);
+    let Err(missing) = card::prepare_card(&f.state, browser, &f.row.id, id).await else {
+        panic!("the review needs every connection");
+    };
+    let details = missing.response_body().details.unwrap();
+    assert_eq!(details["reason"], "cma_connection_required");
+    assert_eq!(details["target"], "storage");
     *services.lock().unwrap() = json!(["model", "tools"]);
     assert!(
         Box::pin(card::allow_card(
@@ -777,6 +784,35 @@ async fn creation_card_sends_access_only_on_browser_approval_of_the_current_serv
         .await
         .unwrap()
         .is_none()
+    );
+    *services.lock().unwrap() = json!(["model", "storage"]);
+    let decision = execution::check_mcp(
+        db,
+        &f.state.node_ws_manager,
+        &f.chat,
+        &connection,
+        &f.owner,
+        &op,
+        acks::ActionFacts::of(acks::OwnerActionClass::Change),
+        None,
+        "Create Agent",
+        &target,
+        None,
+        false,
+        &Default::default(),
+        (&f.state.jwt_keys, &f.state.config),
+    )
+    .await
+    .unwrap();
+    assert!(decision.admission.is_none());
+    let details = decision.refusal.unwrap();
+    assert_eq!(details["reason"], "cma_connection_required");
+    assert_eq!(details["target"], "storage");
+    assert!(
+        details["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("storage")
     );
     assert_eq!(
         server

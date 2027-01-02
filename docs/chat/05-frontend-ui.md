@@ -548,9 +548,11 @@ The earlier sign-in ends. Existing app keys keep their services and can
 be revoked under Agent Keys. Mention Machine access only if it ends.
 Show the five permissions, the app grant's duration even if creation fails,
 and the **Access & Authorizations** destination at `/settings/consents`. Use the
-card language for the full explanation. During an access wait, keep the verified sign-in
-link below the review until approval is recorded. For all-services access explain
-that signing in again preserves it.
+card language for the full explanation. Whenever creation waits for the
+owner's access, including an expired CMA sign-in, show the verified sign-in
+link below the review until approval is recorded. Signing in preserves
+all-services access. A changed service list or withdrawn permission
+requires another review to continue.
 Only an open page repeats the
 [access request](../API.md#post-apiv1usersmeapp-consentretry).
 A retry never repeats an approval or creation. A missed reply leaves
