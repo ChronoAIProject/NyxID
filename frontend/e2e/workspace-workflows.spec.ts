@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { join } from "node:path";
 
 const workspace = "wsp_00000000000000000000000000";
-async function open(page: Page, theme: string, language = "en", target?: string, scenario?: "published" | "text" | "choices" | "prepared") {
+async function open(page: Page, theme: string, language = "en", target?: string, scenario?: "reviewed" | "published" | "text" | "choices" | "prepared") {
   if (!target) await page.route(/^https?:\/\/(?!localhost:)/, route => route.abort());
   if (!target) await page.route("**/api/v1/assistant/nyxagent/**", route => route.fulfill({ json: null }));
   if (!target) await page.addInitScript(({ theme, language }) => {
@@ -25,6 +25,33 @@ async function open(page: Page, theme: string, language = "en", target?: string,
     }
     const { contracts, library, versions, people, runs } = data;
     const decision = runs[0]!.graph.nodes.at(-1)!;
+    const stopped = runs[3]!;
+    if (scenario === "reviewed") {
+      const source = "/src/test/fixtures/workflow-library.ts";
+      const { harness, reviewedHarness } = await import(source) as typeof import("../src/test/fixtures/workflow-library");
+      library.splice(0, 1, harness, reviewedHarness);
+      const workflow = contracts[1]!;
+      const runner = people[4]!;
+      runner.supports = ["commands", "expected_values", "check_reports"];
+      runner.capabilities = reviewedHarness.version.outline.commands.map(c => "command:" + c);
+      workflow.approved_version = 1;
+      versions[1] = { ...reviewedHarness.version, contract_id: workflow.id, approval: {
+        ...versions[0]!.approval!, hash: reviewedHarness.version.hash, checks: { test: runner.id },
+      } };
+      const plan = reviewedHarness.version.outline.steps.find(s => s.number === 17)!;
+      Object.assign(decision, { name: plan.name, options: plan.options, role: plan.role, ordered_in: 16, step: 17, subject: { of: "1" } });
+      const active = runs[0]!;
+      active.graph.nodes.unshift({ id: "failed", name: "Test", number: 24, wave: 1, kind: "check",
+        state: "done", outcome: "failed", subject: { of: "1" } });
+      for (const current of [stopped, active]) {
+        current.graph.contract = { ...reviewedHarness.version.examples[0]!.graph.contract, id: workflow.id };
+        current.info.contract_id = workflow.id;
+        current.info.hash = current.graph.contract.hash;
+      }
+      stopped.info.state = stopped.graph.run!.state = "stopped";
+      stopped.info.ended = { reason: "work_limit", limit: "depth", detail: "Review the remaining work." };
+      stopped.graph.nodes[0]!.evidence = { kind: "work", values: { link: "https://github.com/sample/project/pull/2" } };
+    }
     contracts[0]!.newest_version = 2;
     versions.push({ ...versions[0]!, number: 2, approval: undefined, examples: [] });
     let added = scenario === "prepared";
@@ -83,7 +110,7 @@ async function open(page: Page, theme: string, language = "en", target?: string,
           "On weekends, enter through the courtyard. The reading room is on the ground floor, just past the information desk.\n\n" +
           "You can use the open tables without a reservation. For group study, book a room before your visit.\n\n";
         const end = "\n\nEnd of review.";
-        const text = start.padEnd(16_000 - end.length, "The guide lists the facilities on each floor and explains how to reserve a room.\n\n") + end;
+        const text = scenario === "reviewed" ? "First line\nSecond line" : start.padEnd(16_000 - end.length, "The guide lists the facilities on each floor and explains how to reserve a room.\n\n") + end;
         if (url.searchParams.get("view") === "item") return Response.json({
           id: decision.work_item_id, key: decision.key, status: "waiting", title: decision.name, goal: text,
           step: { run_item_id: runs[0]!.info.work_item_id, number: decision.number, kind: decision.kind, name: decision.name },
@@ -106,6 +133,12 @@ async function open(page: Page, theme: string, language = "en", target?: string,
         case "contract_verification": return Response.json(current!.verification);
         case "waits": return listing([{ item: decision.work_item_id, id: decision.ask_id, kind: "question", to: decision.who }]);
         case "item": return Response.json({ id: current!.info.work_item_id, title: current!.title,
+          ...(scenario === "reviewed" && current === stopped && {
+            contract: { ...stopped.info, head: stopped.info.head.number },
+            result: { summary: "Stopped", open_points: [{ step: "Check repository rules", reason: "Failed",
+              report: "Check the documentation.\\nThe summary needs revision.", commit: "a".repeat(40) }],
+              merges: [{ step: "Merge", commit: "b".repeat(40) }] },
+          }),
           key: "EX-1", goal: current!.title, status: "working", holds: [], blocked_by: [], acceptance_criteria: [] });
         case "work": return listing(runs.map(({ info, title }, i) => ({ id: info.work_item_id, key: "EX-" + i, title,
           goal: title, status: "waiting", contract: { ...info, head: info.head.number }, holds: [], blocked_by: [], acceptance_criteria: [] })));
@@ -126,7 +159,7 @@ async function open(page: Page, theme: string, language = "en", target?: string,
             ...agents[1]!, id: "agt_" + String(i + 10).padStart(26, "0"), name: "Assistant " + i,
           }));
           return url.searchParams.has("cursor") ? listing([agents[2], { ...agents[2], id: "agt_00000000000000000000000005" }]) :
-            Response.json({ items: [...agents.filter(p => !p.supports), ...extra], next_cursor: "checks" });
+            Response.json({ items: [...agents.filter(p => !p.supports?.includes("commands")), ...extra], next_cursor: "checks" });
         }
         case "mine": return Response.json({ workspaces: [place], organizations: {}, can_create_for: [] });
         case "workspace": return Response.json(place);
@@ -277,7 +310,7 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     await expect(map.getByRole("button", { name: /10\. .*Done/ })).toBeInViewport({ ratio: 0.99 });
     await capture("version");
     await page.getByRole("button", { name: /Waiting for merge approval/ }).click();
-    const question = map.getByRole("button", { name: /Merge this change.*Waiting for a person.*Continues with .*Yes/ });
+    const question = map.getByRole("button", { name: /Merge this change.*Waiting for a person/ });
     await expect(question).toBeVisible();
     await expect(page.getByText(/6 orders · 1 awaiting an answer · limit 39/)).toBeVisible();
     await page.getByRole("button", { name: "Fit", exact: true }).click();
@@ -368,7 +401,7 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
     await expect(page).toHaveURL(/run=wrk_/);
     await expect(page.getByRole("heading", { name: "Reading room guide" })).toBeVisible();
     await screen("run");
-    await expect(button(/Decide.*Continues with .*Approve/)).toHaveClass(/border-ask/);
+    await expect(button(/Decide/)).toHaveClass(/border-ask/);
     await button(/Review the draft.*Superseded/).press("Enter");
     await expect(page.getByText("Add the opening hours.")).toBeVisible();
     await screen("evidence");
@@ -392,7 +425,8 @@ for (const width of [1440, 390]) test.describe(width + "px", () => {
       await button(new RegExp(title)).click();
       await expect(page.getByRole("heading", { name: title })).toBeVisible();
       if (scene === "decision") {
-        await expect(button(/Merge this change.*Continues with .*Merge/)).toBeVisible();
+        await expect(button(/Merge this change.*Waiting for a decision/)).toBeVisible();
+        await expect(page.getByText(/Continues with/)).toHaveCount(0);
         await expect(button(/Safe to merge alone.*Failed/)).toBeVisible();
       } else {
         await expect(button(/Run tests/)).toHaveCount(2);
@@ -529,3 +563,48 @@ test("adds a template, approves roles and commands, starts a run and revokes fut
   await expect(button("Approve")).toBeVisible();
   await expect(button("Start workflow")).toHaveCount(0);
 });
+
+for (const width of [360, 1440]) for (const theme of ["dark", "light"]) {
+  test(`reviewed workflow at ${width}px in ${theme}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, theme, "en", undefined, "reviewed");
+    const button = (name: string | RegExp) => page.getByRole("button", { name, exact: typeof name === "string" });
+    const dialog = page.getByRole("dialog");
+    async function checkLayout() {
+      await page.evaluate(() => document.fonts.ready);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      if (await dialog.count()) expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
+    await expect(page.getByText("Earlier versions")).toBeVisible();
+    await checkLayout();
+    const earlier = page.getByText("Earlier versions");
+    await earlier.press("Enter");
+    const first = page.getByRole("button", { name: /Chrono Harness Engineering Version 1 Plan, build/ });
+    await first.press("Enter");
+    await button("Workflows").first().press("Enter");
+    await expect(first).toBeFocused();
+    await button(/Chrono Harness Engineering.*Checks by.*approved/).first().press("Enter");
+    await button("Start workflow").press("Enter");
+    await expect(dialog.getByRole("combobox")).toHaveCount(3);
+    await expect(dialog.getByRole("combobox").first()).toHaveValue("");
+    await checkLayout();
+    await page.keyboard.press("Escape");
+    await button("Change assignments").press("Enter");
+    await expect(dialog.getByRole("combobox", { name: /judge/i })).toBeVisible();
+    await checkLayout();
+    await page.keyboard.press("Escape");
+    await button(/Search page/).press("Enter");
+    await expect(page.getByText("Open points")).toBeVisible();
+    await expect(page.getByText("Earlier merges")).toBeVisible();
+    await expect(page.getByText(/The summary needs revision/)).toBeVisible();
+    await checkLayout();
+    await button("Chrono Harness Engineering").first().press("Enter");
+    await button(/Reading room guide/).press("Enter");
+    await page.getByRole("link", { name: "Waiting for your decision" }).press("Enter");
+    await dialog.getByRole("button", { name: "Plan again" }).press("Enter");
+    await expect(dialog.getByText(/Check failed/)).toBeVisible();
+    await expect(dialog.getByText("First line Second line")).toHaveCSS("white-space", "pre-line");
+    await dialog.getByRole("textbox", { name: /Note to the planner/ }).fill("Revisit the first step.");
+    await checkLayout();
+  });
+}

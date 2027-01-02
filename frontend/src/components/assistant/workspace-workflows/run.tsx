@@ -4,13 +4,15 @@ import { Link } from "@tanstack/react-router";
 import { ShieldCheck } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { fromLibrary, workflowError, workflowMessage, type WorkflowData, type WorkflowError, type WorkflowService } from "@/hooks/use-workflows";
-import { canHaveQuestion, type Verification } from "@/schemas/workspace-contracts";
+import { canHaveQuestion, type Run, type Verification } from "@/schemas/workspace-contracts";
 import type { Wait } from "@/schemas/workspace-map";
 import { asksByItem } from "../workspace-board/model";
 import { canAnswer } from "../workspace-map/model";
 import { AssistantButton as Button } from "../ui/button";
 import { ASSISTANT_BOX } from "../ui/surfaces";
 import { SectionState } from "./section";
+import { templateVersion } from "./catalog";
+import { StoppedResult } from "./stopped";
 import { WorkflowGraph } from "./graph";
 import { isolate, other, nameOf, runName, status } from "./words";
 
@@ -27,7 +29,23 @@ function event(kind: string) {
   }
 }
 
-function meaning(state: string) {
+function meaning({ state, ended }: Run) {
+  switch (ended?.reason) {
+    case "contract": return t("The workflow reached its end.");
+    case "closed": return t("Someone closed the run item.");
+    case "assignee_gone": return t("The person assigned to a decision can no longer answer.");
+    case "access_lost": return t("The person who started the run can no longer give work here.");
+    case "order_refused": return t("The next step could not be assigned.");
+    case "invalid_turn": return t("The workflow could not produce a valid next step.");
+    case "time_limit": return t("The run reached its time limit.");
+    case "work_limit":
+      switch (ended.limit) {
+        case "depth": return t("The next steps would exceed the maximum depth of nested work items.");
+        case "children": return t("The next steps would exceed the limit on direct children of a work item.");
+        case "descendants": return t("The next steps would exceed the limit on all work items under the root.");
+        default: return t("The next steps would exceed a limit on work items.");
+      }
+  }
   switch (state) {
     case "running": return t("The run remains open even while the workspace is stopped.");
     case "done": return t("The workflow ended with a result.");
@@ -58,7 +76,8 @@ function requestLabel(ask: Wait, decision: boolean, member: string | null | unde
   }
 }
 
-export function RunPage({ current, service, workspace, people, step, onStep }: {
+export function RunPage({ current, service, workspace, people, step, onStep, suffix }: {
+  suffix?: string;
   step?: string; onStep: (step?: string) => void;
   current: NonNullable<WorkflowData["current"]>; service: WorkflowService; workspace: string; people: WorkflowData["people"];
 }) {
@@ -84,6 +103,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
     return <p role="alert">{t("The run changed. Reload to see the latest steps.")} <Button onClick={service.retry}>{t("Retry")}</Button></p>;
   }
   const template = fromLibrary(service.data!.library, graph.contract.hash);
+  const match = templateVersion(service.data!.library, info.hash);
   const asks = asksByItem(current.waits ?? []);
   const questions = new Map<string, ReactNode>();
   for (const node of graph.nodes) {
@@ -101,7 +121,8 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
       <div className="min-w-0 flex-1">
         <SectionState section={service.title} label={t("Title")} />
         <h2 tabIndex={-1} className="type-assistant-section"><bdi>{title}</bdi></h2>
-        <p className="mt-1 type-secondary text-muted-foreground"><bdi>{runName(service.data!.library, graph.contract)}</bdi> · {t("Version {{number}}", { number: info.version })} · {status(info.state)}</p>
+        <p className="mt-1 type-secondary text-muted-foreground"><bdi>{runName(service.data!.library, graph.contract)}</bdi>{suffix && <> · {suffix}</>} · {t("Version {{number}}", { number: info.version })}
+          {match && <> · {match.label}</>} · {status(info.state)}</p>
       </div>
       {["running", "stopped", "done", "failed", "canceled"].includes(info.state) &&
         <Button variant="quiet" onClick={verify} isLoading={verification === "busy"}><ShieldCheck />{t("Verify history")}</Button>}
@@ -122,6 +143,11 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
         {report.entries.map((row, i) => <p key={i}>#{row.number} · {result(row.result)}{row.problem && <> · <bdi>{row.problem}</bdi></>}</p>)}
       </details>}
     </div>}
+    {info.ended && <div className="space-y-1 type-body">
+      <p>{meaning(info)}</p>
+      {info.ended.detail && <p dir="auto" className="whitespace-pre-wrap">{info.ended.detail}</p>}
+    </div>}
+    <StoppedResult result={current.result} graph={graph} workspace={workspace} template={template} />
     <h3 className="sr-only">{t("Steps")}</h3>
     <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_20rem]">
       <WorkflowGraph template={template} step={step} onStep={onStep} graph={graph} version={current.version}
@@ -131,7 +157,7 @@ export function RunPage({ current, service, workspace, people, step, onStep }: {
           <h3 className="type-assistant-row-title">{t("Run details")}</h3>
           <p>{t("Started by {{name}}", { name: isolate(nameOf(people, info.started_by)) })}</p>
           <p>{workspaceDate(info.started_at)}</p>
-          <p>{meaning(info.state)}</p>
+          {!info.ended && <p>{meaning(info)}</p>}
           <p>{info.steps.ordered === 1
             ? t("1 order · {{open}} awaiting an answer · limit {{limit}}", info.steps)
             : t("{{ordered}} orders · {{open}} awaiting an answer · limit {{limit}}", info.steps)}</p>

@@ -1932,7 +1932,8 @@ it("opens a direct run with its own title, retries history separately and reload
   const failed = await screen.findByText(/Version · Couldn’t load workflows/, {}, { timeout: 3000 });
   versionUnavailable = false;
   await userEvent.click(within(failed).getByRole("button", { name: "Retry" }));
-  expect(await screen.findByText(/Continues with .*Approve/)).toBeVisible();
+  await waitFor(() => expect(failed).not.toBeInTheDocument());
+  expect(screen.queryByText(/Continues with/)).toBeNull();
   unavailable = false;
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText(/Details removed/)).toBeVisible();
@@ -1988,6 +1989,24 @@ function workflowRuns() {
   return workflowExamples(workspace).runs.map(({ info, title }) => ({ ...entry, id: info.work_item_id, title,
     contract: { ...info, head: info.head.number } }));
 }
+
+it("names the check agent on a recent run outside the visible workflow directory", async () => {
+  enableWorkflows();
+  location.workflows = 1;
+  const { contracts, versions } = workflowExamples(workspace);
+  const [run] = workflowRuns();
+  versions[0]!.approval!.checks = { test: agent.id };
+  mapResponses(view => {
+    if (view === "contracts") return { items: [] };
+    if (view === "contract") return contracts[0];
+    if (view === "contract_version") return versions[0];
+    if (view === "work") return { items: [run] };
+    if (view === "agents") return { items: [agent] };
+  });
+  show();
+  expect(await screen.findByText(/Checks by/)).toHaveTextContent(agent.name);
+  expect(screen.getByText("No workflows in this workspace yet.")).toBeVisible();
+});
 
 it("offers another run only after finding it beyond ordinary work", async () => {
   enableWorkflows();
@@ -9012,4 +9031,87 @@ it.each(["failed", "decision"])("clears the saved edit notice after refresh to %
   planning = { ...planning, revision: 8, waiting_for: state === "decision" ? { type: "decision" } : undefined };
   await act(() => client.invalidateQueries());
   await waitFor(() => expect(screen.queryByText(/The new text was saved|The agent will get the new text/)).toBeNull());
+});
+
+it("marks only failed checks for this decision, keeps a refused note and drops it on another choice", async () => {
+  enableWorkflows();
+  role = "owner";
+  location.item = item;
+  status = "waiting";
+  const { runs, versions } = workflowExamples(workspace);
+  const current = runs[0]!;
+  const node = current.graph.nodes.at(-1)!;
+  node.work_item_id = item;
+  node.ask_id = "ask_00000000000000000000000000";
+  const outline = versions[0]!.outline;
+  const step = outline.steps.find(s => s.release)!;
+  step.options = node.options = ["Build it", "Plan again"];
+  step.release = "Build it";
+  node.step = step.number;
+  node.ordered_in = 10;
+  node.subject = { of: "1" };
+  outline.reviewed = { replan_choice: "Plan again", plan_input: "show_plan" };
+  outline.states.push({ number: 10, phase: "PlanDecision", name: "Vote", steps: [step.number], next: [] });
+  for (const [index, name] of ["Check risk", "Passed check", "Other result"].entries()) {
+    current.graph.nodes.push({ id: name, number: index + 10, name, kind: "check", wave: 2, state: "done",
+      subject: { of: index === 2 ? "2" : "1" }, outcome: index === 1 ? "passed" : "failed" });
+  }
+  planning = { revision: 2, step: { run_item_id: current.info.work_item_id, number: node.number,
+    step: step.number, version: 1, kind: "decide", name: node.name } };
+  askKind = "question";
+  questionFields = { closed: true, choices: node.options, text: "First line\nSecond line" };
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  const sent: unknown[] = [];
+  globalThis.__nyxidAssistantHttpMock = request => {
+    if (request.endpoint.includes("view=built_in_contracts")) return Response.json({ items: [] });
+    if (request.endpoint.includes("view=contract_graph")) return Response.json(current.graph);
+    if (request.endpoint.includes("view=contract_version")) return Response.json(versions[0]);
+    if (request.init.method === "POST") {
+      sent.push(JSON.parse(String(request.init.body)).action);
+      return Response.json({ error: "invalid_request", problems: [{ path: "/answer/note", reason: "invalid_value" }] }, { status: 422 });
+    }
+    return original(request);
+  };
+  show();
+  expect(await screen.findByText(/Check failed: .*Check risk/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Answer" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/Check failed: .*Check risk/)).toBeVisible();
+  expect(dialog.queryByText(/Other result|Passed check/)).toBeNull();
+  expect(dialog.getByText(/First line/).textContent).toBe("First line\nSecond line");
+  await userEvent.click(dialog.getByRole("button", { name: "Plan again" }));
+  const note = dialog.getByRole("textbox", { name: /Note to the planner/ });
+  fireEvent.change(note, { target: { value: "x".repeat(2001) } });
+  const answer = dialog.getByRole("button", { name: "Answer" });
+  expect(answer).toBeDisabled();
+  fireEvent.change(note, { target: { value: "Keep this" } });
+  await userEvent.click(answer);
+  expect(await dialog.findByText("Check your answer and try again.")).toBeVisible();
+  expect(note).toHaveValue("Keep this");
+  expect(sent).toEqual([{ kind: "answer", ask: node.ask_id, text: "Plan again", note: "Keep this" }]);
+  await userEvent.click(dialog.getByRole("button", { name: "Build it" }));
+  expect(dialog.queryByRole("textbox")).toBeNull();
+  await userEvent.click(answer);
+  await waitFor(() => expect(sent[1]).toEqual({ kind: "answer", ask: node.ask_id, text: "Build it" }));
+});
+
+it("shows the stopped run's open points and earlier merges on its work item", async () => {
+  enableWorkflows();
+  location.item = item;
+  const { info, graph } = workflowExamples(workspace).runs[0]!;
+  graph.run!.work_item_id = item;
+  graph.run!.state = "stopped";
+  graph.nodes[0]!.evidence = { kind: "work", values: { link: "https://github.com/sample/project/pull/7" } };
+  planning = { contract: { ...info, state: "stopped", head: info.head.number }, result: {
+    summary: "Stopped", open_points: [{ step: "Review", findings: "Check the result", reason: "Missing input",
+      report: "Not ready", commit: "a".repeat(40) }], merges: [{ step: "Earlier change" }],
+  } };
+  mapResponses(view => view === "contract_graph" ? graph : undefined);
+  show();
+  expect(await screen.findByText("Open points")).toBeVisible();
+  await waitFor(() => expect(screen.getByText("aaaaaaaaaa").closest("a"))
+    .toHaveAttribute("href", "https://github.com/sample/project/commit/" + "a".repeat(40)));
+  for (const text of ["Check the result", "Missing input", "Not ready", "aaaaaaaaaa", "Earlier merges", "Earlier change"]) {
+    expect(screen.getByText(text)).toBeVisible();
+  }
 });

@@ -159,3 +159,14 @@ it("uses the newest roster revision and the later page for ties before checking 
   expect(people).toHaveLength(5);
   expect(people.filter(p => p.eligible)).toEqual([]);
 });
+
+it("excludes disconnected agents even when allowed, and honors a refusal to start", async () => {
+  const result = detail(view => view === "agents" ? { items: [
+    { ...agents[0], may_start: { allowed: true, obstacles: ["disconnected"] } },
+    { ...agents[1], may_start: { allowed: false, obstacles: [] } },
+    { ...agents[2], supports_expected_values: true },
+  ] } : undefined);
+  await waitFor(() => expect(result.current.data?.people).toHaveLength(3));
+  expect(result.current.data!.people.map(p => p.eligible)).toEqual([false, false, true]);
+  expect(result.current.data!.people[2]!.supports).toContain("expected_values");
+});
