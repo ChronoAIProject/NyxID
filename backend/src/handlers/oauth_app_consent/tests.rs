@@ -575,12 +575,23 @@ async fn machine_warning_tracks_the_live_app_grant_and_its_replacement() {
         admission_fence: 0,
         user_security_revision: 0,
         client_security_revision: Some(0),
-        expires_at: now + chrono::Duration::days(1),
-        created_at: now,
-        updated_at: now,
+        expires_at: now - chrono::Duration::days(1),
+        created_at: now - chrono::Duration::days(2),
+        updated_at: now - chrono::Duration::days(2),
         revoked_at: None,
         revoked_reason: None,
     })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.post(PREPARE, f.request()).await.1["ends_machine_access"],
+        false
+    );
+    let expires = mongodb::bson::DateTime::from_chrono(now + chrono::Duration::days(1));
+    rows.update_one(
+        doc! {"user_id":&f.owner},
+        doc! {"$set":{"expires_at":expires}},
+    )
     .await
     .unwrap();
     assert_eq!(
