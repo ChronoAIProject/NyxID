@@ -5077,6 +5077,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_app_access_ordinary_review_keeps_the_signed_value_without_answers() {
+        let f = MachineConsentFixture::new().await;
+        let db = &f.state.db;
+        consent_service::grant_consent(db, &f.user, &f.client, "openid")
+            .await
+            .unwrap();
+        for previous in ["initial", "generation"] {
+            if previous != "initial" {
+                db.collection::<bson::Document>(consent_service::REVOCATION_FENCES)
+                    .insert_one(
+                        doc! {"_id":format!("{}:{}", f.user, f.client), "version": previous},
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut old = f.params.clone();
+            old.consent_request_fence = Some(previous.into());
+            let before = sign_consent_request(&f.state, &f.user, &old, "openid").unwrap();
+            let url = build_review_consent_url(
+                &f.state,
+                &f.user,
+                &f.params,
+                "App",
+                "openid",
+                &AppDefaultServiceHints::default(),
+            )
+            .await
+            .unwrap();
+            let after = url::Url::parse(&url)
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == "consent_request")
+                .unwrap()
+                .1
+                .into_owned();
+            let signed_value = |raw: &str| {
+                verify_consent_request(&f.state, raw, &f.user)
+                    .unwrap()
+                    .consent_request_fence
+            };
+            assert_eq!(signed_value(&before).as_deref(), Some(previous));
+            assert_eq!(signed_value(&after), signed_value(&before));
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_app_access_ordinary_review_restarts_when_an_answer_changes() {
+        let mut f = MachineConsentFixture::new().await;
+        f.params.scope = Some("openid proxy".into());
+        let db = &f.state.db;
+        let grant = consent_service::grant_consent(db, &f.user, &f.client, "openid")
+            .await
+            .unwrap();
+        let grants = db.collection::<bson::Document>(CONSENTS);
+        let legacy = sign_consent_request(&f.state, &f.user, &f.params, "openid").unwrap();
+        let mut pending = f.unselected(&f.params).await;
+        let at = bson::DateTime::now();
+        for allowed in [true, false, true, true] {
+            let answer = doc! {
+                "catalog_service_id": "row", "allowed": allowed,
+                "version": Uuid::new_v4().to_string(), "answered_at": at,
+            };
+            grants
+                .update_one(
+                    doc! {"_id": &grant.id},
+                    doc! {"$set": {
+                        "service_answers": [answer.clone()],
+                        "write_version": Uuid::new_v4().to_string(),
+                    }},
+                )
+                .await
+                .unwrap();
+            for form in [&pending, &legacy] {
+                let Err(error) = Box::pin(f.decide(form)).await else {
+                    panic!("accepted stale approval");
+                };
+                assert!(matches!(error, AppError::Conflict(_)));
+                assert_eq!(
+                    error.to_string(),
+                    consent_service::grant_changed().to_string()
+                );
+            }
+            let stored = grants
+                .find_one(doc! {"_id":&grant.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.get_array("service_answers").unwrap(),
+                &[bson::Bson::Document(answer)]
+            );
+            pending = f.unselected(&f.params).await;
+        }
+        let fence = || consent_service::consent_request_fence(db, &f.user, &f.client);
+        let current = fence().await.unwrap();
+        assert_eq!(
+            Box::pin(f.decide(&pending)).await.unwrap().status(),
+            StatusCode::FOUND
+        );
+        assert_eq!(fence().await.unwrap(), current);
+    }
+
+    #[tokio::test]
     async fn domain_alias_consent_ticket_keeps_its_subject_and_dedicated_audience() {
         let mut state = crate::test_utils::test_app_state_no_db().await;
         state.config.jwt_issuer = "https://old.example".into();
