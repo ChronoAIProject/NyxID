@@ -340,7 +340,9 @@ async fn model_approval_pipeline_order(
                             .header("authorization", headers["authorization"].clone())
                             .header("content-type", "application/json").header("x-client-attempt",attempt.to_string())
                             .body(Body::from(input.to_string())).unwrap();
-                        let response = callbacks.clone().oneshot(request).await.unwrap();
+                        let response = crate::mw::request_trace::proxy_phases(
+                            callbacks.clone().oneshot(request)
+                        ).await.unwrap();
                         let success = response.status().is_success();
                         let _ = axum::body::to_bytes(response.into_body(),100_000).await.unwrap();
                         if success {
@@ -567,6 +569,12 @@ async fn model_approval_pipeline_order(
         assert_eq!(reply.text, "CREW TEST OK");
         assert_eq!(model_calls.load(Ordering::SeqCst), 1);
         assert_eq!(approvals, u64::from(interactive));
+        // A successful, unmetered SSE dispatch still publishes admission data.
+        use crate::services::job_health::metrics;
+        assert!(!state.billing.billing_enabled());
+        let scrape = metrics::render(&state.jobs, false);
+        metrics::assert_phase_counts(&scrape, &["model_dispatch_prepare", "model_to_headers"], 1);
+        metrics::assert_phase_counts(&scrape, &["model_mark_forwarded", "model_settle"], 0);
     } else {
         assert_eq!(
             approvals,

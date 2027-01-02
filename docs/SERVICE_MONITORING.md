@@ -503,10 +503,16 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `model_complete` | Completion of the model observation inside the SSE relay, before billing settlement. |
 | `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
 
-When human approval is required, the wait contributes to `mcp_dispatch` and
-`mcp_call` on the tool path and to `model_approval`, `model_admission` and
-`model_to_headers` on the model path. Direct model measurements include
-personal subscriptions that stream through the proxy from the LLM gateway.
+On the tool path, human approval waits contribute to `mcp_dispatch` and
+`mcp_call`. On the model path, a wait during execution permission checks
+falls inside `execution_permission` and `model_request_prepare`. A wait at
+the later approval check falls inside `model_approval`. Both contribute to
+`model_admission` and `model_to_headers` for qualifying calls.
+
+For personal subscriptions that stream through the direct proxy, wall time
+and MongoDB activity share the LLM gateway's post-authentication start.
+`model_route` includes connection resolution even when the gateway builds
+a new request for an exact personal connection.
 
 For successful direct model calls, follow `model_route`, `model_request_prepare`,
 `assistant_check`, `model_approval`, `model_identity`, `billing_admission` and
@@ -601,9 +607,10 @@ The 74 MongoDB phase labels match the wall clocks except for
 and `model_text_relay`. A measured interval without
 commands contributes zero. No sample is emitted for a skipped interval.
 Admission, successful headers and their model breakdown use the qualifying
-milestones above. Other scoped work records elapsed time on exit, including
-early errors and cancellation. MCP attribution requires verified thread initialization or successful
-ordinary chat authentication. Public and unrelated requests do
+milestones above. `turn_auth` records only successful authentication.
+MCP attribution requires verified thread initialization or successful
+ordinary chat authentication. Other scoped work records elapsed time on
+exit, including early errors and cancellation. Public and unrelated requests do
 not enter the discovery scope. Special report-only lists skip catalog stages.
 Repeated model resolution and guard operations accumulate per qualifying
 exchange. MCP catalog passes and spec lookups are individual samples.

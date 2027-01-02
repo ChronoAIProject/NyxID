@@ -130,7 +130,8 @@ pub(crate) fn begin(candidate: bool) {
 pub(crate) fn resolved(start: std::time::Instant) {
     let _ = PHASES.try_with(|p| {
         if let Some(d) = p.details.borrow_mut().as_deref_mut() {
-            d.model_route.add(start.elapsed(), p.exchange_start.get());
+            d.model_route
+                .add(start.elapsed(), p.exchange_db_start.get());
         }
     });
 }

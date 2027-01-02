@@ -790,6 +790,41 @@ async fn chatgpt_subscription_exact_connection_streams_tools_and_bills_as_user_o
     ] {
         assert!(metrics::phase_commands(&scrape, phase) > 0, "{phase}");
     }
+    let commands = |phase| metrics::phase_commands(&scrape, phase);
+    let resolution = commands("connection_resolution");
+    assert!(resolution > 0);
+    // Gateway checks precede exact connection resolution, all inside model_route.
+    assert!(commands("model_route") > resolution);
+    let seconds = |phase: &str| {
+        let label = format!(r#"nyxid_assistant_phase_seconds_sum{{phase="{phase}"}} "#);
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(&label))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(seconds("model_route") >= seconds("connection_resolution"));
+    // Only sum sequential stages. Credential loading and the forwarding write
+    // are already inside their respective parents.
+    let stages = [
+        "model_route",
+        "model_request_prepare",
+        "assistant_check",
+        "model_approval",
+        "model_identity",
+        "billing_admission",
+        "model_dispatch_prepare",
+    ];
+    metrics::assert_phase_counts(&scrape, &stages, 1);
+    assert_eq!(
+        commands("model_admission"),
+        stages.into_iter().map(commands).sum::<u64>()
+    );
+    assert_eq!(
+        commands("model_to_headers"),
+        commands("model_admission") + commands("model_headers")
+    );
     cleanup(&state).await;
 }
 

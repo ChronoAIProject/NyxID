@@ -55,7 +55,8 @@ pub(super) static SLOW_REQUESTS: SlowRequestLog = SlowRequestLog::new(Duration::
 #[derive(Default)]
 struct Phases {
     details: std::cell::RefCell<Option<Box<model::Details>>>,
-    exchange_start: Cell<mongo::Usage>,
+    exchange_started_at: Cell<Option<std::time::Instant>>,
+    exchange_db_start: Cell<mongo::Usage>,
     per_ip: Cell<Option<Duration>>,
     global: Cell<Option<Duration>>,
     flag_read: Cell<Option<Duration>>,
@@ -196,14 +197,26 @@ pub(crate) fn proxy_phases<F: Future>(request: F) -> impl Future<Output = F::Out
 }
 
 pub(crate) fn start_exchange() -> std::time::Instant {
-    let _ = PHASES.try_with(|p| p.exchange_start.set(mongo::Usage::current()));
-    std::time::Instant::now()
+    let started_at = std::time::Instant::now();
+    let _ = PHASES.try_with(|p| {
+        p.exchange_started_at.set(Some(started_at));
+        p.exchange_db_start.set(mongo::Usage::current());
+    });
+    started_at
+}
+
+/// Carry the same wall clock and MongoDB baseline across a rebuilt request.
+pub(crate) fn current_exchange_start() -> Option<std::time::Instant> {
+    PHASES
+        .try_with(|p| p.exchange_started_at.get())
+        .ok()
+        .flatten()
 }
 
 /// Freeze before forwarding. Only successful direct model SSE responses
 /// publish this sample, after the headers reveal status and stream type.
 pub(crate) fn admission_usage() -> Option<mongo::Usage> {
-    PHASES.try_with(|p| p.exchange_start.get().since()).ok()
+    PHASES.try_with(|p| p.exchange_db_start.get().since()).ok()
 }
 
 /// Keep missing phases out of distributions. The diagnostic log deliberately
