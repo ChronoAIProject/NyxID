@@ -48,7 +48,7 @@ const agent = named.extend({
 });
 export const team = z.object({
   ...page, coordinator: id("agt").nullish(),
-  departments: z.array(z.object({ id: id("dep"), name: z.string(), leader: id("agt").nullish(), person: z.boolean(), unknown_leader: z.boolean().optional() })).max(30),
+  departments: z.array(z.object({ id: id("dep"), name: z.string(), leader: id("agt").nullish(), person: z.boolean(), has_roles: z.boolean().optional(), unknown_leader: z.boolean().optional() })).max(30),
   agents: z.array(agent).max(30),
 });
 const item = z.object({

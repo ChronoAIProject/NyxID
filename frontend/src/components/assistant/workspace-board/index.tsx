@@ -7,10 +7,13 @@ import { useMediaQuery } from "@/hooks/use-media-query";
 import { retryWorkspaceRead, useReadRefused, useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
+import { workspaceDate } from "@/lib/assistant/workspace-question";
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { formatRelativeTime } from "@/lib/utils";
 import { workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
 import { team, waitPage } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
+import { duration } from "../workspace-activity/format";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
@@ -18,28 +21,34 @@ import { WorkspaceRefusal, type RefusedRead } from "../workspace-refusal";
 import { WorkFailure, WorkTime } from "../workspace-work";
 import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
-import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openParts, openStatuses, periods, sorted, type Column, type Period } from "./model";
+import { asksByItem, claims, columnOf, columns, defaultPeriod, finishedIn, latest, openStatuses, periods, sorted, waitFacts, waitGroups, type Column, type Period, type WaitFacts } from "./model";
 
 const route = "/assistant/workspaces";
 const secondary = "type-secondary text-text-tertiary";
 const openPages = 4;
-/** The card names this many open parts, then only counts. */
-const partsNamed = 3;
 const askPages = 5;
 const teamPages = 7;
 const doneAtFirst = 20;
 
+type ListState = Pick<ReturnType<typeof useWorkspaceSnapshot>, "isPending" | "isFetching" | "isError" | "hasNextPage" | "interrupted">;
+
+function complete(q: ListState) {
+  return !q.isPending && !q.isError && !q.hasNextPage && !q.interrupted && !q.isFetching;
+}
+
 type Props = {
   board: Board;
+  stopped: boolean;
   refused: RefusedRead[];
   work: WorkspacePages & { rows: Item[] };
-  agents: { rows: Agent[] };
+  agents: ListState & { rows: Agent[] };
+  repair: (item: Item, action: NonNullable<WaitFacts["action"]>) => ReactNode;
   departments: { rows: Department[] };
   viewer: WaitViewer;
   who: (actor?: Actor | null) => string;
   label: (code: string) => string;
   /** What this work waits for, in words. */
-  reason: (item: Item) => string;
+  reason: (item: Item, offline: boolean) => string;
   /** An approval in NyxID that only this person can give. */
   approves: (item: Item) => boolean;
   problem: (error: unknown) => string;
@@ -83,7 +92,9 @@ function Filter({ title, all, choices, value, change }: {
   </NativeSelect>;
 }
 
-export default function WorkspaceBoard({ board, refused, work, agents, departments, viewer, who, label, reason, approves, problem }: Props) {
+export default function WorkspaceBoard({ board, stopped, refused, work, agents, departments, viewer, who, label, reason, repair, approves, problem }: Props) {
+  const [grouped, setGrouped] = useState(false);
+  const [now, setNow] = useState(Date.now);
   const desktop = useMediaQuery("(min-width: 768px)");
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
@@ -118,13 +129,21 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     }
   });
 
-  if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
   // A move can put a task beyond the loaded pages of its new status.
   // Use List only until the corresponding Board list has loaded.
   const lists = [...open, ...finished];
   const loaded = new Set(lists.filter(q => q.data).map(q => q.workStatus));
   const items = latest([...work.rows.filter(row => !loaded.has(row.status)), ...lists.flatMap(q => q.rows)]);
-  const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
+  let next = now + 60_000;
+  for (const item of items.values()) {
+    if (item.status !== "queued" || !item.not_before) continue;
+    const start = Date.parse(item.not_before);
+    if (start > now) next = Math.min(next, start);
+  }
+  useEffect(() => scheduleDeadline(next, setNow), [next]);
+  if (denied.length) return <WorkspaceRefusal reads={denied} problem={problem} />;
+  const questions = waits.data?.pages.flatMap(p => p.items) ?? [];
+  const asks = asksByItem(questions);
   const teams = groups.data?.pages ?? [];
   const held = claims(teams);
   const roster = new Map(teams.flatMap(p => p.agents).map(a => [a.id, a]));
@@ -139,7 +158,13 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     item.local_wait?.reason === "review" || !!asks.get(item.id)?.some(ask => canAnswer(ask, viewer.member, item.unknown_review)));
 
   const every = [...items.values()];
-  const parts = openParts(every);
+  const position = open[0]?.data?.pages[0]?.as_of;
+  const samePosition = !!position && open.every(q => q.data?.pages.every(page => page.as_of === position));
+  const facts = waitFacts(every, questions, teams, agents.rows, {
+    statuses: new Set(open.filter(complete).map(q => q.workStatus)),
+    snapshot: samePosition && open.every(complete), asks: complete(waits),
+    team: complete(groups) && !teams.some(p => p.partial), agents: complete(agents),
+  }, now);
   const visible = every.filter(item =>
     (!filters.department || group(item) === filters.department) &&
     (!filters.agent || holder(item) === filters.agent) &&
@@ -181,17 +206,49 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     </div>;
   }
 
-  /** The open parts by name. Without them, only that the goal waits for parts. */
-  function awaited(item: Item) {
-    const open = item.waits_for_parts || item.waiting_for?.type === "children" ? parts.get(item.id) ?? [] : [];
-    if (!open.length) return reason(item);
-    const named = open.slice(0, partsNamed).map(part => {
-      const agent = holder(part);
-      const name = agent && agentNames.get(agent);
-      return name ? `${part.key} (${name})` : part.key;
-    });
-    if (open.length > named.length) named.push("+" + (open.length - named.length));
-    return t("Waiting for {{name}}", { name: named.join(", ") });
+  function stuckReason(stuck: NonNullable<WaitFacts["stuck"]>) {
+    if (stuck === "no_open_parts") return t("No open parts remain.");
+    if (stuck === "holder_offline") return t("The agent working on this has been offline for an hour or more.");
+    if (stuck === "agent_unavailable") return t("The assigned agent is unavailable.");
+    if (stuck === "department_unavailable") return t("Nobody in this department can take the work.");
+    if (stuck === "service_wait") return t("The service has not returned a result for over an hour.");
+  }
+
+  function explanation(fact: WaitFacts) {
+    const { source, waiting_on: key, until, position, busy, stuck } = fact;
+    const agent = holder(source);
+    const name = agent && agentNames.get(agent);
+    const part = key && name ? t("{{key}} ({{name}})", { key, name }) : key;
+    if (stuck) return stuckReason(stuck);
+    if (part && fact.waiting_on_stuck) return t("Waits for {{key}} · {{reason}}", { key: part, reason: stuckReason(fact.waiting_on_stuck) });
+    if (until && (fact.reason === "scheduled" || fact.reason === "time")) {
+      const time = workspaceDate(until);
+      if (part) return fact.reason === "scheduled"
+        ? t("Waits for {{part}}, which can start no earlier than {{time}}", { part, time })
+        : t("Waits for {{part}}, which waits until {{time}}", { part, time });
+      return fact.reason === "scheduled" ? t("Work can start no earlier than {{time}}", { time }) : t("Waits until {{time}}", { time });
+    }
+    if (fact.reason === "capacity" && name && busy) {
+      const line = position ? t("Number {{position}} in line at {{name}}", { position, name }) : t("In line at {{name}}", { name });
+      const queue = t("{{line}}, who is working on {{key}}", { line, key: busy });
+      return key ? t("Waits for {{key}} · {{reason}}", { key, reason: queue }) : queue;
+    }
+    if (!part) return fact.reason === "answer" ? "" : reason(source, fact.offline);
+    if (fact.reason === "working") return t("Waits for {{part}}, which is in progress", { part });
+    if (fact.reason === "queued") return t("Waits for {{part}}, which is in the queue", { part });
+    if (fact.reason === "backlog") return t("Waits for {{part}}, which has not started", { part });
+    const answer = waiting(asks.get(source.id) ?? [], viewer, who, source.unknown_review);
+    const why = answer || (source.service_wait ? t("Waiting for {{name}}", { name: source.service_wait.service }) : reason(source, fact.offline));
+    return why ? t("Waits for {{key}} · {{reason}}", { key: part, reason: why }) : t("Waiting for {{name}}", { name: part });
+  }
+
+  function elapsed({ since, basis }: WaitFacts) {
+    const seconds = Math.floor((now - Date.parse(since ?? "")) / 1000);
+    if (!(seconds >= 0)) return;
+    const time = duration(seconds >= 60 ? seconds - seconds % 60 : seconds);
+    if (basis === "queue") return t("In the queue for at least {{time}}", { time });
+    if (basis === "minimum") return t("Paused for at least {{time}}", { time });
+    return time;
   }
 
   function entry(item: Item, column: Column) {
@@ -200,7 +257,12 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     const answers = waiting(questions, viewer, who, item.unknown_review);
     const topics = [...new Set(questions.map(ask => label(ask.kind)))];
     const unfamiliar = !openStatuses.some(status => status === item.status);
-    const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), column === "waiting" ? awaited(item) : reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
+    const fact = facts.get(item.id);
+    const lines = !fact ? [] : [...new Set([unfamiliar && label("unknown"), explanation(fact), answers, ...(answers ? topics : [])].filter(Boolean))];
+    const age = fact && elapsed(fact);
+    if (fact?.basis === "ask" && age) lines.push(age);
+    const action = !stopped && fact?.action;
+    const control = action && repair(item, action);
     const ended = column === "done" && item.status !== "completed";
     const time = item.closed_at ?? item.updated_at;
     return <li key={item.id} className={`${card} min-w-0 space-y-2 p-3`}>
@@ -213,6 +275,9 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
         </Link>
       </div>
       {person(item)}
+      {fact?.stuck && <p className="flex items-center gap-1 type-secondary-emphasis text-warning">
+        <CircleAlert className="size-4" aria-hidden />{t("Stuck")}
+      </p>}
       {column === "done" && <WorkTime item={item} />}
       {ended && <p className={`flex items-center gap-1.5 type-secondary ${item.status === "failed" ? "text-stop" : "text-text-tertiary"}`}>
         {item.status === "failed" ? <CircleAlert aria-hidden className="size-3.5" /> : <CircleSlash2 aria-hidden className="size-3.5" />}{label(item.status)}
@@ -220,9 +285,12 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       {column === "done" && <WorkFailure item={item} />}
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
+      {age && fact?.basis !== "ask" && <p className={secondary}>{age}</p>}
+      {control ? <div className="relative w-fit max-w-full">{control}</div> : action === "assign" &&
+        <p className={secondary}>{t("Ask the person who started this work, a lead or an administrator to reassign it.")}</p>}
       {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
         approval={item.approval_review} ask={myAsk(questions, viewer.member, item.unknown_review)} fromBoard />}
-      {time && <time dateTime={time} title={new Date(time).toLocaleString(getFormattingLocale())} className={`block ${secondary}`}>
+      {time && !age && <time dateTime={time} title={new Date(time).toLocaleString(getFormattingLocale())} className={`block ${secondary}`}>
         {column === "done" ? t("Finished {{time}}", { time: formatRelativeTime(time) }) : t("Updated {{time}}", { time: formatRelativeTime(time) })}
       </time>}
     </li>;
@@ -236,7 +304,16 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
     const hidden = rows.length > visibleRows.length;
     const loading = more[column].some(q => q.isPending);
     let body: ReactNode = null;
-    if (rows.length) body = <ul className="space-y-2">{visibleRows.map(item => entry(item, column))}</ul>;
+    if (column === "waiting" && grouped && rows.length) {
+      const labels = { people: t("Needs somebody"), stuck: t("Stuck"), work: t("Waits for other work"), time: t("Waits for a time") };
+      body = waitGroups.map(group => {
+        const groupRows = rows.filter(item => facts.get(item.id)?.group === group);
+        return !!groupRows.length && <div key={group} className="space-y-2">
+          <h3 className="px-1 type-secondary-emphasis">{labels[group]}</h3>
+          <ul className="space-y-2">{groupRows.map(item => entry(item, column))}</ul>
+        </div>;
+      });
+    } else if (rows.length) body = <ul className="space-y-2">{visibleRows.map(item => entry(item, column))}</ul>;
     else if (loading) body = <p role="status" className={`px-1 ${secondary}`}>{t("Loading…")}</p>;
     else if (column === "done" && everFinished.length) body = <p className={`px-1 ${secondary}`}>{t("Nothing finished in this time")}</p>;
     else if (!unread(column)) body = <p className={`px-1 ${secondary}`}>{t("Nothing here")}</p>;
@@ -249,6 +326,8 @@ export default function WorkspaceBoard({ board, refused, work, agents, departmen
       {column === "done" && period && (period !== "date" || day) && <p className={`px-1 ${secondary}`}>
         {period === "date" ? t("Since {{date}}", { date: new Date(day + "T00:00").toLocaleDateString(getFormattingLocale()) }) : periodName(period)}
       </p>}
+      {column === "waiting" && rows.length > 0 && <Button variant={grouped ? "tint" : "quiet"} aria-pressed={grouped}
+        onClick={() => setGrouped(!grouped)}>{t("Group by reason")}</Button>}
       {body}
       {(hidden || (!!next.length && (column === "done" || !continued.length))) && <Button variant="quiet"
         disabled={next.some(q => q.isFetchingNextPage)}

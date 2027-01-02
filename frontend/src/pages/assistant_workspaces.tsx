@@ -1,4 +1,5 @@
 import { AgentSetup } from "@/components/assistant/workspace-agent-setup";
+import { canContinue } from "@/components/assistant/workspace-board/model";
 import { WorkspaceText } from "@/components/assistant/workspace-text";
 import "@/components/assistant/workspace-pages.css";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
@@ -538,7 +539,8 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
   const canChange = guild && workspace.agent_changes && participant;
   const noAgents = agents.isSuccess && !agents.hasNextPage && !active.length;
   const [changed, setChanged] = useState("");
-  function onWorkChanged(current?: Item) {
+  function onWorkChanged(current?: Item | ApiError) {
+    if (current instanceof ApiError) return setChanged(problem(current));
     setChanged(current ? translateUi("This work has changed and its current status is {{state}}.", { state: label(workStatus(current)) })
       : translateUi("This work changed, but its current status couldn’t be loaded."));
   }
@@ -631,9 +633,14 @@ function BoardView({ board, refused, work, item, recurring, initial, workspace, 
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <WorkspaceBoard refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
+        <WorkspaceBoard stopped={!!workspace.stopped} refused={boardRefused} viewer={{ member, people: labels.people, canRespond }}
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
-          reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          reason={(entry, away) => [waitFor(entry, picker), away && offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          repair={(entry, action) => writable && canManageWork(entry) && planner(entry, picker) && entry.revision
+            ? action === "assign" ? <Change board={board} kind="assign" item={entry} target={entry.id} current={entry.assignee}
+                picker={picker} working={entry.status === "working"} trigger={translateUi("Give it to somebody else")} />
+              : <ContinueNow board={board} item={entry.id} revision={entry.revision} picker={picker} />
+            : null}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
@@ -841,7 +848,10 @@ function waitFor(item: Item, picker: Picker) {
       : translateUi("Waiting for {{value1}}", { value1: picker.who(owner) });
   }
   const parts = workStatus(item) === "waiting" && item.waits_for_parts && !wait && label("children");
-  return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
+  const scheduled = item.status === "queued" && item.not_before && Date.parse(item.not_before) > Date.now() ? item.not_before : null;
+  return [parts, wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until),
+    scheduled && translateUi("Work can start no earlier than {{time}}", { time: date(scheduled) }),
+    ...item.holds.filter(h => h !== "not_before" || !scheduled).map(label)].filter(Boolean).join(" · ");
 }
 
 function Unassigned() {
@@ -859,8 +869,9 @@ function offlineAssignee(item: Item, picker: Picker) {
   }
 }
 
-function OfflineWork({ label, until }: { label: string; until?: string | null }) {
-  const deadline = until && date(until);
+function OfflineWork({ label, item, picker }: { label: string; item: Item; picker: Picker }) {
+  if (picker.workspace.stopped || !canAssign(item)) return <p className={secondary}>{label}</p>;
+  const deadline = item.unclaimed_until && date(item.unclaimed_until);
   return <div className={secondary}>
     <p>{label}</p>
     <p>{deadline ? translateUi("If this is still unclaimed at {{time}}, the department lead or coordinator chooses who takes it. If neither can, the person who started the work decides.", { time: deadline })
@@ -883,7 +894,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
         <WorkFailure item={item} />
         <WorkTime item={item} />
-        {away && <OfflineWork label={away} until={item.unclaimed_until} />}
+        {away && <OfflineWork label={away} item={item} picker={picker} />}
         {canAssign(item) && !item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
       </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
@@ -896,7 +907,11 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
 }
 
 function canAssign(item: Item) {
-  return !item.contract && (!item.step || ["work", "review"].includes(item.step.kind));
+  return canManageWork(item) && !(item.step && item.assignee);
+}
+
+function canManageWork(item: Item) {
+  return item.status !== "in_review" && !item.contract && (!item.step || ["work", "review"].includes(item.step.kind));
 }
 
 function Section({ title, query, empty, children, recent }: {
@@ -909,6 +924,17 @@ function Section({ title, query, empty, children, recent }: {
     {!query.isPending && !query.isError && (children.length ? children : !recent?.length && !query.hasNextPage && <p className={secondary}>{empty}</p>)}
     <More query={query} />
   </section>;
+}
+
+function ContinueNow({ board, item, revision, picker }: { board: Board; item: string; revision: number; picker: Picker }) {
+  const submit = useWorkspaceChange(board, { onWorkChanged: picker.onWorkChanged });
+  return <>
+    <Button disabled={submit.isPending} onClick={() => submit.mutate({ kind: "continue_now", item, revision })}>
+      {translateUi("Continue now")}
+    </Button>
+    {submit.isError && !(submit.error instanceof ApiError && [403, 409, 412].includes(submit.error.status)) &&
+      <p role="alert" className={secondary}>{problem(submit.error)}</p>}
+  </>;
 }
 
 function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; run: string; picker: Picker }) {
@@ -939,7 +965,7 @@ function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; ru
 
 type Picker = {
   item?: string;
-  onWorkChanged: (item?: Item) => void;
+  onWorkChanged: (item?: Item | ApiError) => void;
   contact?: EscalationContact;
   waits: Wait[];
   workspace: WorkspaceInfo;
@@ -1067,7 +1093,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   const decision = useDecisionRelease(board, detail.isSuccess ? detail.data : undefined, workflows);
   const linked = selected.rows.find(q => q.id === ask);
   const rows = linked ? [linked, ...questions.rows.filter(q => q.id !== ask)] : questions.rows;
-  const now = useAskTime(rows.filter(q => q.state === "open" && q.to.type === "agent"));
+  const now = useAskTime(rows.filter(q => q.state === "open" && q.to.type === "agent"), detail.data?.not_before);
   const parts = useWorkspacePages({ ...request, view: "parts" }, schema.workItem);
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
@@ -1166,17 +1192,19 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
       {canAssign(item) && !item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
       {!item.approval_review && <Capacity wait={item.local_wait} />}
-      {away && <OfflineWork label={away} until={item.unclaimed_until} />}
+      {away && <OfflineWork label={away} item={item} picker={picker} />}
       {writable && !open && item.revision && <div className="mt-3"><CopyWork board={board} item={item} member={member} /></div>}
       <div className="mt-3 flex flex-wrap gap-2 empty:hidden">
         <WorkspaceEdit board={board} item={item} problem={problem}
           notice={!picker.manage && identity.isError ? <Feedback query={identity} /> : detail.isError && <Feedback query={detail} />}
           allowed={canPlan && open && item.status !== "archived" && !!item.revision && !!item.edit_work} />
+        {canPlan && canManageWork(item) && item.revision && canContinue(item, now) &&
+          <ContinueNow board={board} item={item.id} revision={item.revision} picker={picker} />}
         {canPlan && canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {canPlan && canAssign(item) && ["queued", "backlog", "working"].includes(item.status) &&
           <Change board={board} kind="assign" item={item} target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
       </div>
-      {writable && canAssign(item) && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
+      {writable && canManageWork(item) && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
         <ResumeWork key={item.resume_run} board={board} picker={picker} item={item} run={item.resume_run} />}
     </header>
     <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
@@ -1350,8 +1378,8 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker: directory, choices = [], closed, release, template, options = [], restart, current, working, initialOpen, question, dialog }: {
-  dialog?: AskDialog;
+function Change({ board, kind, trigger, item, target = "", picker: directory, choices = [], closed, release, template, options = [], restart, current, working, initialOpen, question, dialog }: {
+  dialog?: AskDialog; trigger?: string;
   initialOpen?: boolean; question?: string; item?: Item;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[]; closed?: boolean; release?: string; template?: boolean;
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
@@ -1435,7 +1463,7 @@ function Change({ board, kind, item, target = "", picker: directory, choices = [
   });
   const variant = kind === "cancel" ? "destructive" : kind === "create" || kind === "accept" ? "primary" : "default";
   return <>
-    <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{title}</Button>
+    <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{trigger ?? title}</Button>
     <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
       <DialogContent scrollMode={question ? "body" : "content"} style={bounds}
         className={question ? "workspace-question md:max-h-[96dvh] md:max-w-3xl md:pb-0 [&>div]:min-h-0 [&>div]:gap-3" : undefined}>

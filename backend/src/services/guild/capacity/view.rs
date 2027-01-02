@@ -515,6 +515,16 @@ async fn approvals(
     Ok(())
 }
 
+fn matches_assignee(row: &Value, agent: &str) -> bool {
+    row["assigned_to"] != "a person"
+        && row["assigned_to"]["agent"]
+            .as_str()
+            .is_none_or(|id| id == agent)
+        && ![&row["holder"], &row["assignee"]]
+            .into_iter()
+            .any(|a| a["type"] == "member" || (a["type"] == "agent" && a["id"] != agent))
+}
+
 // A hosted agent keeps its run open while others do the parts it handed out,
 // so Guild still reports the work as `working`. Mark that no turn is running.
 // One read covers the page, and only when it has such work.
@@ -525,7 +535,7 @@ async fn parts(
     surface: Surface,
     rows: &mut [Value],
 ) -> AppResult<()> {
-    if !matches!(surface, Surface::Item | Surface::Items) {
+    if !matches!(surface, Surface::Item | Surface::Items | Surface::Facts) {
         return Ok(());
     }
     let ids: Vec<_> = rows
@@ -550,9 +560,7 @@ async fn parts(
             continue;
         };
         if let Some(row) = rows.iter_mut().find(|row| surface.id(row) == Some(item))
-            && ![&row["holder"], &row["assignee"]]
-                .into_iter()
-                .any(|a| a["type"] == "member" || (a["type"] == "agent" && a["id"] != agent))
+            && matches_assignee(row, agent)
         {
             row["waits_for_parts"] = json!(true);
         }
@@ -618,9 +626,7 @@ async fn service_jobs(
                 || row["guidance"]["run"]
                     .as_str()
                     .is_some_and(|id| r.get_str("run_id") != Ok(id))
-                || [&row["holder"], &row["assignee"]]
-                    .into_iter()
-                    .any(|a| a["type"] == "member" || (a["type"] == "agent" && a["id"] != agent)))
+                || !matches_assignee(row, agent))
         {
             continue;
         }
