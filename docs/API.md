@@ -11763,6 +11763,17 @@ skips. Issued credits include pending ledger entries. Confirmation retries
 return the current running or completed job, including a job stopped after
 confirmation. Terminal states are `completed`, `stopped`, `stale` and `failed`.
 
+Each person's preview amount caps their payout. Fill pays the smaller of
+the preview amount and the current shortfall. For example, if 4 of 10
+credits remain at preview and 3 remain at payout, fill pays 6. Add pays
+the base amount again. A missing base qualifies only for the ordinary
+first grant. A reclaimed base blocks both modes, even if fully spent.
+
+All pages use the preview creation time for recipient windows. A new
+recipient window skips that person and increments `processed` and `skipped`.
+The job continues for everyone else. A calendar rollover makes the job
+stale, even when grants never expire.
+
 Invalid input returns 400/1008. Authentication and readiness errors follow the
 offer admin routes (401/1001, 403/1002, MFA 403/2003, 503/12900 and 402/11302).
 A missing job or schedule or a disabled feature returns 404/1003. Another
@@ -11770,7 +11781,7 @@ administrator cannot confirm (403/1002, `details.reason` is `not_creator`).
 A 409/1004 gives `details.reason` of `key_reused` for a changed request under
 the same creator and key, `invalid_state` for a paused schedule at creation
 or an unconfirmable job, or `stale` for a changed schedule version, a pause
-after preview, a lost snapshot, a rollover or an expired preview. Start a
+after preview, a lost snapshot, a calendar rollover or an expired preview. Start a
 fresh preview with a new key after a stale result.
 
 ### Credit Allocations

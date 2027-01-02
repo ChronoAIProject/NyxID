@@ -139,6 +139,13 @@ async fn restart_replay_stop_and_audit() {
         tick(&f.db, true, 50).await.unwrap();
         assert_eq!(stopped["state"], "stopped");
         assert_eq!(stopped["issued"], "10");
+        assert_eq!(
+            f.db.collection::<Document>("credit_refill_items")
+                .count_documents(doc! {"refill_id":&id})
+                .await
+                .unwrap(),
+            3
+        );
         assert_eq!(f.action(&id, "confirm").await, stopped);
         let list = f
             .ok("GET", &format!("{R}?limit=1"), &f.admin, json!({}))
@@ -269,6 +276,12 @@ async fn changed_schedule_expired_preview_and_creator() {
             "stale"
         );
         assert_eq!(f.job(&id).await["state"], "stale");
+        let items = f.db.collection::<Document>("credit_refill_items");
+        assert_eq!(
+            items.count_documents(doc! {"refill_id":&id}).await.unwrap(),
+            1
+        );
+        tick(&f.db, true, 50).await.unwrap();
         assert_eq!(
             f.db.collection::<Document>("credit_refill_items")
                 .count_documents(doc! {})
@@ -279,6 +292,11 @@ async fn changed_schedule_expired_preview_and_creator() {
         body["request_id"] = json!(Uuid::new_v4());
         let id = f.preview(&body).await;
         assert_eq!(other.action(&id, "stop").await["state"], "stopped");
+        assert_eq!(
+            items.count_documents(doc! {"refill_id":&id}).await.unwrap(),
+            1
+        );
+        tick(&f.db, true, 50).await.unwrap();
         assert_eq!(
             f.db.collection::<Document>("credit_refill_items")
                 .count_documents(doc! {})
@@ -502,7 +520,7 @@ async fn frozen_calendar_terms_and_quote_ceiling() {
             .unwrap();
         let grants = f.db.collection::<CreditGrant>("credit_grants");
         grants
-            .update_one(doc! {}, doc! {"$set":{"remaining":Credits::from_whole(5)}})
+            .update_one(doc! {}, doc! {"$set":{"remaining":Credits::from_whole(4)}})
             .await
             .unwrap();
         f.db.collection::<Document>("credit_schedules")
@@ -510,19 +528,34 @@ async fn frozen_calendar_terms_and_quote_ceiling() {
             .await
             .unwrap();
         let id = f.preview(&body).await;
-        assert_eq!(f.job(&id).await["maximum"], "5");
+        assert_eq!(f.job(&id).await["maximum"], "6");
+        grants
+            .update_one(doc! {}, doc! {"$set":{"remaining":Credits::from_whole(3)}})
+            .await
+            .unwrap();
+        f.action(&id, "confirm").await;
+        tick(&f.db, true, 50).await.unwrap();
+        assert_eq!(f.job(&id).await["issued"], "6");
+        assert_eq!(f.job(&id).await["skipped"], 0);
+        let paid = grants
+            .find_one(doc! {"batch_id":&id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paid.amount, Credits::from_whole(6));
+        body["request_id"] = json!(Uuid::new_v4());
+        let id = f.preview(&body).await;
+        assert_eq!(f.job(&id).await["maximum"], "1");
         grants
             .update_one(
-                doc! {},
-                doc! {"$set":{"remaining":Credits::ZERO,"status":"consumed"}},
+                doc! {"schedule_origin":{"$exists":true}},
+                doc! {"$set":{"remaining":Credits::from_pico(3_500_000_000_000).unwrap()}},
             )
             .await
             .unwrap();
         f.action(&id, "confirm").await;
         tick(&f.db, true, 50).await.unwrap();
-        assert_eq!(f.job(&id).await["skipped"], 1);
-        body["request_id"] = json!(Uuid::new_v4());
-        assert_eq!(f.run_refill(&body).await["issued"], "10");
+        assert_eq!(f.job(&id).await["issued"], "0.5");
         for status in ["revoked", "expired"] {
             grants
                 .update_one(
@@ -547,6 +580,12 @@ async fn lost_snapshot_is_stale_and_corrupt_items_fail_closed() {
             .await;
         let job = f.ok("POST", R, &f.admin, body.clone()).await;
         let id = job["id"].as_str().unwrap();
+        let items = f.db.collection::<Document>("credit_refill_items");
+        items
+            .insert_one(doc! {"_id":Uuid::new_v4().to_string(),"refill_id":id,
+            "user_id":Uuid::new_v4().to_string()})
+            .await
+            .unwrap();
         f.db.collection::<Document>("credit_refills")
             .update_one(
                 doc! {"_id":id},
@@ -556,6 +595,22 @@ async fn lost_snapshot_is_stale_and_corrupt_items_fail_closed() {
             .unwrap();
         tick(&f.db, true, 50).await.unwrap();
         assert_eq!(f.job(id).await["state"], "stale");
+        let stale =
+            f.db.collection::<Document>("credit_refills")
+                .find_one(doc! {"_id":id})
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stale.get_str("stale_reason").ok(), Some("snapshot_expired"));
+        assert_eq!(
+            items.count_documents(doc! {"refill_id":id}).await.unwrap(),
+            1
+        );
+        tick(&f.db, true, 50).await.unwrap();
+        assert_eq!(
+            items.count_documents(doc! {"refill_id":id}).await.unwrap(),
+            0
+        );
         body["request_id"] = json!(Uuid::new_v4());
         let id = f.preview(&body).await;
         f.action(&id, "confirm").await;
@@ -663,14 +718,20 @@ async fn preview_spans_pages_before_snapshot_history_expires() {
         assert_eq!(ready["people"], users.len());
         assert_eq!(ready["missing"], users.len());
         assert_eq!(ready["maximum"], "1010");
+        f.action(id, "stop").await;
+        let items = f.db.collection::<Document>("credit_refill_items");
+        let filter = doc! {"refill_id":id};
+        for left in [101, 51, 1, 0] {
+            assert_eq!(items.count_documents(filter.clone()).await.unwrap(), left);
+            tick(&f.db, true, 50).await.unwrap();
+        }
         assert_eq!(
-            f.db.collection::<Document>("credit_refill_items")
-                .count_documents(doc! {"refill_id":id})
+            f.db.collection::<Document>("credit_refills")
+                .count_documents(doc! {"_id":id,"cleanup_pending":true})
                 .await
                 .unwrap(),
-            users.len() as u64
+            0
         );
-        f.action(id, "stop").await;
     })
     .await;
 }
@@ -775,4 +836,326 @@ async fn confirm_detects_a_pause_even_before_preview_finishes() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error["details"]["reason"], "stale");
     assert_eq!(f.job(id).await["state"], "stale");
+}
+
+#[tokio::test]
+async fn consumed_reclaim_blocks_both_modes_before_and_after_preview() {
+    with_snapshot_history(async |f| {
+        let mut body = f
+            .schedule(ScheduleTiming::Calendar, &[f.person().await.0])
+            .await;
+        assert_eq!(f.run_refill(&body).await["issued"], "10");
+        let grants = f.db.collection::<CreditGrant>("credit_grants");
+        let base = grants.find_one(doc! {}).await.unwrap().unwrap();
+        grants
+            .update_one(
+                doc! {"_id":&base.id},
+                doc! {"$set":{"remaining":Credits::ZERO,"status":"consumed"}},
+            )
+            .await
+            .unwrap();
+        let mut ready = Vec::new();
+        for mode in ["fill", "add"] {
+            body["request_id"] = json!(Uuid::new_v4());
+            body["mode"] = json!(mode);
+            let id = f.preview(&body).await;
+            assert_eq!(f.job(&id).await["maximum"], "10");
+            ready.push(id);
+        }
+        let (_, changed) = grants::request_revoke_grant(&f.db, &base.id, None)
+            .await
+            .unwrap();
+        assert!(changed);
+        for id in ready {
+            f.action(&id, "confirm").await;
+            tick(&f.db, true, 50).await.unwrap();
+            let job = f.job(&id).await;
+            assert_eq!(job["issued"], "0");
+            assert_eq!(job["skipped"], 1);
+        }
+        for mode in ["fill", "add"] {
+            body["request_id"] = json!(Uuid::new_v4());
+            body["mode"] = json!(mode);
+            let job = f.run_refill(&body).await;
+            assert_eq!(job["nothing"], 1);
+            assert_eq!(job["maximum"], "0");
+        }
+        assert_eq!(grants.count_documents(doc! {}).await.unwrap(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn preview_continues_past_the_schedule_budget() {
+    let f = Fixture::new().await;
+    crate::services::encrypted_record_census::tests::with_history(&f.db, 300, async {
+        let count = schedules::MAX_RECIPIENTS_PER_TICK + 1;
+        let group = Uuid::new_v4().to_string();
+        let people = (0..count)
+            .map(|_| {
+                doc! {
+                    "_id":Uuid::new_v4().to_string(),"is_active":true,"group_ids":[&group]
+                }
+            })
+            .collect::<Vec<_>>();
+        f.db.collection(USERS).insert_many(people).await.unwrap();
+        let mut body = f
+            .schedule(ScheduleTiming::Calendar, &[f.person().await.0])
+            .await;
+        f.db.collection::<Document>("credit_schedules")
+            .update_one(
+                doc! {},
+                doc! {"$set":{"target_kind":"all_users","target_user_ids":[]}},
+            )
+            .await
+            .unwrap();
+        body["target_kind"] = json!("groups");
+        body["target_group_ids"] = json!([group]);
+        let job = f.ok("POST", R, &f.admin, body).await;
+        let id = job["id"].as_str().unwrap();
+        tick(&f.db, true, 50).await.unwrap();
+        let ready = f.job(id).await;
+        assert_eq!(ready["state"], "ready");
+        assert_eq!(ready["people"], count);
+        assert_eq!(ready["maximum"], (count * 10).to_string());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn preview_intersects_active_organizations_and_deduplicates_members() {
+    with_snapshot_history(async |f| {
+        let mut users = [f.person().await.0, f.person().await.0, f.person().await.0];
+        users.sort();
+        let mut body = f.schedule(ScheduleTiming::Recipient, &users).await;
+        let orgs: Vec<_> = (0..4).map(|_| Uuid::new_v4().to_string()).collect();
+        for (i, org) in orgs.iter().enumerate() {
+            let mut account = test_user(org, UserType::Org);
+            account.is_active = i != 3;
+            f.db.collection(USERS).insert_one(account).await.unwrap();
+        }
+        for (user, org, revoked) in [
+            (0, 0, false),
+            (0, 1, false),
+            (0, 2, false),
+            (1, 1, false),
+            (1, 2, true),
+            (2, 0, false),
+            (2, 3, false),
+        ] {
+            f.db.collection("org_memberships")
+                .insert_one(doc! {
+                    "_id":Uuid::new_v4().to_string(), "org_user_id":&orgs[org],
+                    "member_user_id":&users[user], "revoked_at":revoked.then(bson::DateTime::now)
+                })
+                .await
+                .unwrap();
+        }
+        f.db.collection::<Document>("credit_schedules")
+            .update_one(
+                doc! {},
+                doc! {"$set":{"target_kind":"org_members","target_user_ids":[],
+                "target_org_ids":[&orgs[0],&orgs[1]]}},
+            )
+            .await
+            .unwrap();
+        body["target_kind"] = json!("org_members");
+        body["target_org_ids"] = json!(&orgs[2..]);
+        let job = f.ok("POST", R, &f.admin, body).await;
+        let id = job["id"].as_str().unwrap();
+        tick(&f.db, true, 1).await.unwrap();
+        assert_eq!(f.job(id).await["people"], 1);
+        let items = f.db.collection::<Document>("credit_refill_items");
+        assert_eq!(
+            items
+                .count_documents(doc! {"refill_id":id,"user_id":&users[0]})
+                .await
+                .unwrap(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn recipient_pages_use_creation_time_and_only_elapsed_windows_skip() {
+    with_snapshot_history(async |f| {
+        let mut users = [f.person().await.0, f.person().await.0];
+        users.sort();
+        let body = f.schedule(ScheduleTiming::Recipient, &users).await;
+        let anchor = bson::DateTime::from_chrono(Utc::now() - Duration::hours(25));
+        f.db.collection("credit_schedule_recipients").insert_one(doc! {
+            "_id":Uuid::new_v4().to_string(),"schedule_id":body["schedule_id"].as_str().unwrap(),
+            "recipient_user_id":&users[1],"anchor_at":anchor,"next_due_at":anchor,
+            "is_eligible":true,"created_at":anchor,"updated_at":anchor
+        }).await.unwrap();
+        let job = f.ok("POST", R, &f.admin, body).await;
+        let id = job["id"].as_str().unwrap();
+        let created = bson::DateTime::from_chrono(Utc::now() - Duration::hours(2));
+        f.db.collection::<Document>("credit_refills")
+            .update_one(doc! {"_id":id}, doc! {"$set":{"created_at":created}})
+            .await
+            .unwrap();
+        tick(&f.db, true, 1).await.unwrap();
+        let items = f.db.collection::<Document>("credit_refill_items");
+        for (user, start) in users.iter().zip([created, anchor]) {
+            let item = items
+                .find_one(doc! {"refill_id":id,"user_id":user})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*item.get_datetime("start").unwrap(), start);
+        }
+        f.action(id, "confirm").await;
+        tick(&f.db, true, 50).await.unwrap();
+        let done = f.job(id).await;
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["processed"], 2);
+        assert_eq!(done["skipped"], 1);
+        assert_eq!(done["issued"], "10");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn missing_calendar_record_preserves_the_base_grant_terms() {
+    with_snapshot_history(async |f| {
+        let mut body = f
+            .schedule(ScheduleTiming::Calendar, &[f.person().await.0])
+            .await;
+        assert_eq!(f.run_refill(&body).await["issued"], "10");
+        let grants = f.db.collection::<CreditGrant>("credit_grants");
+        grants
+            .update_one(
+                doc! {},
+                doc! {"$set":{
+                    "remaining":Credits::from_whole(4),"expires_at":bson::Bson::Null,
+                    "scope":{"all_services":false,"service_ids":["limited"]},
+                    "service_limits":[{"key":"limited","service_ids":["limited"],"service_slugs":[],
+                        "limit":Credits::from_whole(8),"consumed":Credits::from_whole(6)}]
+                }},
+            )
+            .await
+            .unwrap();
+        let base = grants.find_one(doc! {}).await.unwrap().unwrap();
+        f.db.collection::<Document>("credit_schedules")
+            .update_one(doc! {}, doc! {"$set":{"amount":Credits::from_whole(20)}})
+            .await
+            .unwrap();
+        f.db.collection::<Document>("credit_schedule_periods")
+            .delete_one(doc! {})
+            .await
+            .unwrap();
+        body["request_id"] = json!(Uuid::new_v4());
+        let id = f.preview(&body).await;
+        assert_eq!(f.job(&id).await["maximum"], "6");
+        f.action(&id, "confirm").await;
+        tick(&f.db, true, 50).await.unwrap();
+        let paid = grants
+            .find_one(doc! {"batch_id":&id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paid.amount, Credits::from_whole(6));
+        assert_eq!(paid.scope, base.scope);
+        assert_eq!(paid.expires_at, base.expires_at);
+        assert_eq!(paid.service_limits[0].limit, paid.amount);
+        assert_eq!(paid.service_limits[0].consumed, Credits::ZERO);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rollover_at_payout_blocks_even_non_expiring_grants() {
+    with_snapshot_history(async |f| {
+        for timing in [ScheduleTiming::Calendar, ScheduleTiming::Recipient] {
+            let mut body = f.schedule(timing, &[f.person().await.0]).await;
+            f.db.collection::<Document>("credit_schedules")
+                .update_one(
+                    doc! {"_id":body["schedule_id"].as_str().unwrap()},
+                    doc! {"$set":{"expiry":{"kind":"never"}}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(f.run_refill(&body).await["issued"], "10");
+            body["mode"] = json!("add");
+            body["request_id"] = json!(Uuid::new_v4());
+            let id = f.preview(&body).await;
+            f.action(&id, "confirm").await;
+            refills::TEST_PAYOUT_NOW
+                .scope(Utc::now() + Duration::days(1), tick(&f.db, true, 50))
+                .await
+                .unwrap();
+            let job = f.job(&id).await;
+            assert_eq!(job["issued"], "0");
+            assert_eq!(
+                f.db.collection::<Document>("credit_grants")
+                    .count_documents(doc! {"batch_id":&id})
+                    .await
+                    .unwrap(),
+                0
+            );
+            if timing == ScheduleTiming::Calendar {
+                assert_eq!(job["state"], "stale");
+                assert_eq!(job["processed"], 0);
+            } else {
+                assert_eq!(job["state"], "completed");
+                assert_eq!(job["skipped"], 1);
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn simultaneous_confirmations_start_one_job() {
+    with_snapshot_history(async |f| {
+        let body = f
+            .schedule(ScheduleTiming::Calendar, &[f.person().await.0])
+            .await;
+        let id = f.preview(&body).await;
+        let (a, b) = tokio::join!(f.action(&id, "confirm"), f.action(&id, "confirm"));
+        assert_eq!(a, b);
+        assert_eq!(a["state"], "running");
+        assert_eq!(
+            f.db.collection::<Document>("security_effect_intents")
+                .count_documents(doc! {"event.event_type":"billing.refill.confirmed",
+                "event.event_data.refill_id":&id})
+                .await
+                .unwrap(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workers_share_a_cursor_and_finish_on_the_last_payment() {
+    with_snapshot_history(async |f| {
+        let users = [f.person().await.0, f.person().await.0];
+        let body = f.schedule(ScheduleTiming::Calendar, &users).await;
+        let id = f.preview(&body).await;
+        f.action(&id, "confirm").await;
+        let (a, b) = tokio::join!(
+            refills::advance(&f.db, &id, 1),
+            refills::advance(&f.db, &id, 1)
+        );
+        a.unwrap();
+        b.unwrap();
+        let done = f.job(&id).await;
+        assert_eq!(done["processed"], 2);
+        assert_eq!(done["issued"], done["maximum"]);
+        assert_eq!(done["state"], "completed");
+        tick(&f.db, true, 50).await.unwrap();
+        for user in users {
+            assert_eq!(
+                f.db.collection::<Document>("credit_grants")
+                    .count_documents(doc! {"recipient_user_id":user})
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    })
+    .await;
 }

@@ -502,8 +502,10 @@ alongside the job's progress.
 ## Ownership and lifecycle rules
 
 Retain `credit_refills` and confirmed `credit_refill_items` as financial
-evidence. Export only the person's own items. Delete unconfirmed items when
-the job ends. Shared jobs include the administrator and audience.
+evidence. Export only the person's own items. An unconfirmed job records
+pending cleanup when it ends. The refill worker deletes those items in
+bounded pages and resumes after a restart. Until deletion, the person's
+own items remain in their export. Shared jobs include the administrator and audience.
 Retain `credit_offers` and `credit_offer_claims` as financial evidence.
 The offer contains shared policy and opaque creator attribution.
 The claim ID ties the grant to the permanent place consumed by that person.

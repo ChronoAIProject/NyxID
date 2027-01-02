@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::org_membership::COLLECTION_NAME as MEMBERSHIPS;
 use crate::services::billing::{database_now, reconcile::continue_reconcile};
 use crate::services::{erasure_admission, org_membership_authority};
 use mongodb::error::ErrorKind;
@@ -6,6 +7,10 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 tokio::task_local! {pub(crate) static SKIP_POSTING: ();}
+#[cfg(test)]
+tokio::task_local! {pub(crate) static TEST_PAYOUT_NOW: DateTime<Utc>;}
+
+const CLEANUP_PAGE: usize = 50;
 
 pub(crate) async fn tick(
     db: &Database,
@@ -28,14 +33,17 @@ pub(crate) async fn tick(
         ) => return Ok(false),
         Err(error) => return Err(error),
     }
-    let mut filter = doc! {"state":{"$in":["previewing","ready","running"]}};
+    let mut filter = doc! {"$or":[
+        {"state":{"$in":["previewing","ready","running"]}},
+        {"state":{"$in":["stopped","stale","failed"]},"confirmed_at":null,"cleanup_pending":true}
+    ]};
     if let Some(cursor) = after.as_deref() {
         filter.insert("_id", doc! {"$gt":cursor});
     }
     let mut ids = db
         .collection::<Document>(JOBS)
         .find(filter)
-        .projection(doc! {"_id":1})
+        .projection(doc! {"_id":1,"state":1})
         .sort(doc! {"_id":1})
         .limit(16)
         .await?;
@@ -46,7 +54,11 @@ pub(crate) async fn tick(
             return Ok(false);
         }
         let id = row.get_str("_id").map_err(|_| corrupt())?;
-        if let Err(error) = advance(&db, id, limit).await {
+        let result = match row.get_str("state").map_err(|_| corrupt())? {
+            "stopped" | "stale" | "failed" => cleanup_page(&db, id).await,
+            _ => advance(&db, id, limit).await,
+        };
+        if let Err(error) = result {
             failure = Some(error);
         }
         *after = Some(id.to_owned());
@@ -56,6 +68,37 @@ pub(crate) async fn tick(
         *after = None;
     }
     failure.map_or(Ok(true), Err)
+}
+
+async fn cleanup_page(db: &Database, id: &str) -> AppResult<()> {
+    // A terminal job cannot gain items. The rows still present are the
+    // restart cursor, including after a partial or concurrent deletion.
+    let items = db.collection::<IdRow>(ITEMS);
+    let mut ids: Vec<_> = items
+        .find(doc! {"refill_id":id})
+        .projection(doc! {"_id":1})
+        .sort(doc! {"user_id":1})
+        .limit(CLEANUP_PAGE as i64 + 1)
+        .await?
+        .map_ok(|row| row.id)
+        .try_collect()
+        .await?;
+    let more = ids.len() > CLEANUP_PAGE;
+    ids.truncate(CLEANUP_PAGE);
+    if !ids.is_empty() {
+        items
+            .delete_many(doc! {"refill_id":id,"_id":{"$in":ids}})
+            .await?;
+    }
+    if !more {
+        db.collection::<Document>(JOBS)
+            .update_one(
+                doc! {"_id":id,"cleanup_pending":true,"confirmed_at":null},
+                doc! {"$unset":{"cleanup_pending":1}},
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn advance(db: &Database, id: &str, limit: usize) -> AppResult<()> {
@@ -82,34 +125,20 @@ pub(crate) async fn advance(db: &Database, id: &str, limit: usize) -> AppResult<
         }
         Err(error) => return Err(error),
     };
-    run_db_only(&db, &(&db, id, state), |tx, (db, id, state)| {
-        Box::pin(async move {
-            let states = if *state == State::Stale {
-                vec!["previewing"]
-            } else {
-                vec!["previewing", "ready", "running"]
-            };
-            let filter = doc! {"_id":*id,"state":{"$in":states}};
-            let update = doc! {
-                "$set":{"state":bson::to_bson(state).map_err(|_|corrupt())?},
-                "$currentDate":{"ended_at":true}
-            };
-            if let Some(row) = db
-                .collection::<Document>(JOBS)
-                .find_one_and_update(filter, update)
-                .session(&mut *tx)
-                .await?
-                && row.get_datetime("confirmed_at").is_err()
-            {
-                db.collection::<Item>(ITEMS)
-                    .delete_many(doc! {"refill_id":*id})
-                    .session(tx)
-                    .await?;
-            }
-            Ok(())
-        })
-    })
-    .await
+    let mut fields = terminal_fields(state)?;
+    let states = if state == State::Stale {
+        fields.insert("stale_reason", "snapshot_expired");
+        vec!["previewing"]
+    } else {
+        vec!["previewing", "ready", "running"]
+    };
+    db.collection::<Document>(JOBS)
+        .update_one(
+            doc! {"_id":id,"state":{"$in":states}},
+            vec![doc! {"$set":fields}],
+        )
+        .await?;
+    Ok(())
 }
 
 async fn advance_page(db: &Database, id: &str, limit: usize) -> AppResult<()> {
@@ -149,10 +178,7 @@ async fn advance_page(db: &Database, id: &str, limit: usize) -> AppResult<()> {
         State::Previewing => {
             let schedule = schedule.ok_or_else(corrupt)?;
             let mut job = job;
-            for _ in 0..schedules::MAX_RECIPIENTS_PER_TICK.div_ceil(limit) {
-                if !continue_reconcile() {
-                    break;
-                }
+            while continue_reconcile() {
                 preview_page(db, &job, &schedule, limit).await?;
                 let next = get(db, id).await?;
                 if next.state != State::Previewing || next.cursor == job.cursor {
@@ -247,15 +273,41 @@ fn base_filter(s: &Schedule, start: DateTime<Utc>, user: &str) -> Document {
     doc! {"$or":[{"_id":&id},{"refill_origin.base_grant_id":&id}]}
 }
 
+#[derive(Deserialize)]
+struct GrantSnapshot {
+    grant: CreditGrant,
+    #[serde(default)]
+    reclaim_revision: i64,
+}
+
+fn grant_projection() -> Document {
+    doc! {"_id":0,"grant":"$$ROOT","reclaim_revision":1}
+}
+
 fn quote(
     job: &Job,
-    period: &Period,
+    period: &mut Period,
     user: &str,
-    grants: &[CreditGrant],
+    grants: &[GrantSnapshot],
     now: DateTime<Utc>,
 ) -> AppResult<Item> {
     let base_id = schedules::grant_id(&job.schedule_id, period.period_start, user);
-    let base = grants.iter().find(|g| g.id == base_id);
+    let base = grants.iter().find(|row| row.grant.id == base_id);
+    if let Some(row) = base {
+        let g = &row.grant;
+        if g.schedule_origin.as_ref().is_none_or(|o| {
+            o.schedule_id != job.schedule_id || o.period_start != period.period_start
+        }) {
+            return Err(corrupt());
+        }
+        period.expires_at = g.expires_at;
+        period.amount = g.amount;
+        period.scope.clone_from(&g.scope);
+        period.service_limits.clone_from(&g.service_limits);
+        period.reason.clone_from(&g.reason);
+    } else if !grants.is_empty() {
+        return Err(corrupt());
+    }
     let mut item = Item {
         id: identity("item", &job.id, user),
         refill_id: job.id.clone(),
@@ -267,7 +319,8 @@ fn quote(
         action: Action::Skip,
         ceiling: Credits::ZERO,
     };
-    if grants.iter().any(|g| {
+    if grants.iter().any(|row| {
+        let g = &row.grant;
         g.recipient_user_id != user
             || (g.id != base_id
                 && (g.schedule_origin.is_some()
@@ -282,24 +335,16 @@ fn quote(
     }) {
         return Err(corrupt());
     }
-    if let Some(g) = base {
-        if g.schedule_origin.as_ref().is_none_or(|o| {
-            o.schedule_id != job.schedule_id || o.period_start != period.period_start
-        }) {
-            return Err(corrupt());
-        }
-        if matches!(
-            g.status,
-            CreditGrantStatus::Revoked | CreditGrantStatus::Expired
-        ) || g.revoke_requested_at.is_some()
-            || g.expires_at.is_some_and(|at| at <= now)
-        {
-            return Ok(item);
-        }
-    } else if !grants.is_empty() {
-        return Err(corrupt());
-    }
-    if period.expires_at.is_some_and(|at| at <= now) {
+    if period.expires_at.is_some_and(|at| at <= now)
+        || base.is_some_and(|row| {
+            row.reclaim_revision > 0
+                || row.grant.revoke_requested_at.is_some()
+                || matches!(
+                    row.grant.status,
+                    CreditGrantStatus::Revoked | CreditGrantStatus::Expired
+                )
+        })
+    {
         return Ok(item);
     }
     if period.amount <= Credits::ZERO {
@@ -309,9 +354,12 @@ fn quote(
         (None, _) => (Action::Seed, period.amount),
         (_, RefillMode::Add) => (Action::Add, period.amount),
         (_, RefillMode::Fill) => {
-            let held =
-                Credits::checked_sum(grants.iter().flat_map(|g| [g.remaining, g.transferred_out]))
-                    .map_err(|_| corrupt())?;
+            let held = Credits::checked_sum(
+                grants
+                    .iter()
+                    .flat_map(|row| [row.grant.remaining, row.grant.transferred_out]),
+            )
+            .map_err(|_| corrupt())?;
             (
                 Action::Fill,
                 period
@@ -329,34 +377,113 @@ fn quote(
     Ok(item)
 }
 
-fn recipient_period(s: &Schedule, job: &Job, recipient: Option<&Recipient>) -> AppResult<Period> {
+fn recipient_period(
+    s: &Schedule,
+    job: &Job,
+    recipient: Option<&Recipient>,
+    at: DateTime<Utc>,
+) -> AppResult<Period> {
     let anchor = recipient.map_or(job.created_at, |r| r.anchor_at);
-    let window = schedules::recipients::recipient_period(s.recurrence, anchor, Utc::now())
-        .map_err(|_| corrupt())?;
+    let window =
+        schedules::recipients::recipient_period(s.recurrence, anchor, at).map_err(|_| corrupt())?;
     Ok(schedules::frozen_period(s, window, window.start))
-}
-
-fn recipient_terms(s: &Schedule, period: &mut Period, rows: &[CreditGrant]) {
-    if s.timing == ScheduleTiming::Recipient
-        && let Some(base) = rows.iter().find(|g| g.schedule_origin.is_some())
-    {
-        period.expires_at = base.expires_at;
-        period.amount = base.amount;
-        period.scope = base.scope.clone();
-        period.service_limits = base.service_limits.clone();
-        period.reason = base.reason.clone();
-    }
 }
 
 fn people_filter() -> Document {
     doc! {"is_active":true,"user_type":{"$ne":"org"},"platform_personal_deleting":{"$ne":true},"platform_personal_retirement_pending":{"$ne":true}}
 }
 
-async fn preview_page(db: &Database, job: &Job, s: &Schedule, limit: usize) -> AppResult<()> {
-    let mut filter = people_filter();
-    if let Some(after) = &job.cursor {
-        filter.insert("_id", doc! {"$gt":after});
+#[derive(Deserialize)]
+struct IdRow {
+    #[serde(rename = "_id")]
+    id: String,
+}
+
+async fn preview_people(
+    db: &Database,
+    job: &Job,
+    s: &Schedule,
+    calendar: Option<&Period>,
+    limit: usize,
+) -> AppResult<Vec<IdRow>> {
+    let targets = match calendar {
+        Some(p) => (
+            p.target_kind,
+            &p.target_user_ids,
+            &p.target_org_ids,
+            &p.target_group_ids,
+        ),
+        None => (
+            s.target_kind,
+            &s.target_user_ids,
+            &s.target_org_ids,
+            &s.target_group_ids,
+        ),
+    };
+    let mut filters = vec![people_filter()];
+    let mut organizations = Vec::new();
+    for (kind, users, orgs, groups) in [
+        targets,
+        (
+            job.target_kind,
+            &job.target_user_ids,
+            &job.target_org_ids,
+            &job.target_group_ids,
+        ),
+    ] {
+        match kind {
+            BillingTargetKind::AllUsers => {}
+            BillingTargetKind::SelectedUsers => filters.push(doc! {"_id":{"$in":users}}),
+            BillingTargetKind::Groups => filters.push(doc! {"group_ids":{"$in":groups}}),
+            BillingTargetKind::OrgMembers => organizations.push(orgs),
+        }
     }
+    let mut membership = doc! {"revoked_at":Bson::Null};
+    if let Some(after) = &job.cursor {
+        filters.push(doc! {"_id":{"$gt":after}});
+        membership.insert("member_user_id", doc! {"$gt":after});
+    }
+    let people = doc! {"$match":{"$and":filters}};
+    let (collection, mut pipeline) = if organizations.is_empty() {
+        (USERS, vec![people, doc! {"$sort":{"_id":1}}])
+    } else {
+        // Start at the requested organizations. One person can satisfy the
+        // two audiences through different active memberships.
+        let ids: Vec<_> = organizations.iter().flat_map(|ids| ids.iter()).collect();
+        let active = snapshot::<IdRow>(
+            db,
+            job,
+            USERS,
+            vec![
+                doc! {"$match":{"_id":{"$in":ids},"is_active":true,"user_type":"org"}},
+                doc! {"$project":{"_id":1}},
+            ],
+        )
+        .await?;
+        let active: Vec<_> = active.into_iter().map(|org| org.id).collect();
+        membership.insert("org_user_id", doc! {"$in":active});
+        let mut pipeline = vec![
+            doc! {"$match":membership},
+            doc! {"$group":{"_id":"$member_user_id","org_ids":{"$addToSet":"$org_user_id"}}},
+        ];
+        for orgs in organizations {
+            pipeline.push(doc! {"$match":{"org_ids":{"$in":orgs}}});
+        }
+        pipeline.extend([
+            doc! {"$sort":{"_id":1}},
+            doc! {"$lookup":{
+                "from":USERS,"localField":"_id","foreignField":"_id",
+                "pipeline":[people,{"$project":{"_id":1}}],"as":"person"
+            }},
+            doc! {"$match":{"person.0":{"$exists":true}}},
+        ]);
+        (MEMBERSHIPS, pipeline)
+    };
+    pipeline.extend([doc! {"$limit":limit as i64+1}, doc! {"$project":{"_id":1}}]);
+    snapshot(db, job, collection, pipeline).await
+}
+
+async fn preview_page(db: &Database, job: &Job, s: &Schedule, limit: usize) -> AppResult<()> {
     let calendar = if let Some(start) = job.calendar_start {
         let mut periods = snapshot::<Period>(
             db,
@@ -375,24 +502,7 @@ async fn preview_page(db: &Database, job: &Job, s: &Schedule, limit: usize) -> A
     } else {
         None
     };
-    let mut pipeline = vec![doc! {"$match":filter}];
-    if job.target_kind == BillingTargetKind::SelectedUsers {
-        pipeline.push(doc! {"$match":{"_id":{"$in":&job.target_user_ids}}})
-    }
-    if let Some(targets) = calendar
-        .as_ref()
-        .filter(|p| p.target_kind == BillingTargetKind::SelectedUsers)
-        .map(|p| &p.target_user_ids)
-        .or_else(|| {
-            (calendar.is_none() && s.target_kind == BillingTargetKind::SelectedUsers)
-                .then_some(&s.target_user_ids)
-        })
-    {
-        pipeline.push(doc! {"$match":{"_id":{"$in":targets}}})
-    }
-    pipeline.extend([doc! {"$sort":{"_id":1}}, doc! {"$limit":limit as i64+1}]);
-    pipeline.extend(targets::person_memberships());
-    let mut people = snapshot::<Person>(db, job, USERS, pipeline).await?;
+    let mut people = preview_people(db, job, s, calendar.as_ref(), limit).await?;
     let more = people.len() > limit;
     people.truncate(limit);
     let mut next = job.clone();
@@ -413,32 +523,31 @@ async fn preview_page(db: &Database, job: &Job, s: &Schedule, limit: usize) -> A
     for person in people {
         let period = match &calendar {
             Some(period) => period.clone(),
-            None => recipient_period(s, job, recipients.get(&person.id))?,
+            None => recipient_period(s, job, recipients.get(&person.id), job.created_at)?,
         };
-        if person.eligible(job, &period) {
-            base_ids.push(schedules::grant_id(&s.id, period.period_start, &person.id));
-            candidates.push((person.id, period));
-        }
+        base_ids.push(schedules::grant_id(&s.id, period.period_start, &person.id));
+        candidates.push((person.id, period));
     }
-    let mut histories: HashMap<String, Vec<CreditGrant>> = HashMap::new();
+    let mut histories: HashMap<String, Vec<GrantSnapshot>> = HashMap::new();
     if !base_ids.is_empty() {
         let filter = doc! {"$or":[
             {"_id":{"$in":&base_ids}},
             {"refill_origin.base_grant_id":{"$in":&base_ids}}
         ]};
-        for grant in snapshot::<CreditGrant>(db, job, GRANTS, vec![doc! {"$match":filter}]).await? {
+        let pipeline = vec![doc! {"$match":filter}, doc! {"$project":grant_projection()}];
+        for row in snapshot::<GrantSnapshot>(db, job, GRANTS, pipeline).await? {
+            let grant = &row.grant;
             let base_id = grant
                 .refill_origin
                 .as_ref()
                 .map_or(&grant.id, |origin| &origin.base_grant_id);
-            histories.entry(base_id.clone()).or_default().push(grant);
+            histories.entry(base_id.clone()).or_default().push(row);
         }
     }
     let mut items = Vec::with_capacity(candidates.len());
     for ((user, mut period), id) in candidates.into_iter().zip(base_ids) {
         let rows = histories.remove(&id).unwrap_or_default();
-        recipient_terms(s, &mut period, &rows);
-        let item = quote(job, &period, &user, &rows, job.created_at)?;
+        let item = quote(job, &mut period, &user, &rows, job.created_at)?;
         if next.people >= MAX_COUNT {
             return Err(corrupt());
         }
@@ -605,20 +714,26 @@ async fn pay_next(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<
     {
         return skip(tx).await;
     }
-    let rows = db.collection::<CreditGrant>(GRANTS);
+    let rows = db.collection::<GrantSnapshot>(GRANTS);
     let filter = base_filter(&schedule, item.start, &item.user_id);
-    let history: Vec<CreditGrant> = rows
+    let history: Vec<GrantSnapshot> = rows
         .find(filter.clone())
+        .projection(grant_projection())
         .session(&mut *tx)
         .await?
         .stream(&mut *tx)
         .try_collect()
         .await?;
-    if history.iter().any(|g| g.active_settlement.is_some()) {
+    if history
+        .iter()
+        .any(|row| row.grant.active_settlement.is_some())
+    {
         return Ok(Step::Pause);
     }
-    recipient_terms(&schedule, &mut period, &history);
-    let current = quote(&job, &period, &item.user_id, &history, now)?;
+    let mut current = quote(&job, &mut period, &item.user_id, &history, now)?;
+    if current.action == Action::Fill {
+        current.ceiling = current.ceiling.min(item.ceiling);
+    }
     let opens_calendar = current.action == Action::Seed
         && schedule.timing == ScheduleTiming::Calendar
         && matches!(
@@ -626,6 +741,7 @@ async fn pay_next(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<
             crate::models::credit_schedule::CreditExpiryPolicy::AfterDays { .. }
         );
     if current.action != item.action
+        || current.ceiling <= Credits::ZERO
         || current.ceiling > item.ceiling
         || (!opens_calendar && current.expires_at != item.expires_at)
     {
@@ -647,9 +763,6 @@ async fn pay_next(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<
         Err(AppError::Conflict(_)) => return skip(tx).await,
         result => result?,
     }
-    if !progress(db, tx, &job, &item, Some(&current)).await? {
-        return skip(tx).await;
-    }
     let grant = if current.action == Action::Seed {
         let mut grant =
             schedules::grants_for_recipients(&schedule, &period, vec![item.user_id.clone()], now)
@@ -667,6 +780,24 @@ async fn pay_next(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<
         api_key_id: None,
         api_key_name: None,
     };
+    // The conditional progress write accepts the payout in the same
+    // transaction as the grant. Check the issuer clock after all fences.
+    let issuer_now = schedules::calendar_now();
+    #[cfg(test)]
+    let issuer_now = TEST_PAYOUT_NOW.try_with(|at| *at).unwrap_or(issuer_now);
+    match schedule.timing {
+        ScheduleTiming::Calendar
+            if schedules::schedule_period(schedule.recurrence, issuer_now).start != item.start =>
+        {
+            end(db, tx, &job, State::Stale).await?;
+            return Ok(Step::Pause);
+        }
+        ScheduleTiming::Recipient if issuer_now >= item.end => return skip(tx).await,
+        _ => {}
+    }
+    if !progress(db, tx, &job, &item, Some(&current)).await? {
+        return skip(tx).await;
+    }
     grants::insert_grants(db, std::slice::from_ref(&grant), Some(tx)).await?;
     if current.action == Action::Seed {
         match schedule.timing {
@@ -720,10 +851,13 @@ async fn progress(
             doc! {"$gt":[bson::DateTime::from_chrono(expiry),"$$NOW"]},
         );
     }
-    let update = doc! {
-        "$set":{"cursor":&item.user_id,"issued":issued},
-        "$inc":{"processed":1_i64,"skipped":i64::from(payout.is_none())}
-    };
+    let mut fields = doc! {"cursor":&item.user_id,"issued":issued};
+    let mut update = doc! {"$inc":{"processed":1_i64,"skipped":i64::from(payout.is_none())}};
+    if job.processed + 1 == job.people {
+        fields.insert("state", "completed");
+        update.insert("$currentDate", doc! {"ended_at":true});
+    }
+    update.insert("$set", fields);
     let jobs = db.collection::<Job>(JOBS);
     if jobs
         .update_one(filter, update)
@@ -789,6 +923,6 @@ async fn current_period(
             .find_one(doc! {"schedule_id":&s.id,"recipient_user_id":&item.user_id})
             .session(tx)
             .await?;
-        recipient_period(s, job, recipient.as_ref())
+        recipient_period(s, job, recipient.as_ref(), schedules::calendar_now())
     }
 }

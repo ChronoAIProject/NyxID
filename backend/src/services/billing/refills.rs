@@ -47,7 +47,7 @@ use crate::{
 mod worker;
 pub(crate) use worker::tick;
 #[cfg(test)]
-pub(crate) use worker::{SKIP_POSTING, advance};
+pub(crate) use worker::{SKIP_POSTING, TEST_PAYOUT_NOW, advance};
 
 pub const READINESS: &str = "billing:refills-v1";
 const MAX_COUNT: i64 = 9_007_199_254_740_991;
@@ -298,15 +298,22 @@ pub async fn create(db: &Database, actor: &AuditActor, body: CreateRefill) -> Ap
     }
 }
 
+fn terminal_fields(state: State) -> AppResult<Document> {
+    Ok(doc! {
+        "state": bson::to_bson(&state).map_err(|_| corrupt())?,
+        "ended_at": "$$NOW",
+        "cleanup_pending": {"$cond":[
+            {"$in":["$state",["previewing","ready"]]}, true, "$$REMOVE"
+        ]}
+    })
+}
+
 async fn end(db: &Database, tx: &mut ClientSession, job: &Job, state: State) -> AppResult<Job> {
     let filter = doc! {
         "_id": &job.id, "cursor": job.cursor.as_deref(),
         "state": bson::to_bson(&job.state).map_err(|_| corrupt())?,
     };
-    let update = doc! {
-        "$set": {"state": bson::to_bson(&state).map_err(|_| corrupt())?},
-        "$currentDate": {"ended_at":true}
-    };
+    let update = vec![doc! {"$set":terminal_fields(state)?}];
     let rows = db.collection::<Job>(JOBS);
     let Some(updated) = rows
         .find_one_and_update(filter, update)
@@ -320,12 +327,6 @@ async fn end(db: &Database, tx: &mut ClientSession, job: &Job, state: State) -> 
             .await?
             .ok_or_else(missing);
     };
-    if updated.confirmed_at.is_none() {
-        db.collection::<Item>(ITEMS)
-            .delete_many(doc! {"refill_id":&job.id})
-            .session(tx)
-            .await?;
-    }
     Ok(updated)
 }
 
