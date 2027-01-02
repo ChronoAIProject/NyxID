@@ -221,6 +221,7 @@ pub(super) fn private_cors(
             "X-NyxID-Account-Deletion-Policy".parse().unwrap(),
         ]))
         .expose_headers([
+            axum::http::HeaderName::from_static(handlers::oauth_app_consent::ACCESS_HEADER),
             axum::http::HeaderName::from_static(mw::assistant_trace::TRACE_HEADER),
             axum::http::HeaderName::from_static("x-nyxid-conversation-id"),
             axum::http::HeaderName::from_static("x-nyxid-turn-id"),

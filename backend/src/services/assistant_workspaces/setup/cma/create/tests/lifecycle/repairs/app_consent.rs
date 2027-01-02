@@ -4,6 +4,8 @@ use crate::{
     services::{consent_service, oauth_client_service},
 };
 
+mod routes;
+
 impl Case {
     async fn enable_consent(&self) -> (String, Vec<String>) {
         let db = &self.state.db;
@@ -184,8 +186,10 @@ async fn creation_commits_the_explicit_union_and_only_replays_the_job_after_with
         ))
     };
     let (a, b) = tokio::join!(submit(), submit());
-    let (created, h) = a.unwrap();
-    let (other, replay) = b.unwrap();
+    let (created, h, first) = a.unwrap();
+    let (other, replay, second) = b.unwrap();
+    assert_eq!(created, first.is_some());
+    assert_eq!(other, second.is_some());
     assert_ne!(created, other);
     assert_eq!(h.id, replay.id);
     assert!(t.agent_posts().await.is_empty());
@@ -246,7 +250,7 @@ async fn an_existing_sign_in_wait_can_only_resume_the_reviewed_job_and_service_s
     ));
     let fresh = get(&t.state, t.p, &id, false).await.unwrap();
     assert_eq!(fresh["consent"]["services"].as_array().unwrap().len(), 2);
-    let response = Box::pin(allow(&t.state, t.p, &id, decision(&fresh)))
+    let (response, _press) = Box::pin(allow(&t.state, t.p, &id, decision(&fresh)))
         .await
         .unwrap();
     assert_eq!(response["job"], id);
@@ -366,7 +370,7 @@ async fn unstamped_creation_can_replace_access_and_resume_the_same_request() {
             original.write_version
         );
         let decision = serde_json::from_value(json!({"review":view["consent"]["review"]})).unwrap();
-        let response = Box::pin(allow(&t.state, t.p, &id, decision)).await.unwrap();
+        let (response, _press) = Box::pin(allow(&t.state, t.p, &id, decision)).await.unwrap();
         assert_eq!(response["job"], id);
         let grant = current().await.unwrap().unwrap();
         assert!(!grant.allow_all_services);
@@ -392,6 +396,127 @@ async fn unstamped_creation_can_replace_access_and_resume_the_same_request() {
         assert_eq!(posts[0].body, posts[1].body);
         t.state.db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_accepted_creation_waits_for_access_without_another_submission_or_external_sign_in() {
+    let t = Box::pin(Case::new()).await;
+    let (client, _) = t.enable_consent().await;
+    t.require(json!(["model"]));
+    let body = t.choice_body().await;
+    let id = t.confirm_and_wait(body).await;
+    let before = load(&t.state, t.p, &id).await.unwrap();
+    let (run, c) = parts(&before).unwrap();
+    assert_eq!(c.operation.as_deref(), Some("job"));
+    assert!(c.consent_stamp.is_some());
+    t.remote.lock().unwrap().waiting = true;
+    for disabled in [false, true] {
+        if disabled {
+            t.state
+                .db
+                .collection::<Document>(oauth_client::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&client},
+                    doc! {"$unset":{"caller_service_id":1}},
+                )
+                .await
+                .unwrap();
+        }
+        let view = t.tick(&id).await;
+        assert_eq!(view["status"], "waiting");
+        assert_eq!(view["action"], "allow");
+        assert!(view["login_url"].is_null());
+        assert!(view["poll_after_seconds"].is_number());
+    }
+    t.remote.lock().unwrap().waiting = false;
+    t.tick(&id).await;
+    assert_eq!(t.settled(&id).await["status"], "ready");
+    let after = load(&t.state, t.p, &id).await.unwrap();
+    let (resumed, saved) = parts(&after).unwrap();
+    assert_eq!(saved.operation, c.operation);
+    assert_eq!(resumed.steps[1].key, run.steps[1].key);
+    assert_eq!(t.agent_posts().await.len(), 1);
+    assert!(
+        t.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.url.path() != "/api/v1/nyxid-access")
+    );
+    t.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn sandbox_and_workspace_offer_sign_in_only_until_the_job_records_approval() {
+    let t = Box::pin(Case::new()).await;
+    let id = Box::pin(t.new_box()).await;
+    t.remote.lock().unwrap().waiting = true;
+    t.tick(&id).await;
+    t.require(json!(["model"]));
+    let (client, _) = t.enable_consent().await;
+    let db = &t.state.db;
+    let journal = t.creation_row(&id).await;
+    assert!(journal.waiting_for_cma_credentials);
+    let parent = sandboxes::get_owned(db, &journal.user_id, &journal.sandbox_ref_id)
+        .await
+        .unwrap();
+    let login = format!("{}/auth/login", t.server.uri());
+    let projections = async || {
+        let list = sandboxes::list(db, &journal.user_id, None).await.unwrap();
+        let listed = list
+            .sandboxes
+            .into_iter()
+            .find(|row| row.id == parent.id)
+            .unwrap();
+        [
+            listed,
+            sandboxes::owner_dto(db, &parent).await.unwrap(),
+            sandboxes::dto_with_creation(db, &parent, &journal).await,
+        ]
+    };
+    let view = get(&t.state, t.p, &id, false).await.unwrap();
+    assert_eq!(view["login_url"], login);
+    for dto in projections().await {
+        let setup = json!(dto.setup_requirement);
+        assert_eq!(setup["kind"], "cma_consent");
+        assert_eq!(setup["login_url"], login);
+    }
+    let decision = serde_json::from_value(json!({"review":view["consent"]["review"]})).unwrap();
+    Box::pin(allow(&t.state, t.p, &id, decision)).await.unwrap();
+    t.wait(&id, |h| {
+        parts(h).unwrap().1.action.as_deref() == Some("sign_in")
+    })
+    .await;
+    for disabled in [false, true] {
+        if disabled {
+            db.collection::<Document>(oauth_client::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&client},
+                    doc! {"$unset":{"caller_service_id":1}},
+                )
+                .await
+                .unwrap();
+        }
+        let waiting = get(&t.state, t.p, &id, false).await.unwrap();
+        assert_eq!(waiting["status"], "waiting");
+        assert!(waiting["poll_after_seconds"].is_number());
+        assert!(waiting["login_url"].is_null());
+        for dto in projections().await {
+            if disabled {
+                assert!(dto.setup_requirement.is_none());
+            } else {
+                assert_eq!(
+                    json!(dto.setup_requirement),
+                    json!({
+                        "kind":"cma_consent", "sandbox_id":parent.id, "generation":parent.generation
+                    })
+                );
+            }
+        }
+    }
+    assert_eq!(t.agent_posts().await.len(), 1);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -550,7 +675,7 @@ async fn sign_in_alone_continues_the_same_creation_without_replacing_access() {
 }
 
 #[tokio::test]
-async fn clearing_the_service_restores_sign_in_for_a_stamped_job() {
+async fn clearing_the_service_keeps_sign_in_hidden_for_a_stamped_job() {
     let t = Box::pin(Case::new()).await;
     let (client, _) = t.enable_consent().await;
     t.require(json!(["model"]));
@@ -559,6 +684,7 @@ async fn clearing_the_service_restores_sign_in_for_a_stamped_job() {
     let id = Box::pin(t.confirm_and_wait(body)).await;
     let wait = get(&t.state, t.p, &id, false).await.unwrap();
     assert_eq!(wait["action"], "allow");
+    assert!(wait["login_url"].is_null());
     assert_eq!(wait["consent"]["replaces_all"], false);
     assert_eq!(wait["consent"]["services"][0]["preselected"], true);
     let db = &t.state.db;
@@ -569,13 +695,11 @@ async fn clearing_the_service_restores_sign_in_for_a_stamped_job() {
         )
         .await
         .unwrap();
-    let sign_in = get(&t.state, t.p, &id, false).await.unwrap();
-    assert_eq!(sign_in["action"], "sign_in");
-    assert!(sign_in.get("consent").is_none());
-    assert_eq!(
-        sign_in["login_url"],
-        format!("{}/auth/login", t.server.uri())
-    );
+    let waiting = get(&t.state, t.p, &id, false).await.unwrap();
+    assert_eq!(waiting["action"], "allow");
+    assert!(waiting.get("consent").is_none());
+    assert!(waiting["login_url"].is_null());
+    assert!(waiting["poll_after_seconds"].is_number());
     t.tick(&id).await;
     t.tick(&id).await;
     assert_eq!(t.settled(&id).await["status"], "ready");

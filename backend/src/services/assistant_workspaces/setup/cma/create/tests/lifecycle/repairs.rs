@@ -54,7 +54,7 @@ impl Case {
     }
 
     async fn confirm_and_wait(&self, body: Value) -> String {
-        let (accepted, v) = Box::pin(confirm(
+        let (accepted, v, _) = Box::pin(confirm(
             &self.state,
             self.p,
             &Uuid::new_v4().to_string(),

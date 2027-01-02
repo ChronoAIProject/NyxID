@@ -10,6 +10,24 @@ use url::Url;
 use super::url_validation::{AddressClass, address_class, is_cloud_metadata_host};
 use crate::errors::{AppError, AppResult};
 
+pub(crate) fn signed_service_base(raw: &str) -> Option<Url> {
+    if raw.len() > 2048 {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
+}
+
 tokio::task_local! {
     pub(crate) static INTERNAL_CALLER: &'static str;
 }

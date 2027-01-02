@@ -5294,6 +5294,10 @@ the person's sign-in or same-client access token.
 | `access_token`, `token_type`, `expires_in` | First access token, `Bearer`, 300 seconds |
 | `limited` | Boolean, currently `false` |
 
+An app can ask whether the exchange is offered to it. Send an empty JSON
+object with HTTP Basic and no proof. See
+[the order of these checks](OIDC.md#acting-for-a-caller).
+
 The token's resources always contain the configured service's own address.
 All other resources correspond to currently usable connections on the person's
 list. No refresh token is returned. Exchange the handle at `POST /oauth/token` using form
@@ -6347,8 +6351,26 @@ an unrestricted grant. Show the [replacement notice](OIDC.md#app-consent-inside-
 and label the action **Allow only these**. The grant must match the reviewed
 fingerprint. Keep the old scopes and expiry and add any missing reviewed scopes. Warn that Machine access ends only when `ends_machine_access` is true. Success returns 204
 without a redirect. Replaying the same live decision leaves the grant and
-activity unchanged. A changed or expired review returns 409. Prepare again
+its consent activity unchanged. A changed or expired review returns 409. Prepare again
 with the registered defaults after a failed approval.
+
+An approval here, in a workspace, on a waiting panel or on a creation
+card triggers the [signed call to the app](OIDC.md#receiving-access-after-approval).
+The approval status and body stay the same for every delivery outcome.
+Read `X-NyxID-App-Access` on the private response. The value `ready`
+means the app returned 204. A UUID allows another attempt. The value
+`pending` ends attempts and leaves pickup to the next personal call.
+Keep a retry ID only in memory on the open page.
+
+#### POST /api/v1/users/me/app-consent/retry
+
+Send only `{"retry_id":"<UUID>"}` from the same first-party browser session.
+NyxID consumes the ID once, checks the session, grant and caller service
+again and sends a newly signed request. A 204 ends retries. A 202 permits
+another attempt only if the header contains a new UUID. Replayed, expired
+or mismatched IDs send nothing. The limit is five repeats in two minutes
+from the original approval. Stop on navigation, sign-out or page close.
+Never resubmit an approval, card or creation to repeat this call.
 
 #### GET /api/v1/users/me/consents
 
@@ -10459,7 +10481,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/places` | Query `workspace` and `sandbox`. Returns that Sandbox's choices with parent, label, blockers, opaque review and the same optional app consent. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations` | One UUID `Idempotency-Key` and closed JSON up to 64 KiB. Send `workspace`, `parent` (kind `new` or `workspace` with both `sandbox_id` and `workspace_id`), `review`, `name` (trimmed, no control characters, 1–64 characters and at most 80 UTF-8 bytes), `system_prompt` (1–8192), `preset` (`guarded` or `autonomous`), `duration_days` (1, 7, 14 or 30), `payer` (`self`) and boolean `connects`. When a choice has `consent`, include `consent_review` from its signed `consent.review`. The personal browser press adds any displayed services and queues the job in one transaction. An existing all-services grant leaves the job unstamped and the grant unchanged. Returns 202 progress or 200 replay. Changed input conflicts. A replay after cleanup returns 410. A new key at the per-person limit returns 409 `cma_creation_limit_reached`. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/jobs` | Query `workspace` and optional `cursor`. Up to 20 jobs for this person, newest first, with `check_first` and `next_cursor`. Alternatively query only `open=true` for `limit` and all this person's unfinished, unstopped `jobs` across workspaces with `workspace`, `workspace_name` and `can_cancel`. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}` | Owner progress with status, step, elapsed time, phase, permission, expiry and observed IDs. Poll using `poll_after_seconds` until null. If a cancelled or expired job reports `cma_sandbox_slot_held`, the [form](chat/14-guild.md#personal-cma-agents) continues limited progress reads, including when recovery binds the Sandbox before reporting the agent ID. Waiting actions are `allow`, `sign_in` and `review`. A credential wait keeps polling. With app consent enabled, a synchronous `409 consent_required` without resource or operation IDs also starts a wait for an unstamped job. With an enabled app and a verified service list, the wait returns `allow` and `consent` alongside the verified `login_url`. With the setting off, `sign_in` uses a nullable `login_url` from the confirmed deployment. A failed or cancelled job can report a display-only `agent_id` with `check_first: true`, including an ID found by later recovery. Failure reasons include `cma_parent_unavailable`, `cma_permission_absent`, `cma_agent_deleted` and `cma_link_changed`. For a changed link, use `permission` to distinguish `none` from `unknown`. When `check_first` is true show the job and inventory without offering repeat creation, except for `cma_agent_start_failed`. This reason requires a failed CMA operation at step `cma_agent`, permission `none`, no registration and a matching owner and parent on a single read of the named agent with status `failed`, `deleting` or `deleted`. An inconclusive read keeps the original failure reason and warning. Show the unlinked ID and allow a new creation only after explicit confirmation with a new key. A nullable `slot_reason` reports `cma_sandbox_slot_held` separately from failure or cancellation. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}` | Owner progress with status, step, elapsed time, phase, permission, expiry and observed IDs. Poll using `poll_after_seconds` until null. If a cancelled or expired job reports `cma_sandbox_slot_held`, the [form](chat/14-guild.md#personal-cma-agents) continues limited progress reads, including when recovery binds the Sandbox before reporting the agent ID. Waiting actions are `allow`, `sign_in` and `review`. A credential wait keeps polling. With app consent enabled, a synchronous `409 consent_required` without resource or operation IDs also starts a wait for an unstamped job. With an enabled app and a verified service list, the wait returns `allow` and `consent`. Only a job without a recorded approval offers the verified `login_url` below the review, or `sign_in` alone when the setting is off. A job with a recorded approval keeps `allow` and a null `login_url` even if the service setting is cleared. A failed or cancelled job can report a display-only `agent_id` with `check_first: true`, including an ID found by later recovery. Failure reasons include `cma_parent_unavailable`, `cma_permission_absent`, `cma_agent_deleted` and `cma_link_changed`. For a changed link, use `permission` to distinguish `none` from `unknown`. When `check_first` is true show the job and inventory without offering repeat creation, except for `cma_agent_start_failed`. This reason requires a failed CMA operation at step `cma_agent`, permission `none`, no registration and a matching owner and parent on a single read of the named agent with status `failed`, `deleting` or `deleted`. An inconclusive read keeps the original failure reason and warning. Show the unlinked ID and allow a new creation only after explicit confirmation with a new key. A nullable `slot_reason` reports `cma_sandbox_slot_held` separately from failure or cancellation. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/consent` | Personal browser only. Send `{"review": consent.review}` for a job waiting on `allow`. Returns progress for the same job. A changed selection returns 409. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/cancel` | Send `{}` before permission dispatch. Returns progress. A spent decision conflicts. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-creations/{job}/review` | For `session_only: false`, read current workspace name, owner, role, place, rules, duration, payer, connection, `active_until` and `can_confirm`. After permission dispatch, `session_only: true` returns only `workspace` and `review` alongside the flag. If the agent is deleting or deleted, a permission review ends the job and returns 409 `cma_agent_deleted`. Refresh progress to see the ID. |
@@ -10561,7 +10583,9 @@ browser session and trusted Origin. Preparation returns the same fields as
 A changed selection or expired proof requires a fresh review.
 
 When creation waits for the owner's access, including an expired CMA sign-in,
-show the approval and **Sign in to CMA** together. Signing in keeps the
+show the approval and **Sign in to CMA** together until the workspace job
+records approval. From then on the [Sandbox setup requirement](chat/12-cma-sessions.md#owner-approval-for-cma-creation)
+omits `login_url` and disappears if the caller service is cleared. Signing in keeps the
 existing grant. Until CMA accepts a creation request approved for named
 services, the owner must review the list again if the required services
 change or permission is withdrawn.

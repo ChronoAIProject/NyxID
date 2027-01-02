@@ -713,11 +713,12 @@ that no Sandbox exists. Hold the place until confirmed and report
 `cma_sandbox_slot_held` on the job and choice.
 A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
 
-With caller bindings and key renewal enabled, every wait for the person's
-access offers two ways forward, even when only the CMA sign-in has expired.
+With caller bindings and key renewal enabled, a job without recorded approval
+offers two ways forward, even when only the CMA sign-in has expired.
 The Sandboxes page, chat card and workspace form show
 [Allow](../API.md#cma-creation-consent) above **Sign in to CMA**.
-The setup requirement has `kind: "cma_consent"`, `sandbox_id`, `generation` and `login_url`.
+The setup requirement has `kind: "cma_consent"`, `sandbox_id`, `generation` and
+an optional `login_url`.
 The review checks the held reservation, creation journal, operation and
 deployment, then uses the current quota list. For an unrestricted grant,
 [Allow only these](../OIDC.md#app-consent-inside-nyxid) replaces access to
@@ -743,7 +744,18 @@ In two other cases, signing in alone is enough.
 
 NyxBot sends one notice for the wait. Polling and timeout rules stay in force.
 
-With caller bindings off, when the exact Agent creation operation reports `waiting_for_connection`
+Once the workspace job records approval, the form and the corresponding
+Sandbox both hide the sign-in link. NyxID matches the owner, creation step
+key and Sandbox generation. A review can still be offered without a link.
+If that review is no longer available (409), show ordinary progress.
+If the request fails because of a network error, rate limit or server error,
+offer **Refresh** to load the review again.
+If the caller service or renewal is disabled, the approved job keeps polling
+and the Sandbox omits `setup_requirement`. As on the creation card, approval
+[asks the app to pick up access](../OIDC.md#receiving-access-after-approval)
+in the same request. The browser receives no delivery URL.
+
+Without recorded approval and with caller bindings off, when the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating
 Sandbox includes `setup_requirement: { "kind": "cma_credentials", "login_url": "https://cma.example/auth/login" }`
 in the owner list, detail and pending `recover_creation` result (`sandbox`).

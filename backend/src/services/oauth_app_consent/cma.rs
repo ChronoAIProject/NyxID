@@ -367,7 +367,7 @@ impl Waiting {
         browser: Browser,
         proof: &str,
         actor: &AuditActor,
-    ) -> AppResult<()> {
+    ) -> AppResult<after_press::Press> {
         let approval = self.plan.verify(state, browser, &self.purpose, proof)?;
         let db = &state.db;
         transaction_service::run_db_only(
@@ -394,6 +394,7 @@ impl Waiting {
                 })
             },
         )
-        .await
+        .await?;
+        Ok(approval.after_press())
     }
 }

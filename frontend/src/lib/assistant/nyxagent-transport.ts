@@ -885,6 +885,7 @@ export class NyxAgentTransport {
     const acknowledgement = nyxAgentAcknowledgementSchema.parse(
       await assistantJson(approval ? endpoint + "/cma-consent" : endpoint, {
         method: "POST",
+        appApproval: Boolean(approval),
         body: approval ? { review: consentReview } : { decision, ...(acceptReducedScope ? { accept_reduced_scope: true } : {}) },
       }),
     );

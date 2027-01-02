@@ -66,7 +66,7 @@ const missingConnection = z.object({
 function useApproval(endpoint?: string, generation?: number) {
   const owner = useAuthStore(state => state.user?.id);
   const [attempt, retry] = useState(0);
-  const [result, setResult] = useState<{ key: string; consent?: Consent; missing?: string }>();
+  const [result, setResult] = useState<{ key: string; consent?: Consent; missing?: string; noReview?: boolean }>();
   const key = JSON.stringify([owner, endpoint, generation, attempt]);
   useEffect(() => {
     if (!owner || !endpoint) return;
@@ -79,13 +79,14 @@ function useApproval(endpoint?: string, generation?: number) {
         const details = error instanceof ApiError && error.status === 403
           && error.errorResponse.error === "missing_access"
           ? missingConnection.safeParse(error.errorResponse.details) : undefined;
-        setResult({ key, missing: details?.data?.target });
+        setResult({ key, missing: details?.data?.target, noReview: error instanceof ApiError && error.status === 409 });
       });
     return () => abort.abort();
   }, [key, owner, endpoint, generation]);
   return {
     consent: key === result?.key ? result.consent : undefined,
     missing: key === result?.key ? result.missing : undefined,
+    noReview: key === result?.key && result.noReview,
     failed: !endpoint || !owner || (key === result?.key && !result.consent),
     refresh: () => retry(n => n + 1),
   };
@@ -104,17 +105,31 @@ function WaitingApproval({ endpoint, generation, login, t }: {
 }) {
   const access = useApproval(endpoint, generation);
   const [state, setState] = useState<"ready" | "busy" | "done" | "error">("ready");
+  const [delivered, setDelivered] = useState<boolean>();
   async function allow() {
     if (!access.consent || state !== "ready") return;
+    setDelivered(undefined);
     setState("busy");
     try {
-      await assistantJson(endpoint, { method: "POST", body: { generation, review: access.consent.review }, reportErrors: false });
+      await assistantJson(endpoint, {
+        method: "POST", appApproval: setDelivered,
+        body: { generation, review: access.consent.review }, reportErrors: false,
+      });
       setState("done");
     } catch {
       setState("error");
     }
   }
-  if (state === "done") return <p role="status">{t("Access granted. You can go back to what you were doing.")}</p>;
+  if (state === "done") return <div role="status" className="space-y-2">
+    <p>{t("Access granted. You can go back to what you were doing.")}</p>
+    {delivered === false && access.consent && (
+      <p>{t("{{app}} will pick up your access on your next call with your own NyxID sign-in.", { app: access.consent.client_name })}</p>
+    )}
+  </div>;
+  // A recorded workspace approval can outlive the optional review offer.
+  if (access.noReview && !login) return <p role="status">
+    {t("Preparing your environment. This allocation stays in use while the request is being confirmed.")}
+  </p>;
   if (state === "error" || access.failed) return <div role="alert">
     <p>{t("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
     <Button onClick={() => { setState("ready"); access.refresh(); }}>{t("Refresh")}</Button>

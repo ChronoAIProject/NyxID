@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
+import { cmaQueryKeys } from "@/hooks/use-assistant-cma-sandboxes";
 import { accountKey, useWorkspaceChange, useWorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { changes, workspaceRefresh } from "@/hooks/workspace-refresh";
 import { appI18n } from "@/i18n";
@@ -41,7 +42,7 @@ let deletedOnReview: boolean;
 let jobs: Progress[];
 let reads: string[];
 let writes: { path: string; body: unknown; key: string | null }[];
-let post: () => Response;
+let post: () => Response | Promise<Response>;
 const button = (name: string) => screen.getByRole("button", { name });
 const create = () => button("Create and link agent");
 const radio = (name: RegExp) => screen.getByRole("radio", { name });
@@ -1206,6 +1207,66 @@ const consent = {
   services: [{ id: "first", name: "Model connection", slug: "model" },
              { id: "second", name: "Storage", slug: "disk" }],
 };
+
+it.each([
+  ["create", false], ["create", true], ["allow", false], ["allow", true],
+] as const)("retries only the workspace access call after %s (left = %s)", async (action, left) => {
+  const cached = { sandboxes: [{ setup_requirement: { login_url: "https://cma.example/auth/login" } }] };
+  client.setQueryData(cmaQueryKeys.sandboxes("owner"), cached);
+  client.setQueryData(cmaQueryKeys.sandboxes("other"), cached);
+  client.setQueryData(cmaQueryKeys.sandbox("owner", "box"), cached.sandboxes[0]);
+  client.setQueryData(cmaQueryKeys.sandbox("other", "box"), cached.sandboxes[0]);
+  if (action === "create") choices = [{ ...place("Tools"), consent }];
+  else current = { ...running, status: "waiting", action: "allow", consent, poll_after_seconds: null };
+  await fill();
+  fireEvent.click(radio(action === "create" ? /Build/ : /New Sandbox/));
+  if (action === "allow") fireEvent.click(create());
+  await screen.findByText("Model connection");
+  const press = action === "create" ? create() : button("Allow");
+  const id = "1de80dbc-c973-46e9-bad4-fe607fa0ad48";
+  const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
+  post = async () => {
+    await new Promise(resolve => window.setTimeout(resolve, 5000));
+    return Response.json(ready, { headers: { "X-NyxID-App-Access": id } });
+  };
+  vi.useFakeTimers();
+  try {
+    await act(async () => { fireEvent.click(press); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(client.getQueryData(cmaQueryKeys.sandboxes("owner"))).toEqual(cached);
+    expect(client.getQueryData(cmaQueryKeys.sandbox("owner", "box"))).toEqual(cached.sandboxes[0]);
+    if (left) window.dispatchEvent(new PopStateEvent("popstate"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(writes.map(w => w.path)).toEqual(action === "create" ? [base] : [base, base + "/job/consent"]);
+    if (left) expect(send).not.toHaveBeenCalled();
+    else expect(send).toHaveBeenCalledExactlyOnceWith("/api/v1/users/me/app-consent/retry",
+      expect.objectContaining({ body: JSON.stringify({ retry_id: id }) }));
+    expect(client.getQueryData(cmaQueryKeys.sandboxes("owner"))).toBeUndefined();
+    expect(client.getQueryData(cmaQueryKeys.sandbox("owner", "box"))).toBeUndefined();
+    expect(client.getQueryData(cmaQueryKeys.sandboxes("other"))).toEqual(cached);
+    expect(client.getQueryData(cmaQueryKeys.sandbox("other", "box"))).toEqual(cached.sandboxes[0]);
+  } finally {
+    send.mockRestore();
+  }
+});
+
+it("keeps polling an approved creation while there is no review or sign-in link", async () => {
+  choices = [{ ...place("Tools"), consent }];
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await screen.findByText("Model connection");
+  current = { ...running, status: "waiting", action: "allow" };
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes[0]?.body).toMatchObject({ consent_review: "signed" });
+  expect(screen.queryByText(/couldn’t verify the services/)).toBeNull();
+  expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  current = ready;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByText("Your agent is ready to take work.")).toBeVisible();
+});
 
 it("shows both services for the selected place and sends only its signed proof", async () => {
   choices = [{ ...place("Tools"), consent }];

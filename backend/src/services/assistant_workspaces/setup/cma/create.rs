@@ -2,6 +2,7 @@
 use super::super::schema;
 use super::*;
 use crate::models::workspace_proposal::{CmaSetup, Creation};
+use crate::services::oauth_app_consent::after_press::Press;
 use crate::services::{assistant_cma_sandbox_service as sandboxes, assistant_team_service as team};
 use apply::Ticket;
 use links::Context;
@@ -9,7 +10,7 @@ use reqwest::StatusCode;
 use serde::Serialize;
 
 mod consent;
-pub(crate) use consent::{Allow, allow};
+pub(crate) use consent::{Allow, allow, sandbox_sign_in_allowed};
 mod permission;
 mod worker;
 pub(crate) use permission::{Accept, Permit, review};
@@ -341,12 +342,12 @@ pub(crate) async fn confirm(
     p: Person,
     key: &str,
     form: Form,
-) -> Result<(bool, Value)> {
-    let (accepted, job) = record_confirmation(state, p, key, form).await?;
+) -> Result<(bool, Value, Option<Press>)> {
+    let (accepted, job, press) = record_confirmation(state, p, key, form).await?;
     if accepted {
         apply::kick(state, &job.id);
     }
-    Ok((accepted, consent::present(state, p, &job).await?))
+    Ok((accepted, consent::present(state, p, &job).await?, press))
 }
 
 async fn record_confirmation(
@@ -354,7 +355,7 @@ async fn record_confirmation(
     p: Person,
     key: &str,
     mut form: Form,
-) -> Result<(bool, Proposal)> {
+) -> Result<(bool, Proposal, Option<Press>)> {
     p.revalidate(state).await?;
     let key = Uuid::parse_str(key).map_err(|_| Error::Invalid)?;
     // The proof expires. Retries identify the durable form, never its JWT.
@@ -367,6 +368,7 @@ async fn record_confirmation(
     let rows = db.collection::<Proposal>(COLLECTION_NAME);
     let existing = rows.find_one(lookup.clone()).await?;
     let mut accepted = false;
+    let mut press = None;
     let record = if let Some(r) = existing {
         r
     } else {
@@ -471,6 +473,9 @@ async fn record_confirmation(
             "cma_creation_limit_reached",
         ))?;
         accepted = created;
+        if created {
+            press = approval.map(|a| a.after_press());
+        }
         r
     };
     let saved = store::open_intent(state, &record).await?;
@@ -488,7 +493,7 @@ async fn record_confirmation(
             e
         }
     })?;
-    Ok((accepted, job))
+    Ok((accepted, job, press))
 }
 
 fn parts(h: &Proposal) -> Result<(&Creation, &CmaSetup)> {

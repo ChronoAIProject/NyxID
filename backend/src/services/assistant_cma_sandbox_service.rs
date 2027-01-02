@@ -1035,7 +1035,8 @@ pub enum SandboxSetupRequirement {
     CmaConsent {
         sandbox_id: String,
         generation: i64,
-        login_url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        login_url: Option<String>,
     },
 }
 
@@ -1185,12 +1186,12 @@ struct CreationHints {
     deployment_fingerprint: String,
 }
 
-fn project_creation(
+async fn project_creation(
+    db: &Database,
     row: &AssistantCmaSandbox,
     hints: Option<&CreationHints>,
     deployment: Option<&(String, String)>,
-    inside: bool,
-) -> SandboxDto {
+) -> AppResult<SandboxDto> {
     let mut dto = SandboxDto::from(row);
     if let Some(hints) = hints {
         dto.cancel_creation_available = hints.cancellable;
@@ -1200,21 +1201,32 @@ fn project_creation(
             && row.operation_id == hints.operation_id
             && let Some((fingerprint, login_url)) = deployment
             && *fingerprint == hints.deployment_fingerprint
+            && let Some(key) = row.idempotency_key.as_deref()
         {
-            dto.setup_requirement = Some(if inside {
-                SandboxSetupRequirement::CmaConsent {
-                    login_url: login_url.clone(),
-                    sandbox_id: row.id.clone(),
-                    generation: row.generation,
-                }
-            } else {
-                SandboxSetupRequirement::CmaCredentials {
-                    login_url: login_url.clone(),
-                }
-            });
+            let sign_in = super::assistant_workspaces::setup::cma::create::sandbox_sign_in_allowed(
+                db,
+                &row.user_id,
+                key,
+                row.generation,
+            )
+            .await?;
+            let login_url = sign_in.then(|| login_url.clone());
+            dto.setup_requirement =
+                if super::oauth_app_consent::cma::registration(db, &row.cma_service_id)
+                    .await?
+                    .is_some()
+                {
+                    Some(SandboxSetupRequirement::CmaConsent {
+                        login_url,
+                        sandbox_id: row.id.clone(),
+                        generation: row.generation,
+                    })
+                } else {
+                    login_url.map(|login_url| SandboxSetupRequirement::CmaCredentials { login_url })
+                };
         }
     }
-    dto
+    Ok(dto)
 }
 
 pub(crate) async fn dto_with_creation(
@@ -1251,12 +1263,12 @@ pub(crate) async fn dto_with_creation(
     } else {
         None
     };
-    let inside = deployment.is_some()
-        && matches!(
-            super::oauth_app_consent::cma::registration(db, &row.cma_service_id).await,
-            Ok(Some(_))
-        );
-    project_creation(row, Some(&hints), deployment.as_ref(), inside)
+    project_creation(db, row, Some(&hints), deployment.as_ref())
+        .await
+        .unwrap_or_else(|_| SandboxDto {
+            cancel_creation_available: hints.cancellable,
+            ..SandboxDto::from(row)
+        })
 }
 
 /// One local journal projection per page, without keys or recovery material.
@@ -1298,12 +1310,7 @@ async fn owner_dtos(db: &Database, rows: &[AssistantCmaSandbox]) -> AppResult<Ve
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let hint = hints.get(&row.id).copied();
-        let inside = hint.is_some_and(|h| h.waiting_for_cma_credentials)
-            && deployment.is_some()
-            && super::oauth_app_consent::cma::registration(db, &row.cma_service_id)
-                .await?
-                .is_some();
-        result.push(project_creation(row, hint, deployment.as_ref(), inside));
+        result.push(project_creation(db, row, hint, deployment.as_ref()).await?);
     }
     Ok(result)
 }
