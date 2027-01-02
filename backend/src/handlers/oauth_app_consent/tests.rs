@@ -159,7 +159,10 @@ async fn simultaneous_allow_records_one_grant_and_one_activity_without_code_or_r
     assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
     let grant = f.grant().await.unwrap();
     assert!(!grant.allow_all_services);
-    assert_eq!(grant.allowed_service_ids, Some(vec![f.service.clone()]));
+    assert_eq!(
+        grant.allowed_service_ids.as_deref(),
+        Some(std::slice::from_ref(&f.service))
+    );
     assert_eq!(grant.scopes, "email openid profile proxy roles");
     assert_eq!(f.post(ALLOW, decision).await.0, StatusCode::NO_CONTENT);
     assert_eq!(f.grant().await.unwrap().write_version, grant.write_version);
@@ -406,7 +409,10 @@ async fn replacement_adds_missing_scopes_keeps_expiry_and_replays_only_its_own_w
     assert_eq!((a.0, b.0), (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT));
     let after = f.grant().await.unwrap();
     assert!(!after.allow_all_services);
-    assert_eq!(after.allowed_service_ids, Some(vec![f.service.clone()]));
+    assert_eq!(
+        after.allowed_service_ids.as_deref(),
+        Some(std::slice::from_ref(&f.service))
+    );
     assert_eq!(after.id, before.id);
     assert_ne!(after.revision, before.revision);
     assert_eq!(
