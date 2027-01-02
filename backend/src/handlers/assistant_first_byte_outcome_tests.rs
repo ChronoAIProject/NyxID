@@ -319,6 +319,7 @@ fn failed_reply_distinguishes_local_and_provider_refusals() {
         assert!(result.retry_warning.is_none());
     }
     let mut call = failed_call("send");
+    call.insert("action_class", "change");
     call.insert(
         "service_outcome",
         doc! {"stage":"downstream", "downstream_status":403},
@@ -414,5 +415,191 @@ fn failed_reply_model_errors_keep_fixed_public_messages() {
         let error = engine::TurnError::new(code);
         assert_eq!(error.code, code);
         assert_eq!(error.message.as_ref(), message);
+    }
+}
+
+#[test]
+fn failed_reply_legacy_refusal_may_follow_a_redirect() {
+    let mut call = failed_call("send");
+    call.insert(
+        "service_outcome",
+        doc! {"stage":"downstream","downstream_status":403},
+    );
+    let report = failed_actions("turn_lost", vec![call]);
+    assert_eq!(report.actions[0].status, "uncertain");
+    assert!(report.retry_warning.is_some());
+}
+
+#[test]
+fn failed_reply_requesting_call_does_not_prove_the_decision_outcome() {
+    for kind in ["approval", "acknowledgement"] {
+        for state in [
+            "waiting",
+            "allowed",
+            "cancelled",
+            "denied",
+            "expired",
+            "unavailable",
+            "failed",
+            "completed",
+        ] {
+            let mut call = failed_call("send");
+            call.insert(
+                "decision",
+                doc! {"kind":kind,"id":"card","state":state,"executing":false},
+            );
+            call.insert("service_outcome", doc! {"stage":"policy_refusal"});
+            let report = failed_actions("turn_lost", vec![call]);
+            let expected = if state == "completed" {
+                "completed"
+            } else {
+                "uncertain"
+            };
+            assert_eq!(report.actions[0].status, expected, "{kind} {state}");
+            assert!(report.retry_warning.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_reply_confirmation_used_in_a_later_turn_can_still_be_uncertain() {
+    use crate::models::{assistant_acknowledgement, assistant_conversation::TurnActivity};
+    let f = crate::services::assistant_authority_tests::orchestrator_fixture("later_confirmation")
+        .await;
+    let mut call = failed_call("send");
+    call.insert(
+        "decision",
+        doc! {"kind":"acknowledgement","id":"card","state":"waiting","executing":false},
+    );
+    call.insert("service_outcome", doc! {"stage":"policy_refusal"});
+    let mut activity: TurnActivity = bson::from_document(call).unwrap();
+    f.state
+        .db
+        .collection::<bson::Document>(assistant_acknowledgement::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":"card","conversation_id":&f.row.id,"user_id":&f.owner,
+            "status":"used","activity_execution":{"conversation_id":&f.row.id,"turn_id":"later",
+                "activity_id":"second","status":"failed"}},
+        )
+        .await
+        .unwrap();
+    crate::services::assistant_activity_decision::refresh(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        vec![&mut activity],
+    )
+    .await
+    .unwrap();
+    assert_eq!(activity.decision.as_ref().unwrap().state, "failed");
+    assert_eq!(
+        engine::action_effect(&activity),
+        engine::ActionEffect::Uncertain
+    );
+}
+
+#[test]
+fn failed_reply_full_activity_list_requires_review() {
+    let mut call = failed_call("lookup");
+    call.insert("action_class", "read");
+    let report = failed_actions("turn_lost", vec![call; 40]);
+    assert!(!report.complete);
+    assert!(report.retry_warning.is_some());
+}
+
+async fn check_failed_activity(mut activity: bson::Document, total: i64, expected: &str) {
+    use crate::models::{approval_request, assistant_message};
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("failed_activity").await;
+    let db = &f.state.db;
+    let id = Uuid::new_v4().to_string();
+    if let Ok(decision) = activity.get_document_mut("decision") {
+        let card = Uuid::new_v4().to_string();
+        decision.insert("id", &card);
+        db.collection::<bson::Document>(approval_request::COLLECTION_NAME)
+            .insert_one(doc! {"_id": &card, "user_id":&f.owner, "status":"approved",
+            "activity_execution":{"status":"failed","conversation_id":&f.row.id,
+                "turn_id":&f.chat.turn_id,"activity_id":"call"}})
+            .await
+            .unwrap();
+    }
+    engine::finish_turn(
+        db,
+        &f.row,
+        &f.row.credential_api_key_id,
+        &id,
+        &TurnResult {
+            text: String::new(),
+            session_id: None,
+            response_id: None,
+            error: Some(engine::TurnError::new("model_silent")),
+        },
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(assistant_message::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"activities":[activity],"activity_count":1_i64,"activity_total":total}},
+        )
+        .await
+        .unwrap();
+    let Json(page) = history(
+        State(f.state.clone()),
+        test_auth_user(&f.owner),
+        Path(f.row.id.clone()),
+        Query(HistoryQuery {
+            card: None,
+            limit: None,
+            before_seq: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let reply = page.messages.iter().find(|m| m.id == id).unwrap();
+    let report = reply.action_outcome.as_ref().unwrap();
+    assert_eq!(report.complete, expected == "available");
+    assert_eq!(report.retry_warning.is_none(), expected == "available");
+    let Json(focused) = recovery(
+        State(f.state.clone()),
+        test_auth_user(&f.owner),
+        Path((f.row.id.clone(), id)),
+    )
+    .await
+    .unwrap();
+    let retry: engine::TurnRequest = serde_json::from_value(json!({"conversation_id":f.row.id,
+        "text":focused.text,"retry_of":reply.turn_id}))
+    .unwrap();
+    let admitted = engine::begin_turn(db, &f.owner, &retry, &f.state.encryption_keys).await;
+    assert_eq!(reply.recovery.as_ref().unwrap().status, expected);
+    assert_eq!(focused.status, expected, "{}", focused.reason);
+    if expected == "available" {
+        admitted.unwrap();
+    } else {
+        assert!(matches!(admitted, Err(AppError::Conflict(_))));
+    }
+}
+
+#[tokio::test]
+async fn failed_reply_retry_checks_the_total_even_when_the_count_matches() {
+    let mut call = failed_call("call");
+    call.insert("action_class", "read");
+    check_failed_activity(call, 2, "review").await;
+}
+
+#[tokio::test]
+async fn failed_reply_retry_refreshes_approved_execution_in_history_recovery_and_admission() {
+    for (class, status) in [("read", 503), ("change", 403)] {
+        let mut call = failed_call("call");
+        call.insert("action_class", class);
+        call.insert(
+            "decision",
+            doc! {"kind":"approval","executing":true,"state":"allowed"},
+        );
+        call.insert(
+            "service_outcome",
+            doc! {"stage":"downstream","downstream_status":status},
+        );
+        Box::pin(check_failed_activity(call, 1, "available")).await;
     }
 }

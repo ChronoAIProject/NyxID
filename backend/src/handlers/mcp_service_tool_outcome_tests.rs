@@ -291,6 +291,28 @@ async fn failed_reply(f: &Fixture, code: &str) -> Value {
 }
 
 #[tokio::test]
+async fn failed_reply_native_argument_refusals_never_dispatched() {
+    let f = Box::pin(orchestrator_fixture("invalid_native")).await;
+    let auth = chat_auth(&f).await;
+    for (name, args) in [
+        (
+            "nyx__call_tool",
+            json!({"tool_name":"nyxid__list_schedules","arguments_json":"{"}),
+        ),
+        ("nyxid__list_schedules", json!({"unexpected":true})),
+    ] {
+        let (_, body) = invoke_mcp(&f, &auth, name, args).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        let activity = last_active_activity_json(&f).await;
+        assert_eq!(
+            activity["service_outcome"]["stage"], "invalid_request",
+            "{activity}"
+        );
+        assert_ne!(activity["action_class"], "read");
+    }
+}
+
+#[tokio::test]
 async fn failed_reply_native_read_needs_no_review_and_retry_is_admitted() {
     let f = Box::pin(orchestrator_fixture("failed_read")).await;
     let auth = chat_auth(&f).await;
@@ -2874,6 +2896,21 @@ pub(crate) mod programs_tests {
             let out = run(f, &key, json!({"code":code}), changes == 1).await;
             assert_eq!(out["status"], "error", "{out}");
             assert_eq!(out["changes"], changes, "{out}");
+            let turn = engine::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap();
+            let program = turn
+                .activities
+                .iter()
+                .rev()
+                .find(|a| a.label == "nyx__run_code")
+                .unwrap();
+            assert_eq!(
+                program.action_class,
+                (changes == 0).then_some(ActivityClass::Read)
+            );
         }
         let reply = failed_reply(f, "model_silent").await;
         let actions = &reply["action_outcome"]["actions"];
@@ -3647,6 +3684,17 @@ pub(crate) mod programs_tests {
             let wait = run(f, &key, args.clone(), false).await;
             assert_eq!(wait["status"], "waiting", "{wait}");
             assert_eq!(wait["changes"], 0);
+            let turn = engine::get(&f.state.db, &f.owner, &f.row.id)
+                .await
+                .unwrap()
+                .active_turn
+                .unwrap();
+            let program = turn
+                .activities
+                .iter()
+                .find(|a| a.label == "nyx__run_code")
+                .unwrap();
+            assert_eq!(program.action_class, None);
             args["run"] = wait["run"].clone();
             assert_eq!(run(f, &key, args.clone(), true).await, wait);
             let rows = f.state.db.collection::<bson::Document>(COLLECTION_NAME);
