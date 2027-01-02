@@ -2,19 +2,23 @@ import { useAuthStore } from "@/stores/auth-store";
 
 const header = "X-NyxID-App-Access";
 const ticket = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const active = new Set<AbortController>();
 
-// Keep the next single-use ID in this page only. Never repeat the decision,
-// creation or card request. A failed hint cannot turn approval into an error.
-export async function afterPress(response: Response, signal?: AbortSignal): Promise<boolean> {
-  let id = response.headers.get(header);
-  if (id === "ready") return true;
-  if (!id || !ticket.test(id)) return false;
+// Router pushes and replacements don't fire popstate.
+export function stopAppAccessRetries() {
+  for (const controller of active) controller.abort();
+}
 
+// Watch from the press, including the time spent waiting for approval.
+// A departure cancels only the hints, never the decision or creation.
+export async function afterPress(
+  approval: Response | Promise<Response | undefined>, signal?: AbortSignal,
+): Promise<boolean> {
   const owner = useAuthStore.getState().user?.id;
-  if (!owner || signal?.aborted) return false;
   const page = window.location.href;
   const deadline = Date.now() + 120_000;
   const controller = new AbortController();
+  active.add(controller);
   const stop = () => controller.abort();
   const limit = window.setTimeout(stop, 120_000);
   const unsubscribe = useAuthStore.subscribe(state => {
@@ -24,6 +28,15 @@ export async function afterPress(response: Response, signal?: AbortSignal): Prom
   window.addEventListener("pagehide", stop);
   window.addEventListener("popstate", stop);
   try {
+    const left = new Promise<undefined>(resolve => {
+      controller.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    });
+    if (signal?.aborted || !owner) stop();
+    const response = await Promise.race([approval, left]);
+    if (!response?.ok || controller.signal.aborted || page !== window.location.href) return false;
+    let id = response.headers.get(header);
+    if (id === "ready") return true;
+    if (!id || !ticket.test(id)) return false;
     for (const delay of [2, 5, 10, 20, 40]) {
       if (controller.signal.aborted || Date.now() >= deadline) return false;
       await new Promise<void>(resolve => {
@@ -47,6 +60,7 @@ export async function afterPress(response: Response, signal?: AbortSignal): Prom
   } catch {
     // The app can also pick up access on the person's next call.
   } finally {
+    active.delete(controller);
     window.clearTimeout(limit);
     unsubscribe();
     signal?.removeEventListener("abort", stop);

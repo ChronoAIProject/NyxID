@@ -684,7 +684,8 @@ per-person limit.
 Failure leaves the approval intact. The open page can
 [retry](API.md#post-apiv1usersmeapp-consentretry) up to five times
 within two minutes, with a fresh signed identity each time. A 204 ends
-the attempts. Closing the page ends retries. No background job signs this
+the attempts. Leaving the page ends retries, even if the approval response
+is still on its way. No background job signs this
 request. If the app hasn't confirmed access, the page explains that the
 app can pick it up on the person's next call.
 

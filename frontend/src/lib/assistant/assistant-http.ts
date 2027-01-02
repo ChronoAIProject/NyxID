@@ -131,12 +131,25 @@ async function withNetworkError<T>(
   }
 }
 
-export async function assistantHttp(
+export function assistantHttp(
   endpoint: string,
   options: AssistantHttpRequest = {},
 ): Promise<Response> {
-  options.authorityGuard?.();
   const identityRevision = getAssistantIdentityRevision();
+  const request = sendAssistantRequest(endpoint, options, identityRevision);
+  if (options.appApproval && !options.apiBaseUrl) {
+    const approval = request.then(response => identityRevision === getAssistantIdentityRevision() ? response : undefined);
+    void afterPress(approval, options.signal);
+  }
+  return request;
+}
+
+async function sendAssistantRequest(
+  endpoint: string,
+  options: AssistantHttpRequest,
+  identityRevision: number,
+): Promise<Response> {
+  options.authorityGuard?.();
   const method = options.method ?? "GET";
   const startedAt = Date.now();
   const engine = endpoint.startsWith("/assistant/direct/") ? "direct" : endpoint.startsWith("/assistant/nyxagent/") ? "nyxagent" : "unknown";
@@ -173,12 +186,7 @@ export async function assistantHttp(
   options.authorityGuard?.();
   markConnectionOk();
 
-  if (response.ok) {
-    if (options.appApproval && !options.apiBaseUrl && identityRevision === getAssistantIdentityRevision()) {
-      void afterPress(response, options.signal);
-    }
-    return response;
-  }
+  if (response.ok) return response;
 
   const { parsed: errorBody, raw } = await parseError(response, options.errorFormat);
   options.authorityGuard?.();
