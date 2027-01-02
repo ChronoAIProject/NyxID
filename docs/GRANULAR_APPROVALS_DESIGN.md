@@ -35,6 +35,12 @@ orphan policies and stale key groups. Removing the final key of a scoped rule
 removes that rule rather than widening it to all callers. Organization policy
 storage and its Studio editor retain their separate workflow.
 
+Each personal rule allows 20 keys. If the rule includes an [app key](OIDC.md#client-keys)
+and its successor, the two IDs count as one from renewal onward, even if
+the successor is never used. Both IDs still match independently. The editor
+uses the predecessor ID from the key list. On save, the server checks the
+owner's stored renewal links in the same transaction as the rule change.
+
 Guided editing is offered only after a complete round-trip proof, including order,
 fallback and modes, and only when no carried-over advanced rules remain. A guided
 change cannot overwrite an unrecognized stored policy. Published literal paths

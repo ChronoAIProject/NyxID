@@ -317,6 +317,16 @@ verified, including the database-clock purge grace of two minutes and TTL lag.
 Keep the receipt indexes available during recovery. D16 defines the
 [saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
+### OAuth client keys
+
+Turning on [client key renewal](OIDC.md#client-keys) for a confidential
+app requires recorded activation and live serving support for
+`oauth:client-key-renewal-v1`. This per-app setting starts off. An admin
+can leave it enabled or turn it off while readiness is unavailable.
+Follow the rollback instructions in the client key guide before downgrading.
+
+### Feature flag activation
+
 Admin activation (`enabled=true`, global/user/org override) of the following
 feature flags requires deployment readiness:
 
@@ -334,6 +344,7 @@ feature flags requires deployment readiness:
 | `assistant:workspace-template-sharing-v1` | Require every serving replica before enabling templates or [sharing](API.md#workspace-templates). Earlier editors can discard grants. Disable templates and drain pending decisions before downgrading. Keep readers for recipient references and share metadata. |
 | `assistant:workspace-templates-v1` | Require all serving readers for the default-off `assistant:workspace-templates` flag, [templates](API.md#workspace-templates) and every plan with 13–16 departments. Disable new template writes and drain template setup drafts and jobs before rollback. Keep erasure and encrypted-record readers for stored templates. |
 | `assistant:workspace-plan-coordinator-v1` | Require every serving replica before storing or applying [plans](chat/14-guild.md#workspace-setup-in-chat) that appoint a coordinator in an existing workspace or have a job longer than 240 characters. Disable new writes and drain affected drafts and jobs before rollback. Completed and stopped cards remain readable for seven days after completion or stop. Wait for every affected card to expire before restoring older servers or an older page. Otherwise a person opening the retained card can see a temporary unavailability error instead of the setup result. |
+| `assistant:workspace-plan-any-coordinator-v1` | Require every serving replica before storing, confirming or applying [existing workspace plans](chat/14-guild.md#workspace-setup-in-chat) that appoint a coordinator other than a personal specialist. Disable new writes and drain affected drafts, jobs and retained cards before rolling back the server or page. |
 | `assistant:workspace-plan-hire-v1` | Require every serving replica before writing [plans for existing workspaces](API.md#workspace-plans-from-a-connected-app), deciding them or applying their steps. Ordinary new workspace plans keep their format during overlap. Disable writers and finish, stop or expire outstanding hires before rollback. |
 | `assistant:workspace-plan-hire-access-v1` | Require every serving replica before storing, confirming or applying [department hires with explicit assignment and tools](API.md#workspace-setup-proposals). Hires without these choices keep their previous format. Disable new writes and let affected jobs and retained cards expire before rollback. |
 | `assistant:workspace-create-v1` | Require fleet readiness to prepare creation versions and start or resume workspace creation under the existing setup flag. Drain before rollback. |
@@ -351,6 +362,7 @@ feature flags requires deployment readiness:
 | `assistant:workspace-job-continuation-v1` | Require serving support before carrying [personal service jobs](chat/14-guild.md#connected-service-jobs) across a question or approval checkpoint. Drain these waits and their continuations before downgrade. |
 | `assistant:workspace-service-jobs-v1` | Require serving support before binding [personal service jobs](chat/14-guild.md#connected-service-jobs) to a held run. Older workers require child links for synthesis. Drain these waits before downgrading. |
 | `assistant:workspace-result-correction-v1` | Require serving support before sealing a [length or credential correction](chat/14-guild.md#expected-values). Older workers require structured values and copy the prior reply into the correction. Drain pending corrections before downgrading. |
+| `assistant:workspace-part-revisions-v1` | Upgrade all serving replicas before activating [reopened parts](chat/14-guild.md#work-and-return-routing). During overlap keep the first end. After activation let workers refresh each saved wait missing revision data from the complete parts list and history before trusting it. They restore delivery order on first read, including idle queues, and check earlier outcomes at synthesis. An outcome without a recorded presentation revision may repeat once. Before rollback stop new assignments and restarts and drain affected held parents, paused checkpoints, outstanding deliveries, rechecks and sealed submission retries through closure. Older servers ignore `presented_revision`, `open_revisions`, `parts_during_finish` and `delivery_deadline`. They can repeat results, accept historical ends, overlook work during submission and miss the absolute deadline. |
 | `assistant:workspace-part-options-v1` | [Delegated work](chat/14-guild.md#work-and-return-routing). Require serving support to copy input, set dates or run limits, or queue a part behind active or multiple siblings. Drain pending creations before downgrading. |
 | `assistant:workspace-tool-check-v1` | Require serving support before sealing a [tool discovery round](chat/14-guild.md#expected-values). Older workers would settle a blocked reply before checking tools. Drain pending discovery rounds before downgrading. |
 | `assistant:guild-v1` | [Workspace registration and assigned work](chat/14-guild.md#availability). All supporting replicas advertise protocol support, including those without local configuration. Enabling `assistant:guild` or clearing a deny that restores access requires serving readiness. Configuration, personal flags and owner consent remain separate gates. Requester delivery and sending require separate capabilities. |

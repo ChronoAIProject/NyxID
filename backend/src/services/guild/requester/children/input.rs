@@ -130,7 +130,7 @@ fn workspace_failed_part_remains_a_failure_when_it_contains_a_question() {
         messages: vec![],
         receipts: vec![],
         refused: None,
-        carry: false,
+        ..Default::default()
     }];
     let text = synthesis("", vec![part.clone()], &mut batch).unwrap();
     let (instruction, rows) = text.split_once('\n').unwrap();
@@ -159,7 +159,7 @@ fn workspace_synthesis_fits_all_long_parts_and_answers() {
             messages: vec![],
             receipts: vec![],
             refused: None,
-            carry: false,
+            ..Default::default()
         };
         results.len()
     ];

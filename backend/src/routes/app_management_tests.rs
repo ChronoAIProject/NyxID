@@ -384,6 +384,70 @@ async fn app_management_designation_requires_a_platform_admin_session_and_record
 }
 
 #[tokio::test]
+async fn client_key_renewal_is_audited_and_requires_a_confidential_client_and_human_admin() {
+    let f = Fixture::new("client_key_setting").await;
+    let patch = json!({"client_key_renewal_enabled":true});
+    let public = format!("/api/v1/admin/oauth-clients/{}", f.client);
+    assert_eq!(
+        f.request("PATCH", &public, &f.human, patch.clone()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (app, _) = oauth_client_service::create_client(
+        &f.db,
+        "Key owner",
+        &[],
+        "confidential",
+        &f.actor.to_string(),
+        "",
+        "openid",
+        crate::models::oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!app.client_key_renewal_enabled);
+    let path = format!("/api/v1/admin/oauth-clients/{}", app.id);
+    assert_eq!(
+        f.request("PATCH", &path, &f.oauth, patch.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    use crate::services::security_readiness_service as readiness;
+    readiness::ready_test_replica(&f.db).await;
+    let (status, body) = f.request("PATCH", &path, &f.human, patch.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["client_key_renewal_enabled"], true);
+    assert!(f.db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+        .find_one(doc!{"event.event_type":"admin_oauth_client_updated","event.event_data.client_id":&app.id,
+            "event.event_data.client_key_renewal_enabled":true})
+        .await.unwrap().is_some());
+
+    let other = readiness::overlapping_test_replica(&f.db).await;
+    readiness::remove_test_replica_capability(&f.db, &other, readiness::CLIENT_KEY_RENEWAL).await;
+    for change in [patch.clone(), json!({"client_key_renewal_enabled":false})] {
+        assert_eq!(
+            f.request("PATCH", &path, &f.human, change).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, body) = f.request("PATCH", &path, &f.human, patch).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string()
+            .contains("all servers support client key renewal")
+    );
+    assert!(
+        !oauth_client_service::get_client(&f.db, &app.id)
+            .await
+            .unwrap()
+            .client_key_renewal_enabled
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn directory_admin_only_audit_and_one_time_receiver_secret() {
     let f = Fixture::new("directory_settings").await;
     let path = format!("/api/v1/admin/oauth-clients/{}", f.client);

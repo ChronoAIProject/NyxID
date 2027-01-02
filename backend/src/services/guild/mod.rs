@@ -128,6 +128,7 @@ pub(crate) enum Start {
 
 pub const MULTI_SHARE_READINESS: &str = "assistant:workspace-multi-share-v1";
 pub const VALUES_READINESS: &str = "assistant:workspace-expected-values-v1";
+pub const PART_REVISIONS_READINESS: &str = "assistant:workspace-part-revisions-v1";
 pub const PART_OPTIONS_READINESS: &str = "assistant:workspace-part-options-v1";
 pub const JOB_CONTINUATION_READINESS: &str = "assistant:workspace-job-continuation-v1";
 pub const SERVICE_JOBS_READINESS: &str = "assistant:workspace-service-jobs-v1";

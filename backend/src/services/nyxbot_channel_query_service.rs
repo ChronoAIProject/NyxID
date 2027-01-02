@@ -181,6 +181,7 @@ pub(crate) async fn meta_route_matches(
     let Some(key) = key else { return Ok(false) };
     if super::channel_routing_service::ensure_route_agent(&key, owner).is_err()
         || key.callback_url.as_deref() != Some(callback)
+        || !crate::services::key_service::client_keys::allowed(db, &key, tx.as_deref_mut()).await?
     {
         return Ok(false);
     }
@@ -192,10 +193,15 @@ pub(crate) async fn meta_route_matches(
         } else {
             agent.await?
         };
-        if agent.is_none_or(|key| {
-            key.expires_at
-                .is_some_and(|expiry| expiry <= chrono::Utc::now())
-        }) {
+        let Some(agent) = agent else {
+            return Ok(false);
+        };
+        if agent
+            .expires_at
+            .is_some_and(|expiry| expiry <= chrono::Utc::now())
+            || !crate::services::key_service::client_keys::allowed(db, &agent, tx.as_deref_mut())
+                .await?
+        {
             return Ok(false);
         }
     }

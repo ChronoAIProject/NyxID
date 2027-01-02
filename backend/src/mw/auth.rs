@@ -916,6 +916,9 @@ pub(crate) struct OAuthConsentRoute;
 #[derive(Clone, Copy)]
 struct ServiceAccountsExcluded;
 
+#[derive(Clone, Copy)]
+struct PersonalAccessTokenOnly;
+
 fn relay_execution_route(method: &Method, path: &str) -> bool {
     if path_matches_prefix(path, "/api/v1/proxy") || path_matches_prefix(path, "/api/v1/llm") {
         return true;
@@ -1006,6 +1009,18 @@ pub(crate) async fn api_key_auth_user(
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<AuthUser, AppError> {
+    // ID-based reloads have not passed through raw credential validation.
+    crate::services::key_service::client_keys::require_current(db, key).await?;
+    authenticated_key_user(db, key, credential_id, ip_address, user_agent).await
+}
+
+async fn authenticated_key_user(
+    db: &mongodb::Database,
+    key: &crate::models::api_key::ApiKey,
+    credential_id: Option<String>,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> Result<AuthUser, AppError> {
     api_key_auth_user_inner(
         db,
         key,
@@ -1025,6 +1040,7 @@ pub(crate) async fn api_key_auth_user_for_watch(
     key: &crate::models::api_key::ApiKey,
     watch: &crate::models::async_service_operation::AsyncServiceOperation,
 ) -> Result<AuthUser, AppError> {
+    crate::services::key_service::client_keys::require_current(db, key).await?;
     let shared_resume = if let Some(binding) = &watch.shared_execution {
         if binding.actor != watch.user_id
             || binding.agent != watch.agent_id
@@ -1505,6 +1521,32 @@ impl FromRequestParts<AppState> for AuthUser {
 }
 
 impl AuthUser {
+    /// Use the normal personal key route's token checks. No cookies, headers
+    /// from the calling app, or Agent Key fallback belong to the body token.
+    pub(crate) async fn personal_key_token(state: &AppState, token: &str) -> AppResult<Self> {
+        let mut request = axum::http::Request::post("/api/v1/api-keys")
+            .extension(AccountManagementRoute)
+            .extension(ServiceAccountsExcluded)
+            .extension(PersonalAccessTokenOnly)
+            .body(())
+            .map_err(|_| AppError::Internal("Could not prepare token check".into()))?;
+        let mut authorization = header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| AppError::Unauthorized("Invalid access token".into()))?;
+        authorization.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, authorization);
+        let (mut parts, _) = request.into_parts();
+        let auth = Box::pin(Self::from_request_parts(&mut parts, state)).await?;
+        if auth.auth_method != AuthMethod::AccessToken {
+            return Err(AppError::Unauthorized(
+                "Personal access token required".into(),
+            ));
+        }
+        auth.ensure_write_scope()?;
+        Ok(auth)
+    }
+
     async fn authenticate(
         parts: &mut Parts,
         state: &AppState,
@@ -1526,7 +1568,8 @@ impl AuthUser {
                 })?;
 
                 if let Some((scheme, token)) = AccessScheme::parse(auth_str) {
-                    let allow_api_key_fallback = scheme == AccessScheme::Bearer;
+                    let personal_token = parts.extensions.get::<PersonalAccessTokenOnly>().is_some();
+                    let allow_api_key_fallback = scheme == AccessScheme::Bearer && !personal_token;
                     // Try JWT verification first. If it fails for a reason
                     // other than expiry, fall back to API-key validation so
                     // that OpenAI-compatible clients (which send API keys as
@@ -1547,7 +1590,7 @@ impl AuthUser {
                                 Ok((_api_user_id_str, api_key, credential_id)) => {
                                     let permission_readback = permission_key_execution_readback(&api_key, &parts.method, request_path);
                                     if !permission_readback {ensure_api_key_purpose_route(&api_key, request_path)?;}
-                                    let auth_user = api_key_auth_user(
+                                    let auth_user = authenticated_key_user(
                                         &state.db, &api_key, credential_id,
                                         request_ip.clone(), request_ua.clone(),
                                     ).await?;
@@ -1579,6 +1622,9 @@ impl AuthUser {
                     // authoritative classifier below.
                     ensure_delegated_claim_consistency(&claims)?;
 
+                    if personal_token && (claims.act.is_some() || claims.relay == Some(true) || claims.sa == Some(true)) {
+                        return Err(AppError::Unauthorized("Personal access token required".into()));
+                    }
                     if claims.token_type != "access" {
                         return Err(AppError::Unauthorized("Expected access token".to_string()));
                     }
@@ -2071,7 +2117,7 @@ impl AuthUser {
                 let permission_readback = permission_key_execution_readback(&key, &parts.method, request_path);
                 if !permission_readback {ensure_api_key_purpose_route(&key, request_path)?;}
 
-                let auth_user = api_key_auth_user(
+                let auth_user = authenticated_key_user(
                     &state.db, &key, credential_id, request_ip, request_ua,
                 ).await?;
                 if permission_readback && auth_user.execution_permission.is_none() {
@@ -3705,6 +3751,7 @@ mod tests {
             is_active: true,
             created_at: chrono::Utc::now(),
             rotation_predecessor_id: None,
+            client_ownership: None,
             machine_external_grants_present: false,
             state_version: 1,
             updated_at: Some(chrono::Utc::now()),
@@ -4162,6 +4209,7 @@ mod tests {
                 broker_capability_enabled: false,
                 first_party_management: false,
                 organization_directory_enabled: false,
+                client_key_renewal_enabled: false,
                 identity_event_url: None,
                 identity_event_secret_encrypted: None,
                 identity_event_generation: None,

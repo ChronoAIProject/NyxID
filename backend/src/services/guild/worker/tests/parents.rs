@@ -1,6 +1,7 @@
+mod restarted;
 use super::super::parents::{Keeper, Step, Wait};
 use super::*;
-use crate::models::guild_link;
+use crate::models::guild_link::{self, Link};
 use crate::services::security_readiness_service as readiness;
 use crate::test_utils::test_auth_user;
 
@@ -187,9 +188,20 @@ pub(super) async fn claim_goal(
 }
 
 pub(super) async fn complete_part(state: &AppState, stub: &Remote, workspace: &str, n: u64) {
+    move_part(state, stub, workspace, n, 3, "completed").await;
+}
+
+async fn move_part(
+    state: &AppState,
+    stub: &Remote,
+    workspace: &str,
+    n: u64,
+    revision: i64,
+    status: &str,
+) {
     let mut part = stub.stored.lock().unwrap().values().next().unwrap().clone();
-    part["revision"] = json!(3);
-    part["status"] = json!("completed");
+    part["revision"] = json!(revision);
+    part["status"] = json!(status);
     part["result"] = json!({"summary":"Part complete"});
     stub.ask_data.lock().unwrap().insert(
         format!(
@@ -683,6 +695,78 @@ async fn workspace_coordinator_returns_with_results_while_other_goals_run() {
                         .contains("Part complete")
                 );
                 check_turn(db, &thread).await.unwrap();
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_goal_waits_for_an_ended_part_that_was_started_again() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                slots::limit(db, &owner, 1).await;
+                let driver = Driver::default();
+                let (draft, session, mut wait) = park(&state, &driver).await;
+                let step = async || {
+                    let child = requester::acquire(db, &draft.runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Box::pin(requester::drive(&state, db, child, &driver)).await;
+                };
+                let link = async || {
+                    db.collection::<Link>(guild_link::COLLECTION_NAME)
+                        .find_one(doc! {"parent.run":&draft.id})
+                        .await
+                        .unwrap()
+                        .unwrap()
+                };
+                let moved = async |n, revision, status| {
+                    move_part(&state, &stub, &draft.workspace_id, n, revision, status).await;
+                };
+                step().await;
+                moved(11, 3, "failed").await;
+                step().await;
+                let ended = link().await;
+                assert!(ended.terminal);
+
+                let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
+                    panic!("the part had ended");
+                };
+                moved(12, 4, "queued").await;
+                let open = link().await;
+                assert!(!open.terminal);
+                assert!(ended.consumed.iter().all(|id| !open.consumed.contains(id)));
+                assert!(
+                    !Box::pin(requester::resume(&state, db, &ready, &driver, None))
+                        .await
+                        .unwrap()
+                );
+                let mut wait = Wait::new(&ready, Some(session));
+                assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                assert_eq!(driver.starts.load(SeqCst), 1);
+
+                moved(13, 5, "completed").await;
+                let pending = link().await;
+                assert!(!pending.terminal);
+                assert!(!ended.consumed.contains(&pending.pending[0].receipt));
+                step().await;
+                let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
+                    panic!("the part ended again");
+                };
+                assert!(
+                    Box::pin(requester::resume(&state, db, &ready, &driver, None))
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(driver.starts.load(SeqCst), 2);
+                assert!(driver.reports.lock().unwrap()[1].contains("Part complete"));
                 server.abort();
                 db.drop().await.unwrap();
             }),

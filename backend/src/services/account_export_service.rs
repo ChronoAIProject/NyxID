@@ -2013,6 +2013,12 @@ async fn query_rows(
         projection.insert(*field, 1);
     }
     let mut pipeline = base;
+    if collection == crate::models::api_key::COLLECTION_NAME {
+        pipeline.push(doc! {"$set":{"created_at":{"$cond":[
+            {"$eq":[{"$type":"$client_ownership.issued_at"},"date"]},
+            "$client_ownership.issued_at","$created_at"
+        ]}}});
+    }
     pipeline.push(doc! {"$sort": sort});
     pipeline.push(doc! {"$limit": SUBSECTION_ROW_CAP + 1});
     let mut policy_enabled = false;

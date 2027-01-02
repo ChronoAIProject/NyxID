@@ -777,7 +777,10 @@ async fn load_active_api_key(state: &AppState, api_key_id: &str) -> AppResult<Ap
 
     crate::services::key_service::require_ordinary_purpose(api_key.purpose)?;
     let expired = api_key.expires_at.is_some_and(|exp| exp <= Utc::now());
-    if !api_key.is_active || expired {
+    if !api_key.is_active
+        || expired
+        || !crate::services::key_service::client_keys::allowed(&state.db, &api_key, None).await?
+    {
         return Err(AppError::Unauthorized("API key is inactive".to_string()));
     }
 
@@ -4885,6 +4888,7 @@ mod tests {
             is_active: true,
             created_at: now,
             rotation_predecessor_id: None,
+            client_ownership: None,
             machine_external_grants_present: false,
             state_version: 1,
             updated_at: Some(now),
@@ -8016,6 +8020,113 @@ mod tests {
             .replace_one(doc! {"_id": &fixture.message.id}, &fixture.message)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_reply_tokens_check_consent_for_reply_edit_and_attachment() {
+        use crate::services::{consent_service, key_service::client_keys};
+        let mut f = setup_reply_token_fixture("relay_client_key").await.unwrap();
+        store_media_fixture(&mut f).await;
+        let state = &f.state;
+        let db = &state.db;
+        let user = &f.api_key.user_id;
+        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(
+                user,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let client = client_keys::tests::bind_client(db, user, &f.api_key.id, vec![]).await;
+        let reply_claims = valid_reply_claims(&f);
+        let usage = reply_token_use(&reply_claims).unwrap();
+        let token = encode_reply_claims(state, &reply_claims);
+        let reply_headers = bearer_headers(&token);
+        let reply = reply_request(&f.message.id);
+        let claims = valid_reply_claims(&f);
+        let edit_headers = bearer_headers(&encode_reply_claims(state, &claims));
+        insert_reply_token_use(&f, &claims).await;
+        let edit = update_reply_request(f.outbound_message.platform_message_id.as_deref().unwrap());
+        let adapter = RecordingSendAdapter {
+            media: true,
+            ..Default::default()
+        };
+        let attachment = async || {
+            let context =
+                resolve_reply_token_message_context(state, &token, &f.message.id, false).await?;
+            fetch_resolved_attachment(state, context, 0, &adapter).await
+        };
+        resolve_reply_request_context(state, &reply_headers, None, &reply)
+            .await
+            .unwrap();
+        resolve_edit_request_context(state, &edit_headers, None, &edit)
+            .await
+            .unwrap();
+        assert!(attachment().await.is_ok());
+        consent_service::revoke_consent(db, user, &client)
+            .await
+            .unwrap();
+        for cleanup in [false, true] {
+            if cleanup {
+                client_keys::clean_withdrawn(db, &mut String::new())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                db.collection::<ApiKey>(API_KEYS)
+                    .find_one(doc! {"_id":&f.api_key.id})
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_active,
+                !cleanup
+            );
+            assert!(matches!(
+                resolve_reply_request_context(state, &reply_headers, None, &reply).await,
+                Err(AppError::Unauthorized(_))
+            ));
+            assert!(matches!(
+                resolve_edit_request_context(state, &edit_headers, None, &edit).await,
+                Err(AppError::Unauthorized(_))
+            ));
+            assert!(matches!(attachment().await, Err(AppError::Unauthorized(_))));
+            assert!(matches!(
+                channel_relay_service::consume_reply_token_use(db, &usage, user).await,
+                Err(AppError::Unauthorized(_))
+            ));
+            assert!(
+                !reply_token_has_been_consumed(state, &usage.id)
+                    .await
+                    .unwrap()
+            );
+            let part = crate::services::channel_platform::OutboundReply {
+                text: Some("reply".into()),
+                attachments: vec![],
+                reply_to_platform_message_id: None,
+                metadata: None,
+            };
+            let credentials = crate::services::channel_platform::BotCredentials {
+                token: "bot-token",
+                platform_bot_id: Some(&f.bot.platform_bot_id),
+                platform_secrets: None,
+                billing: None,
+            };
+            let sent = Box::pin(crate::services::channel_reply_delivery::send_parts(
+                db,
+                &state.http_client,
+                &adapter,
+                &f.bot,
+                &f.message,
+                &f.api_key.id,
+                &f.conversation.platform_conversation_id,
+                &credentials,
+                vec![part],
+            ))
+            .await;
+            assert!(matches!(sent, Err(AppError::Unauthorized(_))));
+        }
+        assert_eq!(adapter.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
