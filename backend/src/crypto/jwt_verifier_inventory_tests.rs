@@ -728,6 +728,26 @@ const ALLOWLIST: &[Verifier] = &[
          the live session or owner turn with its key again and spends the jti once; \
          outage -> 503",
     ),
+    v(
+        "services/oauth_app_consent.rs",
+        "verify",
+        "decoding_key",
+        1,
+        "signed browser review for app consent or CMA creation",
+        "RS256 only. The kid must identify the active signing key or a retained key.",
+    ),
+    v(
+        "services/oauth_app_consent.rs",
+        "verify",
+        "jsonwebtoken::decode",
+        1,
+        "signed browser review for app consent or CMA creation",
+        "Accepted NyxID issuer, exact nyxid/app-consent audience and zero leeway. \
+         The person, browser session and review purpose must match. Approval::commit \
+         checks the actor and expiry again and rereads the active person, session \
+         and MFA, app and caller service, reviewed connections, withdrawal version, \
+         live consent and applicable Machine access in the grant transaction.",
+    ),
     // Relay and callback receivers.
     v(
         "handlers/channel_relay.rs",

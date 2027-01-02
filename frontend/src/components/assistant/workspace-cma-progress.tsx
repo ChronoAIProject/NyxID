@@ -1,3 +1,4 @@
+import { CmaConsentTerms, CmaSignInOption } from "./cma-consent";
 import { useEffect, useRef, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -100,7 +101,9 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
   const action = useMutation({
     retry: false, gcTime: 0,
     onMutate: () => client.cancelQueries({ queryKey: key, exact: true }),
-    mutationFn: (data: Review | null) => request(client, board, path + (data ? "/review" : "/cancel"), schema, {
+    mutationFn: (data: Review | string | null) => typeof data === "string"
+      ? request(client, board, path + "/consent", schema, { method: "POST", body: { review: data } })
+      : request(client, board, path + (data ? "/review" : "/cancel"), schema, {
       method: "POST", body: data ? { review: data.review, ...(!data.session_only && !data.active_until && { duration_days: data.duration_days }) } : {},
     }),
     onSuccess: data => { client.setQueryData(key, data); },
@@ -176,7 +179,20 @@ export function CreationProgress({ board, view, back, existing, fromList, releas
       {failedStart ? <FailedStart board={board} /> : row.status === "failed" && !expired && <p role="alert">{row.reason === "expired" && row.agent_id
         ? t("{{name}} exists in CMA. Setup timed out.", { name: row.name })
         : reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
-      {row.action === "sign_in" && <div className="space-y-2">
+      {row.status === "waiting" && row.action === "allow" && <div className="space-y-2">
+        {row.consent ? <>
+          <CmaConsentTerms consent={row.consent} />
+          <Button variant="primary" disabled={busy || !!query.error}
+            onClick={() => row.consent && action.mutate(row.consent.review)}>
+            {row.consent.replaces_all ? t("Allow only these") : t("Allow")}
+          </Button>
+        </> : <div role="alert">
+          <p>{t("We couldn’t verify the services for this Sandbox. Refresh to review access.")}</p>
+          <Button disabled={busy} onClick={() => void query.refetch()}>{t("Refresh")}</Button>
+        </div>}
+        <CmaSignInOption login={row.login_url} consent={row.consent} />
+      </div>}
+      {row.status === "waiting" && row.action === "sign_in" && <div className="space-y-2">
         <p>{t("CMA continues automatically after you sign in.")}</p>
         {row.login_url ? <Button asChild variant="primary">
           <a href={row.login_url} target="_blank" rel="noreferrer">{t("Sign in to CMA")}</a>

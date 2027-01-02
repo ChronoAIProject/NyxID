@@ -739,6 +739,12 @@ fn tool_sandbox_summary(sandbox: &sandboxes::SandboxDto) -> Value {
             summary["message"] = json!(format!(
                 "Sign in to CMA once at {login_url} and your Sandbox will continue automatically."
             ));
+        } else if let Some(sandboxes::SandboxSetupRequirement::CmaConsent { login_url, .. }) =
+            &sandbox.setup_requirement
+        {
+            summary["message"] = json!(format!(
+                "Review access on the Sandbox card or sign in to CMA at {login_url}. Your Sandbox will continue automatically."
+            ));
         }
         summary
     }
@@ -1234,6 +1240,15 @@ mod tests {
         assert_eq!(
             tool_sandbox_summary(&sandbox)["message"],
             "Sign in to CMA once at https://cma.example/base/auth/login and your Sandbox will continue automatically."
+        );
+        sandbox.setup_requirement = Some(sandboxes::SandboxSetupRequirement::CmaConsent {
+            sandbox_id: sandbox.id.clone(),
+            generation: sandbox.generation,
+            login_url: "https://cma.example/base/auth/login".into(),
+        });
+        assert_eq!(
+            tool_sandbox_summary(&sandbox)["message"],
+            "Review access on the Sandbox card or sign in to CMA at https://cma.example/base/auth/login. Your Sandbox will continue automatically."
         );
     }
 

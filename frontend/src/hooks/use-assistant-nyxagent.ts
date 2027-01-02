@@ -285,7 +285,7 @@ export function useNyxAgentAssistantChat({
   }, [enabled, userId, selectedConversationId]);
   useEffect(() => nyxAgentDecisions.refresh(), [streaming, transportRevision]);
   const decision = useMutation({
-    mutationFn: async ({ id, choice, acceptReducedScope, source }: AcknowledgementDecision & { source: DecisionSource }) => {
+    mutationFn: async ({ id, choice, acceptReducedScope, consentReview, source }: AcknowledgementDecision & { source: DecisionSource }) => {
       if (!source.conversationId) throw new Error("Choose a conversation first.");
       if (!nyxAgentDecisions.isCurrentSource(source)) throw new DOMException("Identity changed", "AbortError");
       const now = Date.now();
@@ -293,7 +293,7 @@ export function useNyxAgentAssistantChat({
         throw new Error("Please wait a moment before deciding again.");
       }
       lastDecision.current = now;
-      const acknowledgement = await nyxAgentTransport.decide(source.conversationId, id, choice, acceptReducedScope);
+      const acknowledgement = await nyxAgentTransport.decide(source.conversationId, id, choice, acceptReducedScope, consentReview);
       nyxAgentDecisions.complete(source, choice, acknowledgement);
       if (acknowledgement.preload_drops && isCurrentDecisionActor(source)) showPreloadDrops(acknowledgement);
       return acknowledgement;

@@ -1200,3 +1200,43 @@ it("returns to the same uncertain job after a lost confirmation response", async
   expect(create()).toBeDisabled();
   expect(writes).toHaveLength(1);
 });
+
+const consent = {
+  client_name: "CMA", scopes: "proxy", review: "signed",
+  services: [{ id: "first", name: "Model connection", slug: "model" },
+             { id: "second", name: "Storage", slug: "disk" }],
+};
+
+it("shows both services for the selected place and sends only its signed proof", async () => {
+  choices = [{ ...place("Tools"), consent }];
+  await fill();
+  fireEvent.click(radio(/Build/));
+  await screen.findByText("Model connection");
+  expect(screen.getByText("Storage")).toBeInTheDocument();
+  expect(screen.getByText(/even if creation fails/)).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Access & Authorizations" })).toHaveAttribute("href", "/settings/consents");
+  fireEvent.click(create());
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]?.body).toMatchObject({ review: "use-Tools", consent_review: "signed" });
+  expect(writes[0]?.body).not.toHaveProperty("services");
+});
+
+it.each([false, true])("offers consent and sign-in for the same waiting job (replacement = %s)", async replaces_all => {
+  current = { ...running, status: "waiting", action: "allow", login_url: "https://cma.example/auth/login", consent: { ...consent, replaces_all }, poll_after_seconds: null };
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  fireEvent.click(create());
+  await screen.findByText("Model connection");
+  expect(screen.getByRole("link", { name: "Sign in to CMA" })).toHaveAttribute("href", "https://cma.example/auth/login");
+  expect(Boolean(screen.queryByText("Or sign in to CMA again and keep access to all services."))).toBe(replaces_all);
+  current = ready;
+  expect(writes[0]?.body).not.toHaveProperty("consent_review");
+  if (replaces_all) {
+    expect(screen.getByText(/You allowed CMA to use all your services before/)).toBeVisible();
+    expect(screen.getByText("Your earlier sign-in to CMA ends with this, so you may have to sign in there again.")).toBeVisible();
+  }
+  fireEvent.click(button(replaces_all ? "Allow only these" : "Allow"));
+  await screen.findByText("Your agent is ready to take work.");
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/consent"]);
+  expect(writes[1]?.body).toEqual({ review: "signed" });
+});

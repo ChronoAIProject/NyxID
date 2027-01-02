@@ -120,6 +120,7 @@ mod node_lifecycle_audit_tests;
 pub mod node_ws;
 pub mod notifications;
 pub mod oauth;
+pub(crate) mod oauth_app_consent;
 pub mod oauth_consent_disclosure;
 pub(crate) mod oauth_consent_response;
 pub mod oidc_discovery;

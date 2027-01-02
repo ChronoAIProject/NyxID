@@ -9,6 +9,7 @@ export interface AcknowledgementDecision {
   readonly id: string;
   readonly choice: "allow" | "deny";
   readonly acceptReducedScope?: boolean;
+  readonly consentReview?: string;
 }
 
 export interface DecisionSource {

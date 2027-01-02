@@ -1,9 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useAuthStore } from "@/stores/auth-store";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { NyxAgentAcknowledgementCard } from "./nyxagent-acknowledgement-card";
 import { appI18n } from "@/i18n";
 import { nyxAgentAcknowledgementSchema, type NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
 import * as assistantClient from "@/lib/assistant/assistant-http";
+import { CardLanguageContext } from "./card-language";
 import { DecisionStack } from "./decision-stack";
 
 const createConnect = vi.hoisted(() => vi.fn(async () => "/connect/personal"));
@@ -808,4 +810,85 @@ it("keeps a workspace request closed until the person opens the full review and 
   expect(screen.getByText("operation-id")).toBeVisible();
   expect(screen.getByText(/"sort": "created"/)).toBeVisible();
   expect(screen.getByText(/9007199254740993/)).toBeVisible();
+});
+
+it("requires the current CMA review even in Full access", async () => {
+  const decide = vi.fn();
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const read = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({}).mockResolvedValueOnce({
+    client_name: "CMA", scopes: "proxy", review: "signed",
+    services: [{ id: "selected", name: "My model", slug: "model" }],
+  });
+  try {
+    render(<NyxAgentAcknowledgementCard conversationId="chat" deciding={false} accessMode="autopilot"
+      onDecision={decide} acknowledgement={{ ...acknowledgement, kind: "action",
+        tool_name: "nyxid.service_execution", confirmation: { mandatory: "cma_creation", risk: "change", reason: "delegation" } }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+    expect(screen.getByRole("button", { name: "Allow" })).toBeDisabled();
+    expect(await screen.findByText("My model")).toBeInTheDocument();
+    expect(screen.getByText(/verify your identity, read your profile, email address and roles/)).toBeVisible();
+    expect(screen.getByText(/even if creation fails/)).toBeVisible();
+    expect(screen.queryByText("This confirmation applies once, to this action only.")).toBeNull();
+    expect(screen.getByRole("link", { name: "Access & Authorizations" })).toHaveAttribute("href", "/settings/consents");
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    expect(decide).toHaveBeenCalledWith("allow", undefined, "signed");
+  } finally {
+    read.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
+});
+
+it("uses the chat language for the app permission and replacement notice", async () => {
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const read = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({
+    client_name: "CMA", scopes: "email openid profile proxy roles", review: "signed", replaces_all: true, ends_machine_access: true,
+    services: [{ id: "selected", name: "My model", slug: "model", org_name: "Team", preselected: true }],
+  });
+  try {
+    await appI18n.loadLanguages("zh-CN");
+    render(<CardLanguageContext.Provider value="zh-CN">
+      <NyxAgentAcknowledgementCard conversationId="chat" deciding={false} accessMode="autopilot"
+        onDecision={vi.fn()} acknowledgement={{ ...acknowledgement, kind: "action",
+          tool_name: "nyxid.service_execution", confirmation: { mandatory: "cma_creation", risk: "change", reason: "delegation" } }} />
+    </CardLanguageContext.Provider>);
+    expect(await screen.findByText(/即使创建失败/)).toBeVisible();
+    expect(screen.getByText(/机器访问权限也会终止/)).toBeVisible();
+    expect(screen.getByText("Team")).toBeVisible();
+    expect(screen.getByRole("link", { name: "访问与授权" })).toHaveAttribute("href", "/settings/consents");
+  } finally {
+    read.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
+});
+
+it("names the required connection in the card language and rechecks it on refresh", async () => {
+  const original = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const read = vi.spyOn(assistantClient, "assistantJson").mockRejectedValueOnce(
+    new assistantClient.AssistantHttpError(new Response(null, { status: 403 }), {
+      error: "missing_access", error_code: 1002, message: "Unavailable",
+      details: { reason: "cma_connection_required", target: "shared-model" },
+    }),
+  ).mockResolvedValueOnce({
+    client_name: "CMA", scopes: "email openid profile proxy roles", review: "restored",
+    services: [{ id: "one", name: "My model", slug: "shared-model", preselected: true }],
+  });
+  try {
+    await appI18n.loadLanguages("zh-CN");
+    render(<CardLanguageContext.Provider value="zh-CN">
+      <NyxAgentAcknowledgementCard conversationId="chat" deciding={false} accessMode="autopilot"
+        onDecision={vi.fn()} acknowledgement={{ ...acknowledgement, kind: "action",
+          tool_name: "nyxid.service_execution", confirmation: { mandatory: "cma_creation", risk: "change", reason: "delegation" } }} />
+    </CardLanguageContext.Provider>);
+    expect(await screen.findByText(/CMA 需要使用 shared-model 连接/)).toBeVisible();
+    const alert = screen.getByRole("alert");
+    fireEvent.click(within(alert).getByRole("button"));
+    expect(await screen.findByText("My model")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    read.mockRestore();
+    useAuthStore.setState({ user: original });
+  }
 });

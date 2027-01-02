@@ -36,7 +36,7 @@ pub(in crate::services) fn owner_turn(
         && assistant_everyday::private_owner_message(row, Some(agent))
 }
 
-pub(super) async fn require_owner(
+pub(in crate::services) async fn require_owner(
     db: &mongodb::Database,
     chat: &acks::ChatAuthority,
     mode: AccessMode,

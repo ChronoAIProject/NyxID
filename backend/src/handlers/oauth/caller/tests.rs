@@ -23,6 +23,8 @@ use serde_json::Value;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod replacement;
+
 const CREATE: &str = "/oauth/bindings";
 const TOKEN: &str = "/oauth/token";
 const IDENTITY: &str = "urn:nyxid:params:oauth:token-type:identity-assertion";

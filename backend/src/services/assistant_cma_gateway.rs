@@ -948,6 +948,29 @@ impl CatalogCmaGateway {
         }
     }
 
+    /// Only the fixed owner quota read for a browser reviewing a creation.
+    pub(super) async fn creation_quota(&self, owner: &str) -> crate::errors::AppResult<Value> {
+        let (response, _) = self
+            .exchange(
+                owner,
+                reqwest::Method::GET,
+                &["api", "v1", "account", "quota"],
+                None,
+                &[],
+                None,
+                None,
+                &super::identity_service::PrincipalClaims::person(),
+            )
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        bounded_body(response)
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)
+    }
+
     async fn resolve(&self, owner_id: &str) -> CmaResult<(DownstreamService, User, Url)> {
         let owner = self
             .db

@@ -56,6 +56,7 @@ pub(crate) async fn observe_legacy_model_refusal_for_test(
 #[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;
 mod authority;
+pub(crate) use authority::card_binding_matches as creation_binding_matches;
 pub use authority::connection_binding;
 pub(crate) use authority::{checkpoint_binding_matches, watch_binding};
 mod availability;
@@ -325,6 +326,7 @@ pub fn check<'a>(
         false,
         false,
         None,
+        None,
     ))
 }
 
@@ -346,6 +348,7 @@ pub(crate) fn check_mcp<'a>(
     semantic_input: Option<(&'a [u8], Option<&'a str>)>,
     resource_replay: bool,
     display: &'a crate::models::assistant_acknowledgement::CardPresentation,
+    gateway_config: super::oauth_app_consent::card::GatewayConfig<'a>,
 ) -> futures::future::BoxFuture<'a, AppResult<Decision>> {
     Box::pin(check_inner(
         db,
@@ -364,6 +367,7 @@ pub(crate) fn check_mcp<'a>(
         resource_replay,
         false,
         Some(display),
+        Some(gateway_config),
     ))
 }
 
@@ -443,6 +447,7 @@ async fn check_inner(
     resource_replay: bool,
     archive_leg: bool,
     display: Option<&crate::models::assistant_acknowledgement::CardPresentation>,
+    gateway_config: Option<super::oauth_app_consent::card::GatewayConfig<'_>>,
 ) -> AppResult<Decision> {
     chat.ensure_live_turn(db, None, None, "assistant.service_execution")
         .await?;
@@ -945,6 +950,18 @@ async fn check_inner(
             .is_some_and(|a| a.execution().guest)
         && super::assistant_guest_model_setup::is_setup(db, &chat.conversation_id).await?;
     box_confirmation(move || async move {
+        let creation = match super::oauth_app_consent::card::marker(
+            db, chat, target, effective_owner, service.catalog_service_id.as_deref(),
+            operation, gateway_config, acknowledgement,
+        ).await {
+            Err(AppError::AssistantMissingAccess(details)) => {
+                return Ok(Decision { refusal: Some(*details), admission: None, automatic: None });
+            }
+            other => other?,
+        };
+        if let Some(marker)=&creation {
+            args["cma_creation"]=json!(marker);
+        }
         let summary = if org {
             let owner = db
                 .collection::<crate::models::user::User>("users")
@@ -979,6 +996,16 @@ async fn check_inner(
             operation, gate, facts, instruction_required,
         );
         let gate = super::execution_permission_dispatch::risk_gate(chat, connection_id, gate);
+        let gate=if creation.is_some() {
+            // Keep any stronger floor and require the owner's signed grant
+            // even when the ordinary action policy permits automatic writes.
+            let mut need=gate.ask().unwrap_or(acks::ConfirmationNeed{
+                org_instruction:acks::OrgInstructionRequirement::None,class:facts.class,mode:None,
+                webhook:false,policy:true,delegation:true,
+            });
+            need.delegation=true;
+            acks::Gate::Ask(need)
+        } else {gate};
         if gate.ask().is_some() {
             // Legacy idle calls can retain their existing automatic behavior, but
             // cannot mint or redeem turn-bound consent without an admitted turn.
@@ -999,13 +1026,17 @@ async fn check_inner(
             if refusal["error"] == "acknowledgement_required"
                 && let Some(id) = refusal["acknowledgement_id"].as_str()
             {
-                card_binding::publish(db,chat,id,doc! {
+                let mut fields=doc! {
                             "kind": "card_binding", "user_id": &chat.user_id, "conversation_id": &chat.conversation_id,
                             "api_key_id": &chat.api_key_id, "turn_id": &chat.turn_id, "connection_id": connection_id,
                             "owner_id": effective_owner, "catalog_service_id": &service.catalog_service_id,
                             "binding": &approval, "operation": card_binding::operation_bson(operation).map_err(|_| AppError::Internal("Operation binding failed".into()))?,
                             "expires_at": bson::DateTime::from_chrono(Utc::now() + Duration::minutes(25)),
-                        }).await?;
+                        };
+                if let Some(marker)=creation {
+                    fields.insert("cma_creation",marker);
+                }
+                card_binding::publish(db,chat,id,fields).await?;
             }
             let mut refusal = refusal;
             if instruction_required {

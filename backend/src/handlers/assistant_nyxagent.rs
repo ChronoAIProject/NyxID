@@ -2398,6 +2398,38 @@ pub struct AcknowledgementDecision {
     accept_reduced_scope: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreationReview {
+    review: Option<String>,
+}
+
+pub(crate) async fn creation_consent(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    Path((id, ack_id)): Path<(String, String)>,
+    Json(body): Json<CreationReview>,
+) -> AppResult<impl IntoResponse> {
+    use crate::services::{audit_service::AuditActor, oauth_app_consent::card};
+    engine::require_public_conversation(&id)?;
+    let browser = super::oauth_app_consent::browser(&state, &auth, &headers)?;
+    engine::require_enabled(&state.db, &auth.user_id.to_string()).await?;
+    let private = [(axum::http::header::CACHE_CONTROL, "no-store")];
+    if let Some(token) = body.review {
+        let actor = AuditActor::from_auth_user(&auth);
+        let row = Box::pin(card::allow_card(
+            &state, browser, &id, &ack_id, &token, &actor,
+        ))
+        .await?;
+        acknowledgements::audit_decision(&state.db, &actor, &row).await;
+        Ok((private, Json(AcknowledgementResponse::from(row))).into_response())
+    } else {
+        let review = Box::pin(card::prepare_card(&state, browser, &id, &ack_id)).await?;
+        Ok((private, Json(review)).into_response())
+    }
+}
+
 pub async fn decide_acknowledgement(
     State(state): State<AppState>,
     auth: AuthUser,

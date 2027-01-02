@@ -463,6 +463,7 @@ async fn a_rename_after_the_receipt_requires_fresh_permission() {
     assert_eq!(t.remote.lock().unwrap().grant_calls, 0);
 }
 
+mod app_consent;
 mod capacity;
 mod followup;
 mod readback;

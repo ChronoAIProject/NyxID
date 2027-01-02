@@ -1,3 +1,5 @@
+import * as assistantClient from "@/lib/assistant/assistant-http";
+import { useAuthStore } from "@/stores/auth-store";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -50,6 +52,32 @@ describe("CMA submission card", () => {
     phase: "sandbox_ready",
     setup_requirement: { kind: "cma_credentials", login_url: login },
   };
+
+  it.each([false, true])("approves only the accepted Sandbox generation (replacement = %s)", async replaces_all => {
+    vi.useRealTimers();
+    const original = useAuthStore.getState().user;
+    useAuthStore.setState({ user: { id: "owner" } as never });
+    const send = vi.spyOn(assistantClient, "assistantJson").mockResolvedValueOnce({
+      client_name: "CMA", scopes: "proxy", review: "approved-selection", replaces_all,
+      services: [{ id: "one", name: "Model service", slug: "model" }],
+    }).mockResolvedValueOnce(undefined);
+    try {
+      render(<CmaOperationCard operation={cmaOperationSchema.parse({ ...waiting,
+        setup_requirement: { kind: "cma_consent", sandbox_id: "box", generation: 4, login_url: login },
+      })} />);
+      await screen.findByText("Model service");
+      expect(screen.getByRole("link", { name: "Sign in to CMA" })).toHaveAttribute("href", login);
+      expect(Boolean(screen.queryByText("Or sign in to CMA again and keep access to all services."))).toBe(replaces_all);
+      if (replaces_all) expect(screen.getByText("Your earlier sign-in to CMA ends with this, so you may have to sign in there again.")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: replaces_all ? "Allow only these" : "Allow" }));
+      await screen.findByText(/Access granted/);
+      expect(send).toHaveBeenLastCalledWith("/assistant/nyxagent/sandboxes/box/consent",
+        expect.objectContaining({ method: "POST", body: { generation: 4, review: "approved-selection" } }));
+    } finally {
+      send.mockRestore();
+      useAuthStore.setState({ user: original });
+    }
+  });
 
   it("offers a single sign-in until the same request resumes", () => {
     const { rerender } = render(

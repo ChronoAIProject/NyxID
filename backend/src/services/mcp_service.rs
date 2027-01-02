@@ -6283,6 +6283,9 @@ enum ToolResponseBodyError {
 #[derive(Debug)]
 enum ToolResponseOrigin {
     Downstream,
+    CmaConsent {
+        refused_submission: Option<(String, String)>,
+    },
     PublicationReceipt,
     PublicationUnconfirmed,
     LarkRefusal,
@@ -6381,6 +6384,15 @@ impl ToolResponse {
         self.body_error == Some(ToolResponseBodyError::MalformedUtf8)
     }
 
+    pub(crate) fn refused_cma_binding(&self, watch: &str) -> Option<&str> {
+        match &self.origin {
+            ToolResponseOrigin::CmaConsent {
+                refused_submission: Some((id, binding)),
+            } if id == watch => Some(binding),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_policy_refusal(&self) -> bool {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
     }
@@ -6457,6 +6469,9 @@ impl ToolResponse {
     }
 
     pub(crate) fn service_error_text(&self) -> String {
+        if matches!(self.origin, ToolResponseOrigin::CmaConsent { .. }) {
+            return self.text.clone();
+        }
         const MAX_DETAIL_BYTES: usize = 2048;
         if self.has_html_error_page() {
             let status = http::StatusCode::from_u16(self.status)
@@ -7414,6 +7429,7 @@ async fn execute_tool_resolved_inner(
         None
     };
     let mut assistant_admission = None;
+    let mut submission_binding = None;
     let mut funded_action = None;
     let mut assistant_auto = None;
     let facts = prepared.action_facts();
@@ -7541,6 +7557,7 @@ async fn execute_tool_resolved_inner(
                         Some(semantic_input),
                         prepared.resource_source.is_some(),
                         &display,
+                        (jwt_keys, config),
                     )
                     .await?
                 };
@@ -7603,7 +7620,8 @@ async fn execute_tool_resolved_inner(
         if let Some(mut admission) = decision.admission {
             admission.bind_supervisor(supervisor_permit);
             if let Some(watch) = prepared.async_submission.as_deref() {
-                admission.bind_async_submission(db, watch, &target).await?;
+                submission_binding =
+                    Some(admission.bind_async_submission(db, watch, &target).await?);
             }
             admission
                 .materialize_http(
@@ -8744,6 +8762,7 @@ async fn execute_tool_resolved_inner(
         let unconfirmed_change = redirects == proxy_service::Redirects::SameOriginChange
             && proxy_service::RedirectedFailure::from_response(&response).is_some();
         let status = response.status().as_u16();
+        let consent_advice = response.extensions().get::<super::assistant_cma_admission::ConsentAdvice>().cloned();
         if let (Some(chat), Some(admission)) = (assistant_chat.as_ref(), assistant_admission.as_ref()) {
             admission.response(db, chat, status).await?;
         }
@@ -9036,7 +9055,15 @@ async fn execute_tool_resolved_inner(
                 admission.receipt(db, chat, assistant_auto).await;
             }
         }
-        if response.body_error.is_none() {
+        if let Some(advice) = consent_advice {
+            let refused_submission = if advice.no_operation {
+                async_submission.zip(submission_binding)
+            } else {
+                None
+            };
+            response.origin = ToolResponseOrigin::CmaConsent { refused_submission };
+            response.text = advice.text;
+        } else if response.body_error.is_none() {
             if let Some(receipt) = super::cma_operation::agent_lifecycle_receipt(
                 catalog_service_slug, method.as_str(), &path, status, &response.text,
             ) {

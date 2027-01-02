@@ -13,6 +13,8 @@ import { actor, workspaceId } from "@/schemas/assistant_workspaces";
 import { safeCmaUrl } from "@/lib/assistant/cma-url";
 import { connectionNotice, date, feedback } from "./workspace-cma-link";
 
+import { cmaConsent } from "./cma-consent";
+
 const base = "/assistant/nyxagent/workspaces/cma-creations";
 const id = z.string().min(1).max(256);
 const label = z.string().max(256);
@@ -22,7 +24,7 @@ const destination = z.strictObject({
   workspace: id, workspace_name: label, payer: z.literal("self"), connects: z.boolean(),
 });
 const choice = z.strictObject({
-  label, blocked_by: z.array(id), review: id.nullable(),
+  consent: cmaConsent.optional(), label, blocked_by: z.array(id), review: id.nullable(),
   parent: z.strictObject({ kind: z.literal("new") }),
 });
 export const catalog = destination.extend({
@@ -53,6 +55,7 @@ export function textProblem(value: string, field: "name" | "system_prompt") {
     return t("Remove any secrets or hidden characters.");
 }
 export const submission = destination.omit({ workspace_name: true }).extend({
+  consent_review: cmaConsent.shape.review.optional(),
   parent: z.union([choice.shape.parent, places.shape.choices.element.shape.parent]), review: id,
   name: z.string().trim().min(1).refine(s => !textProblem(s, "name")),
   system_prompt: z.string().refine(s => !!s.trim() && !textProblem(s, "system_prompt")),
@@ -81,7 +84,8 @@ export const progress = job.extend({
   step: z.enum(["workspace", "cma_agent", "cma_permission", "cma_registration"]),
   phase: z.enum(["sandbox_creation", "sandbox_startup", "sandbox_ready", "workspace_creation",
     "agent_creation", "agent_startup", "desktop_preparation"]).nullable(),
-  can_cancel: z.boolean(), action: z.enum(["sign_in", "review"]).nullable(), reason: label.nullable(),
+  consent: cmaConsent.optional(),
+  can_cancel: z.boolean(), action: z.enum(["sign_in", "review", "allow"]).nullable(), reason: label.nullable(),
   login_url: z.string().refine(url => safeCmaUrl(url)?.endsWith("/auth/login")).nullable(),
   agent_id: id.nullable(), registration_id: id.nullable(),
   permission: z.enum(["none", "unknown", "granted"]), expires_at: date.nullable(),
@@ -237,7 +241,7 @@ export function useCreation(board: Board) {
   const submit = useMutation({
     retry: false, gcTime: 0,
     mutationFn: async (body: z.infer<typeof submission>) => {
-      const digest = "nyxid:cma-create:" + fingerprint(board.user, body);
+      const digest = "nyxid:cma-create:" + fingerprint(board.user, { ...body, consent_review: undefined });
       const previous = repeat.current;
       repeat.current = null;
       const send = async () => {

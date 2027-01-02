@@ -878,12 +878,14 @@ export class NyxAgentTransport {
     this.changed();
   }
 
-  async decide(id: string, acknowledgementId: string, decision: "allow" | "deny", acceptReducedScope = false) {
+  async decide(id: string, acknowledgementId: string, decision: "allow" | "deny", acceptReducedScope = false, consentReview?: string) {
     const generation = this.identity();
+    const endpoint = `${path(id)}/acknowledgements/${encodeURIComponent(acknowledgementId)}`;
+    const approval = decision === "allow" && consentReview;
     const acknowledgement = nyxAgentAcknowledgementSchema.parse(
-      await assistantJson(`${path(id)}/acknowledgements/${encodeURIComponent(acknowledgementId)}`, {
+      await assistantJson(approval ? endpoint + "/cma-consent" : endpoint, {
         method: "POST",
-        body: { decision, ...(acceptReducedScope ? { accept_reduced_scope: true } : {}) },
+        body: approval ? { review: consentReview } : { decision, ...(acceptReducedScope ? { accept_reduced_scope: true } : {}) },
       }),
     );
     this.current(generation);

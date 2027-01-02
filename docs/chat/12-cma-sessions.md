@@ -516,7 +516,39 @@ The read contract was checked against CMA commit
 (retention and durable-ledger distinction), `agents.rs` (lifecycle reads by ID),
 and `sandboxes.rs` (Sandbox detail/list and mutation routes).
 
+### Owner approval for CMA creation
+
+When the CMA catalog service has [caller bindings](../OIDC.md#caller-binding-settings)
+enabled and the owner has a live grant covering all services for that app,
+creation follows the ordinary action policy and uses CMA's existing sign-in.
+A named grant covering all five permissions and all connections required by
+the current quota also follows ordinary policy. A continuation of an approved
+card must still consume the exact action. With app consent available on every
+serving replica, a private NyxBot turn missing the required access
+requires a creation card even in Full access. Check the running user turn,
+owner, conversation and credential before issuing the card. A background task, schedule, webhook, guest or shared
+thread cannot offer this grant. Bind the card to the deployment, connection,
+method, path and body digest, including the requested parent. Use the same
+[quota and connection checks](14-guild.md#personal-cma-agents) as the form.
+If a required connection is unavailable, NyxBot or the card names it
+using the current quota and directs the owner to Services. The owner can
+refresh the review after connecting the service.
+The owner can [approve in the browser](../API.md#cma-creation-consent) after
+the originating turn ends. The single-use action and explicit consent commit
+together. An ordinary reply, voice decision or automatic approval cannot
+authorize these permissions.
+
 ### Sandbox creation refusals
+
+On an initial creation attempt, HTTP 409 with `code` or `error` equal to
+`consent_required` and no resource or operation ID releases any reserved
+place. This also applies to covered requests before admission. A lost reply
+on an earlier send still requires recovery. In chat, show the owner the
+NyxID review link built from the registered app and current CMA quota.
+After approval repeat the original request with the same body, parent and
+key. Reacquire a released place before sending. A confirmed refusal has
+no operation to watch and produces no separate failure notification.
+Do not use URLs or service names from the refusal.
 
 A slot-allocating proxy request requires a JSON media type. The server checks the
 effective Content-Type, including configured defaults, before reserving or
@@ -681,7 +713,26 @@ that no Sandbox exists. Hold the place until confirmed and report
 `cma_sandbox_slot_held` on the job and choice.
 A confirmed Sandbox instead uses `cma_sandbox_account_slot_occupied`.
 
-When the exact Agent creation operation reports `waiting_for_connection`
+With caller bindings and key renewal enabled, every wait for the person's
+access offers two ways forward, even when only the CMA sign-in has expired.
+The Sandboxes page, chat card and workspace form show
+[Allow](../API.md#cma-creation-consent) above **Sign in to CMA**.
+The setup requirement has `kind: "cma_consent"`, `sandbox_id`, `generation` and `login_url`.
+The review checks the held reservation, creation journal, operation and
+deployment, then uses the current quota list. For an unrestricted grant,
+[Allow only these](../OIDC.md#app-consent-inside-nyxid) replaces access to
+all services with the displayed list. Approval grants access only.
+Show the required connections, five permissions, duration and replacement
+effects before approval. Below the approval, keep the verified **Sign in
+to CMA** link. For an unrestricted grant, add “Or sign in to CMA again and
+keep access to all services.” Signing in alone preserves the NyxID grant
+and continues the same creation if the required services and permission
+are unchanged. If the list changes or the owner withdraws permission in
+the meantime, signing in alone cannot resume creation. The owner reviews
+the current list again. NyxBot sends one notice for the wait. Polling and
+timeout rules stay in force.
+
+With caller bindings off, when the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating
 Sandbox includes `setup_requirement: { "kind": "cma_credentials", "login_url": "https://cma.example/auth/login" }`
 in the owner list, detail and pending `recover_creation` result (`sandbox`).

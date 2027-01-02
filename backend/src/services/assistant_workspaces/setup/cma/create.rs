@@ -8,6 +8,8 @@ use links::Context;
 use reqwest::StatusCode;
 use serde::Serialize;
 
+mod consent;
+pub(crate) use consent::{Allow, allow};
 mod permission;
 mod worker;
 pub(crate) use permission::{Accept, Permit, review};
@@ -68,6 +70,8 @@ pub(crate) struct Form {
     workspace: WorkspaceId,
     parent: Parent,
     review: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) consent_review: Option<String>,
     name: String,
     system_prompt: String,
     preset: links::Preset,
@@ -191,8 +195,15 @@ async fn choices(
     connects: bool,
     sandbox: Option<&str>,
     own_key: Option<&str>,
-) -> Result<Value> {
+) -> Result<(Value, Option<consent::Plan>)> {
     let mut out = json!({"workspace":facts["workspace"],"workspace_name":facts["name"],"payer":"self","connects":connects});
+    let (raw, plan) = if own_key.is_none() {
+        consent::requirements(state, p, &ctx.links, sandbox.is_none()).await?
+    } else if sandbox.is_none() {
+        (ctx.links.quota().await.unwrap_or_default(), None)
+    } else {
+        (Value::Null, None)
+    };
     if let Some(id) = sandbox {
         let (max, rows) = ctx.links.places(remote(id)?).await?;
         let mut places = vec![];
@@ -227,7 +238,7 @@ async fn choices(
             flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
         )
         .await?;
-        let quota = quota(&ctx.links.quota().await.unwrap_or_default());
+        let quota = quota(&raw["sandboxes"]);
         let block = if !enabled {
             Some("cma_not_available")
         } else {
@@ -248,7 +259,7 @@ async fn choices(
             block
         )]);
     }
-    Ok(out)
+    Ok((out, plan))
 }
 
 async fn current_choice(
@@ -258,12 +269,12 @@ async fn current_choice(
     facts: &Value,
     form: &Form,
     key: Option<&str>,
-) -> Result<Value> {
+) -> Result<(Value, Option<consent::Plan>)> {
     let sandbox = match &form.parent {
         Parent::Workspace { sandbox_id, .. } => Some(sandbox_id.as_str()),
         _ => None,
     };
-    let out = choices(state, p, ctx, facts, form.connects, sandbox, key).await?;
+    let (out, plan) = choices(state, p, ctx, facts, form.connects, sandbox, key).await?;
     let mut matches = out["choices"]
         .as_array()
         .ok_or(Error::Unavailable)?
@@ -288,7 +299,7 @@ async fn current_choice(
     if matches.next().is_some() {
         return Err(Error::Changed);
     }
-    Ok(selected.clone())
+    Ok((selected.clone(), plan))
 }
 
 pub(crate) async fn options(state: &AppState, p: Person, q: Query, places: bool) -> Result<Value> {
@@ -297,7 +308,17 @@ pub(crate) async fn options(state: &AppState, p: Person, q: Query, places: bool)
     }
     gate(state, p).await?;
     let (ctx, facts, connects) = Context::destination(state, &Session(p), &q.workspace).await?;
-    let mut out = choices(state, p, &ctx, &facts, connects, q.sandbox.as_deref(), None).await?;
+    let (mut out, plan) =
+        choices(state, p, &ctx, &facts, connects, q.sandbox.as_deref(), None).await?;
+    if let Some(plan) = plan {
+        plan.offer(
+            state,
+            consent::browser(p),
+            out["choices"].as_array_mut().ok_or(Error::Unavailable)?,
+        )
+        .await
+        .map_err(consent::error)?;
+    }
     if !places {
         let page = ctx.links.sandboxes(q.cursor.as_deref()).await?;
         out["sandboxes"] = page["items"].clone();
@@ -325,17 +346,19 @@ pub(crate) async fn confirm(
     if accepted {
         apply::kick(state, &job.id);
     }
-    Ok((accepted, progress(state, &job).await?))
+    Ok((accepted, consent::present(state, p, &job).await?))
 }
 
 async fn record_confirmation(
     state: &AppState,
     p: Person,
     key: &str,
-    form: Form,
+    mut form: Form,
 ) -> Result<(bool, Proposal)> {
     p.revalidate(state).await?;
     let key = Uuid::parse_str(key).map_err(|_| Error::Invalid)?;
+    // The proof expires. Retries identify the durable form, never its JWT.
+    let token = form.consent_review.take();
     let body = canonical_digest(&json!(form));
     let owner = p.user.to_string();
     let receipt_id = canonical_digest(&json!([PHASE, owner, key]));
@@ -354,9 +377,18 @@ async fn record_confirmation(
         if connects != form.connects {
             return Err(Error::Changed);
         }
-        if current_choice(state, p, &ctx, &facts, &form, None).await?["review"] != form.review {
+        let (choice, plan) = current_choice(state, p, &ctx, &facts, &form, None).await?;
+        if choice["review"] != form.review {
             return Err(Error::Changed);
         }
+        let approval = match (&plan, token) {
+            (Some(plan), Some(token)) => Some(
+                plan.verify(state, consent::browser(p), &form.review, &token)
+                    .map_err(consent::error)?,
+            ),
+            (None, None) => None,
+            _ => return Err(Error::Changed),
+        };
         let mut head = store::initial_for(
             &owner,
             &format!("nyxa-{}", Uuid::new_v4().simple()),
@@ -384,16 +416,27 @@ async fn record_confirmation(
         store::bind_intent(&mut receipt, &reference);
         store::seal(state, &mut receipt, &reference).await?;
         head.cma = Some(CmaSetup {
+            consent_stamp: plan.map(|plan| plan.stamp),
             workspace: form.workspace.as_str().into(),
             ..Default::default()
         });
         head.creation = Some(apply::steps_for(&head, &Plan::default(), p, false, nonce));
         let title = format!("New agent: {}", form.name);
-        let input = (state, db, p, &lookup, &head, &version, &receipt, &title);
+        let input = (
+            state,
+            db,
+            p,
+            &lookup,
+            &head,
+            &version,
+            &receipt,
+            &title,
+            approval.as_ref(),
+        );
         let (created, r) = transaction_service::run_db_only(
             db,
             &input,
-            |tx, &(state, db, p, lookup, h, v, r, title)| {
+            |tx, &(state, db, p, lookup, h, v, r, title, approval)| {
                 Box::pin(async move {
                     store::recheck(tx, db, &h.user_id, Actor::Human(p)).await?;
                     let rows = db.collection::<Proposal>(COLLECTION_NAME);
@@ -410,6 +453,9 @@ async fn record_confirmation(
                     {
                         return Ok(None);
                     }
+                    if let Some(approval) = approval {
+                        approval.commit(db, tx, &consent::actor(p)).await?;
+                    }
                     let bot = team::ensure_nyxbot_in_session(db, &h.user_id, tx).await?;
                     Box::pin(plans::chat(state, tx, h, &bot, title, "")).await?;
                     rows.insert_many([h, v, r]).session(&mut *tx).await?;
@@ -418,7 +464,8 @@ async fn record_confirmation(
                 })
             },
         )
-        .await?
+        .await
+        .map_err(consent::error)?
         .ok_or(Error::Reason(
             StatusCode::CONFLICT,
             "cma_creation_limit_reached",
@@ -477,7 +524,7 @@ async fn describe(state: &AppState, h: &Proposal, payload: &Value) -> Result<Val
     } else {
         "running"
     };
-    let login = if c.action.as_deref() == Some("sign_in") {
+    let login = if status == "waiting" && c.action.as_deref() == Some("sign_in") {
         crate::services::assistant_cma_gateway::credential_setup_deployment(&state.db, &h.user_id)
             .await
             .filter(|(deployment, _)| payload["facts"]["deployment"] == *deployment)
@@ -619,5 +666,5 @@ pub(crate) async fn get(state: &AppState, p: Person, id: &str, cancel: bool) -> 
         worker::cancel(state, p, &h).await?;
         h = load(state, p, id).await?;
     }
-    progress(state, &h).await
+    consent::present(state, p, &h).await
 }

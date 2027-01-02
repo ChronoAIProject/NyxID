@@ -820,6 +820,7 @@ async fn check_http_projected_inner(
         false,
         projection.archive_leg,
         None,
+        Some((&state.jwt_keys, &state.config)),
     ))
     .await?;
     if projection.skill_read.is_some()

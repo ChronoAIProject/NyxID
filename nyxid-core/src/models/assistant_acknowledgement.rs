@@ -177,6 +177,7 @@ pub fn bind_continuation(
 #[serde(rename_all = "snake_case")]
 pub enum MandatoryConfirmation {
     ZohoLarkArchive,
+    CmaCreation,
 }
 
 /// English summary lines with fixed translation keys and literal substitutions.

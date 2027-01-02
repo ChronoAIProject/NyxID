@@ -506,7 +506,7 @@ async fn admission_projection(
 
 /// A resumed selection accepts either persisted card format. Both
 /// comparisons must use the same current credential generation.
-pub(super) async fn card_binding_matches(
+pub(crate) async fn card_binding_matches(
     db: &Database,
     id: &str,
     key: &str,
